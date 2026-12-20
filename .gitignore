@@ -1,0 +1,9 @@
+build/
+data/
+ostium
+bench/loadgen
+*.log
+*.tmp.*
+.DS_Store
+__pycache__/
+*.pyc
