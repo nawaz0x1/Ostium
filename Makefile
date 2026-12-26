@@ -4,7 +4,7 @@ LDFLAGS ?=
 LIBS = -lpthread -ldl -lm
 
 SRCS = src/main.c src/util.c src/json.c src/sha256.c src/state.c src/upstream.c \
-       src/server.c src/gateway.c src/admin.c
+       src/server.c src/gateway.c src/admin.c src/anthropic.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
 all: ostium

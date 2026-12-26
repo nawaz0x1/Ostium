@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "admin.h"
+#include "anthropic.h"
 #include "gateway.h"
 #include "json.h"
 #include "server.h"
@@ -676,6 +677,10 @@ void dispatch_request(gateway *g, request *rq, conn *c) {
     }
     if (strcmp(p, "/admin/api") == 0 || strncmp(p, "/admin/api/", 11) == 0) {
         handle_admin(g, rq, c);
+        return;
+    }
+    if (strcmp(p, "/v1/messages") == 0 || strcmp(p, "/v1/messages/count_tokens") == 0) {
+        handle_anthropic(g, rq, c);
         return;
     }
     if (strcmp(p, "/v1") == 0 || strncmp(p, "/v1/", 4) == 0) {

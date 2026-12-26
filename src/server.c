@@ -67,7 +67,7 @@ int conn_send_all(conn *c, const void *buf, size_t len) {
 
 static const char *COMMON_HEADERS =
     "Access-Control-Allow-Origin: *\r\n"
-    "Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token, X-No-Cache\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token, X-No-Cache, x-api-key, anthropic-version, anthropic-beta\r\n"
     "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
     "Cache-Control: no-store\r\n";
 
