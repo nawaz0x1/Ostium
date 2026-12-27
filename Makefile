@@ -24,7 +24,10 @@ build/gateway.o: build/web_assets.h
 ostium: $(OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 
+test: ostium
+	python3 tests/smoke_test.py
+
 clean:
 	rm -rf build ostium
 
-.PHONY: all clean
+.PHONY: all clean test
