@@ -27,7 +27,12 @@ ostium: $(OBJS)
 test: ostium
 	python3 tests/smoke_test.py
 
-clean:
-	rm -rf build ostium
+bench/loadgen: bench/loadgen.c
+	$(CC) -O2 -pthread -o $@ $<
 
-.PHONY: all clean test
+bench-tools: bench/loadgen
+
+clean:
+	rm -rf build ostium bench/loadgen
+
+.PHONY: all clean test bench-tools
