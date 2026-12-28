@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/release-v0.1.0--alpha-ffd800?style=flat-square&labelColor=0d0d0d" alt="Release: v0.1.0-alpha">
   <img src="https://img.shields.io/badge/C-11-0d0d0d?style=flat-square" alt="C11">
   <img src="https://img.shields.io/badge/API-OpenAI%20compatible-ffd800?style=flat-square&labelColor=0d0d0d" alt="OpenAI compatible">
   <img src="https://img.shields.io/badge/API-Anthropic%20%2Fv1%2Fmessages-ffd800?style=flat-square&labelColor=0d0d0d" alt="Anthropic Messages API compatible">
@@ -11,6 +12,8 @@
 </p>
 
 **Ostium** is a self-hosted LLM gateway in a single C binary: one front door for multiple providers, with percentage load balancing, automatic failover, an exact-match response cache, API keys, and counts for everything. It speaks **OpenAI** (`/v1/chat/completions`, …) and **Anthropic** (`/v1/messages`) so clients built for either ecosystem can use it.
+
+> **Release status: [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha)** — the first public alpha. Expect rough edges; APIs, configuration fields and the storage format may change before 1.0. See [`CHANGELOG.md`](CHANGELOG.md) for what is included and the known limitations.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="Ostium dashboard — overview" width="100%">
@@ -59,10 +62,13 @@
 
 **Requirements:** Linux or WSL, `gcc` (or `cc`), `make`, `python3` (build-time only, to embed the web UI) and the `libcurl.so.4` runtime library. No `-dev` packages are required.
 
+Prebuilt Linux x86_64 binaries (with SHA-256 checksums) are attached to every tagged release on the [Releases page](https://github.com/nawaz0x1/Ostium/releases). Or build from source:
+
 ```bash
 git clone https://github.com/nawaz0x1/Ostium.git
-cd ostium
+cd Ostium
 make                       # → ./ostium
+./ostium --version         # ostium 0.1.0-alpha
 ./ostium                   # http://localhost:8080 · data in ./data
 ```
 
@@ -391,11 +397,14 @@ src/
   json.c/.h     JSON DOM parser, compact + canonical serializer
   sha256.c/.h   cache-key hashing
   util.c/.h     string buffers, RNG, time, escaping
+  version.h     release version string (0.1.0-alpha)
 web/index.html  embedded dashboard (vanilla JS/CSS, no external assets)
 tools/embed.py  embeds web/index.html into build/web_assets.h
 tests/smoke_test.py  77 end-to-end checks with local mock upstreams
 bench/          load generator + mock upstream + benchmark notes
 docs/           banner and screenshots
+.github/        CI (build + smoke test) and release workflows
+CHANGELOG.md    release history and known limitations
 data/           runtime state (created on first run, git-ignored)
 ```
 

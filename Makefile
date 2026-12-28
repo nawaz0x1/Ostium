@@ -20,6 +20,7 @@ build/%.o: src/%.c | build
 
 # gateway.c includes web_assets.h
 build/gateway.o: build/web_assets.h
+build/main.o build/upstream.o: src/version.h
 
 ostium: $(OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)

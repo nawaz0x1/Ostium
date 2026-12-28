@@ -3,6 +3,7 @@
 #include "server.h"
 #include "state.h"
 #include "util.h"
+#include "version.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -36,14 +37,16 @@ static void *saver_thread(void *arg) {
 
 static void usage(const char *argv0) {
     fprintf(stderr,
+            "Ostium %s\n"
             "Usage: %s [options]\n"
             "  -p, --port N      listen port (default: $PORT or 8080)\n"
             "  -d, --data DIR    data directory (default: $DATA_DIR or ./data)\n"
+            "  -v, --version     print version and exit\n"
             "  -h, --help        show this help\n"
             "\n"
             "Environment:\n"
             "  PORT, DATA_DIR, GATEWAY_ADMIN_TOKEN (first run only), RELACE_API_KEY (first run only)\n",
-            argv0);
+            OSTIUM_VERSION, argv0);
 }
 
 int main(int argc, char **argv) {
@@ -58,6 +61,9 @@ int main(int argc, char **argv) {
             port = atoi(argv[++i]);
         } else if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--data") == 0) && i + 1 < argc) {
             data_dir = argv[++i];
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("ostium %s\n", OSTIUM_VERSION);
+            return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -84,7 +90,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     printf("\n");
-    printf("  OSTIUM is running\n");
+    printf("  OSTIUM v%s is running\n", OSTIUM_VERSION);
     printf("  ------------------------------------------------\n");
     printf("  Web UI      : http://localhost:%d/\n", port);
     printf("  Admin token : %s\n", g->admin_token);

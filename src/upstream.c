@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "upstream.h"
 #include "util.h"
+#include "version.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -223,7 +224,7 @@ int upstream_call(const char *method, const char *url,
     C.easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     C.easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     C.easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    C.easy_setopt(curl, CURLOPT_USERAGENT, "ostium/1.0");
+    C.easy_setopt(curl, CURLOPT_USERAGENT, "ostium/" OSTIUM_VERSION);
     C.easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
     C.easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     C.easy_setopt(curl, CURLOPT_WRITEDATA, &x);
