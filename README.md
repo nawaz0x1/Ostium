@@ -60,7 +60,7 @@
 **Requirements:** Linux or WSL, `gcc` (or `cc`), `make`, `python3` (build-time only, to embed the web UI) and the `libcurl.so.4` runtime library. No `-dev` packages are required.
 
 ```bash
-git clone https://github.com/your-username/ostium.git   # or copy this directory
+git clone https://github.com/nawaz0x1/Ostium.git
 cd ostium
 make                       # → ./ostium
 ./ostium                   # http://localhost:8080 · data in ./data
