@@ -14,6 +14,8 @@
 **Ostium** is a self-hosted LLM gateway in a single C binary: one front door for multiple providers, with percentage load balancing, automatic failover, an exact-match response cache, API keys, and counts for everything. It speaks **OpenAI** (`/v1/chat/completions`, …) and **Anthropic** (`/v1/messages`) so clients built for either ecosystem can use it.
 
 > **Release status: [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha)** — the first public alpha. Expect rough edges; APIs, configuration fields and the storage format may change before 1.0. See [`CHANGELOG.md`](CHANGELOG.md) for what is included and the known limitations.
+>
+> **Rust rewrite in planning:** the next major version is being rebuilt in Rust as a multi-tenant, paid API gateway with user accounts, wallets, per-model pricing and provider-per-model routing. The full product, billing, data-model and delivery plan is in [`docs/PLAN.md`](docs/PLAN.md) — design only so far, no Rust code has been written yet.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="Ostium dashboard — overview" width="100%">
