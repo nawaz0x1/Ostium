@@ -1,8 +1,8 @@
 # Ostium — Product & Engineering Plan (Rust rewrite)
 
-> Status: **Draft for sign-off** · Date: 2026-12-29
+> Status: **Approved — implementation starts at M1** · Date: 2026-12-29
 > Scope: complete plan for rebuilding Ostium as a commercial, multi-tenant LLM gateway in Rust.
-> This document is design only — no implementation starts until the open decisions in [§14](#14-open-decisions--sign-off) are confirmed.
+> All decisions in [§14](#14-decisions--signed-off-2026-12-29) are confirmed with the recommended options.
 
 ---
 
@@ -811,32 +811,32 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 
 ---
 
-## 14. Open decisions — sign-off
+## 14. Decisions — signed off (2026-12-29)
 
 | # | Decision | Recommendation | Status |
 |---|---|---|---|
-| 1 | Auth methods for MVP | Email + password (Argon2id), email verification + reset via SMTP/Resend; OAuth (GitHub/Google) later | ☐ confirm |
-| 2 | Email delivery provider for verification/reset | Resend or any SMTP (configurable); dev mode logs links | ☐ confirm |
-| 3 | Frontend approach | Server-rendered Askama + HTMX + small vanilla JS (Rust everywhere, no SPA build); Leptos SPA only if needed later | ☐ confirm |
-| 4 | Public model naming | Friendly slugs (`deepseek-v4.1-flash`) mapped via `model_targets` to upstream IDs; allow slug equal to upstream ID if desired | ☐ confirm |
-| 5 | Insufficient balance / max_tokens policy | Clamp effective `max_tokens` to what available balance covers (after prompt estimate + 16-token floor); 402 only if prompt + floor can't be covered. See §6.5 | ☐ confirm |
-| 6 | Trial credit & min top-up | e.g. $0.25–$1 trial for verified emails; min top-up configurable; USD only | ☐ confirm |
-| 7 | Gateway response cache | Remove entirely for MVP; price provider-side cached tokens only | ☐ confirm |
-| 8 | Content logging | Metadata only by default; no prompt/response storage | ☐ confirm |
-| 9 | Payments at launch | Manual admin credits + voucher codes first; stablecoin watcher next (chain/token TBD: USDC on Base?) | ☐ confirm |
-| 10 | Price entry units | Admin enters USD per 1M tokens (input/output/cached input/cache write); stored nano-USD/token; provider cost sync from `/models` where available, manual override | ☐ confirm |
-| 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace when M1 lands; reuse existing tests as behavior spec | ☐ confirm |
-| 12 | Hosting & domains | Single Linux VPS (e.g. 2–4 vCPU, 4–8 GB, local SSD) + Caddy + systemd + Litestream; `api.<domain>`, `app.<domain>`, `<domain>` | ☐ confirm |
-| 13 | Admin access model | Same users table with `role` in user/maintainer/admin; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA for staff | ☐ confirm |
+| 1 | Auth methods for MVP | Email + password (Argon2id), email verification + reset via SMTP/Resend; OAuth (GitHub/Google) later | ✅ confirmed |
+| 2 | Email delivery provider for verification/reset | Resend or any SMTP (configurable); dev mode logs links | ✅ confirmed |
+| 3 | Frontend approach | Server-rendered Askama + HTMX + small vanilla JS (Rust everywhere, no SPA build); Leptos SPA only if needed later | ✅ confirmed |
+| 4 | Public model naming | Friendly slugs (`deepseek-v4.1-flash`) mapped via `model_targets` to upstream IDs; allow slug equal to upstream ID if desired | ✅ confirmed |
+| 5 | Insufficient balance / max_tokens policy | Clamp effective `max_tokens` to what available balance covers (after prompt estimate + 16-token floor); 402 only if prompt + floor can't be covered. See §6.5 | ✅ confirmed |
+| 6 | Trial credit & min top-up | e.g. $0.25–$1 trial for verified emails; min top-up configurable; USD only | ✅ confirmed |
+| 7 | Gateway response cache | Remove entirely for MVP; price provider-side cached tokens only | ✅ confirmed |
+| 8 | Content logging | Metadata only by default; no prompt/response storage | ✅ confirmed |
+| 9 | Payments at launch | Manual admin credits + voucher codes first; stablecoin watcher next (chain/token TBD: USDC on Base?) | ✅ confirmed |
+| 10 | Price entry units | Admin enters USD per 1M tokens (input/output/cached input/cache write); stored nano-USD/token; provider cost sync from `/models` where available, manual override | ✅ confirmed |
+| 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace when M1 lands; reuse existing tests as behavior spec | ✅ confirmed |
+| 12 | Hosting & domains | Single Linux VPS (e.g. 2–4 vCPU, 4–8 GB, local SSD) + Caddy + systemd + Litestream; `api.<domain>`, `app.<domain>`, `<domain>` | ✅ confirmed |
+| 13 | Admin access model | Same users table with `role` in user/maintainer/admin; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA for staff | ✅ confirmed |
 | 14 | Cache-affinity / sticky routing | Conversation-scoped sticky routing (§7.6): key = api_key + model + session fingerprint (explicit session header → `prompt_cache_key`/`user`/`metadata.user_id` → hash of system + first user message + tool names), sliding idle TTL 3600 s, weighted rendezvous for new bindings, re-bind on fallback, affinity metrics in admin | ✅ confirmed (recommended design) |
-| 15 | Staff roles & admin control | Three roles: `user`, `maintainer` (day-to-day ops: users/credits/notes, providers, catalog/pricing, targets, vouchers/top-ups, usage, affinity clear), `admin` (everything + promote/demote staff + global settings + audit export). Credits edited only as audited ledger adjustments (including "set balance to X"). Last-admin guard. Staff TOTP 2FA. See §4.3–4.4 | ☐ confirm |
-| 16 | Usage retention & rollups | Nightly `usage_daily` aggregates kept indefinitely; raw `usage_events` pruned after 90 days (`usage_retention_days`); financial tables (ledger, top-ups, audit) permanent; deleted users anonymized in metadata | ☐ confirm |
-| 17 | Stablecoin rail & treasury | Chain/token to confirm (e.g. USDC on Base); one deposit address per user (or memo/reference); watch-only indexer + confirmations + unique tx hash; separate hardware/multisig treasury; manual review above threshold; testnet first | ☐ confirm |
+| 15 | Staff roles & admin control | Three roles: `user`, `maintainer` (day-to-day ops: users/credits/notes, providers, catalog/pricing, targets, vouchers/top-ups, usage, affinity clear), `admin` (everything + promote/demote staff + global settings + audit export). Credits edited only as audited ledger adjustments (including "set balance to X"). Last-admin guard. Staff TOTP 2FA. See §4.3–4.4 | ✅ confirmed |
+| 16 | Usage retention & rollups | Nightly `usage_daily` aggregates kept indefinitely; raw `usage_events` pruned after 90 days (`usage_retention_days`); financial tables (ledger, top-ups, audit) permanent; deleted users anonymized in metadata | ✅ confirmed |
+| 17 | Stablecoin rail & treasury | Chain/token to confirm (e.g. USDC on Base); one deposit address per user (or memo/reference); watch-only indexer + confirmations + unique tx hash; separate hardware/multisig treasury; manual review above threshold; testnet first | ✅ confirmed |
 | 18 | Playground auth & billing | Web→gateway loopback-only internal endpoint with HMAC assertion (`OSTIUM_INTERNAL_SECRET`); same pipeline, holds and model prices as API; billed to user's wallet with `source='playground'`, `api_key_id NULL`; live balance shown; previous Playground calls visible in usage/billing; chat transcripts browser-only. **Confirmed scope: Playground bills tokens/cost from the user's wallet and users see balance + previous records** | ✅ confirmed (as requested) |
-| 19 | Admin bulk email | Admin-only; verified + non-suppressed recipients; audience filters; queue + rate-limited worker via SMTP/Resend; unsubscribe link + suppression list; delivery log/stats; audited; 2FA | ☐ confirm |
-| 20 | Website theme & content pages | Admin Appearance: presets (brutalist default) + custom palette (validated hex colors → CSS variables), live preview; legal/content pages edited as sanitized Markdown with revisions/publish toggle | ☐ confirm |
+| 19 | Admin bulk email | Admin-only; verified + non-suppressed recipients; audience filters; queue + rate-limited worker via SMTP/Resend; unsubscribe link + suppression list; delivery log/stats; audited; 2FA | ✅ confirmed |
+| 20 | Website theme & content pages | Admin Appearance: presets (brutalist default) + custom palette (validated hex colors → CSS variables), live preview; legal/content pages edited as sanitized Markdown with revisions/publish toggle | ✅ confirmed |
 | 21 | Privacy page wording & no KYC | Publish `/privacy` stating: no prompt/message/completion storage, metadata-only (email, hashed credentials, usage/cost, timestamps, security IP), no KYC/identity verification, no ad/tracker cookies, no data sale, upstream processing disclosed, self-service export/delete. Accurate wording (not "zero data collected") | ✅ confirmed (required; worded accurately) |
-| 22 | Public blog | Server-rendered blog at `/blog`, `/blog/<slug>`, `/blog/tag/<tag>`, RSS + sitemap, latest posts on landing; admin-only Markdown editor with live preview, drafts, scheduling, tags, featured, cover image URL, SEO fields, aggregate view count; sanitized rendering; no comments, no third-party trackers; optional future: guest posts/authors, image uploads, newsletter | ☐ confirm |
+| 22 | Public blog | Server-rendered blog at `/blog`, `/blog/<slug>`, `/blog/tag/<tag>`, RSS + sitemap, latest posts on landing; admin-only Markdown editor with live preview, drafts, scheduling, tags, featured, cover image URL, SEO fields, aggregate view count; sanitized rendering; no comments, no third-party trackers; optional future: guest posts/authors, image uploads, newsletter | ✅ confirmed |
 
 ---
 
@@ -867,4 +867,4 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 
 ---
 
-*End of plan — awaiting sign-off on §14.*
+*End of plan — approved 2026-12-29. Implementation begins at M1.*
