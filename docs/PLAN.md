@@ -152,7 +152,7 @@ Base: `https://api.<domain>/v1`
 
 ### 4.3 Admin console (`app.<domain>/admin`, role=admin)
 
-- **Overview:** revenue, provider cost, margin, requests, tokens, error rate, cache-token savings, active users, balance liabilities, margin warnings (sell < cost).
+- **Overview:** revenue, provider cost, margin, requests, tokens, error rate, cache-token savings, active users, balance liabilities, margin warnings (sell < cost); cache-hit ratio (`cached_input / prompt`) by model and provider, affinity hit rate and fallback rate (§7.6).
 - **Providers:** CRUD (name, base URL, encrypted API key, kind, timeout, flags); enable/disable; connection test (`GET /models`); never show keys after save.
 - **Provider models & cost:** list upstream models (auto-sync from provider `/models` incl. pricing when reported, e.g. Relace) → cost per token (input/output/cached/cache-write) with source `synced` or `manual`, price effective dates, last synced.
 - **Models (catalog):** create public model (slug, name, description, context/output limits, capabilities, enabled); set/update prices with history; map one or many **targets** `(provider_model, weight, priority, enabled)`; preview routing.
@@ -278,6 +278,17 @@ model_targets(                            -- provider per model (many allowed) +
 )
 -- index: model_targets(model_id)
 
+routing_affinities(                       -- sticky routing for upstream prompt-cache continuity (see §7.6)
+  affinity_key TEXT PRIMARY KEY,          -- hex SHA-256 of (api_key_id, model_id, session fingerprint)
+  api_key_id INTEGER NOT NULL REFERENCES api_keys(id),
+  model_id INTEGER NOT NULL REFERENCES models(id),
+  provider_model_id INTEGER NOT NULL REFERENCES provider_models(id),
+  source TEXT NOT NULL DEFAULT 'new' CHECK (source IN ('new','fallback','overflow')),
+  bound_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0, fallback_count INTEGER NOT NULL DEFAULT 0
+)
+-- index: routing_affinities(expires_at), routing_affinities(model_id)
+
 -- ── Money: wallets, holds, ledger, top-ups, vouchers ────────────────────────
 wallets(
   user_id INTEGER PRIMARY KEY REFERENCES users(id),
@@ -357,6 +368,7 @@ usage_events(
   charge_nano INTEGER NOT NULL DEFAULT 0, cost_nano INTEGER NOT NULL DEFAULT 0,
   margin_nano INTEGER NOT NULL DEFAULT 0,
   hold_id TEXT, latency_ms INTEGER, ttft_ms INTEGER, upstream_request_id TEXT,
+  affinity_status TEXT,                   -- 'hit','new','fallback','expired','no_affinity'
   created_at INTEGER NOT NULL, completed_at INTEGER
 )
 -- indexes: usage_events(user_id, created_at DESC), (api_key_id, created_at),
@@ -372,7 +384,8 @@ settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
 )
 -- keys: catalog_version, signup_enabled, trial_credit_nano, default_rpm_limit,
---       min_topup_nano, maintenance_mode, content_logging_enabled (default 'false')
+--       min_topup_nano, maintenance_mode, content_logging_enabled (default 'false'),
+--       affinity_enabled ('true'), affinity_ttl_sec ('3600', sliding idle expiry)
 ```
 
 Notes:
@@ -513,6 +526,43 @@ Same pipeline: Anthropic body → validate (`max_tokens` required, default if mi
 - Health/cooldowns: in-memory per gateway; provider-level and target-level. Optional auto-disable alerting in admin UI.
 - Compatibility flags per provider: `stream_usage` (add `stream_options.include_usage`), custom headers. `kind='anthropic'` upstream reserved for later direct Anthropic providers.
 
+### 7.6 Cache-affinity routing (sticky sessions)
+
+**Problem.** Provider-side prompt caching is prefix-based and scoped to the upstream provider/model/account. If a multi-turn conversation is load-balanced randomly per request across providers, every provider switch loses the prompt cache: full input is billed again at the uncached rate (e.g. $0.10 vs $0.002 per 1M cached tokens on Relace DeepSeek — a 50× difference) and time-to-first-token increases. For agent/coding workloads, where most input tokens are repeated context, this is the single largest avoidable cost. We therefore do **not** route each request independently.
+
+**Affinity key (what "the same conversation" means).** `affinity_key = SHA-256(api_key_id, model_id, session_fingerprint)` where `session_fingerprint` is chosen in this order:
+
+1. Explicit client hint: `X-Ostium-Session` (also accept `X-Session-Id`) header — documented for SDK/agent integrations.
+2. Protocol-provided hints: OpenAI `prompt_cache_key` (preferred) or `user`; Anthropic `metadata.user_id` (Claude Code sends it).
+3. Content prefix fingerprint: SHA-256 over canonical `(system message, first user message, tool names)` — stable across all turns of a conversation, never stores raw prompt text. This works with plain OpenAI/Anthropic SDKs without extra headers.
+4. If none of the above exist (e.g. embeddings, weird bodies): no affinity → normal weighted routing.
+
+Scoping by conversation (not by the whole API key) avoids pinning unrelated workloads to one provider. A pin at `(api_key, model)` granularity is the acceptable fallback only when no session/prefix info is available; the admin can see affinity hit rates to judge whether keys are over-pinned.
+
+**Binding & selection.**
+
+- Table `routing_affinities` (plus an in-memory hot map in the gateway). An active, unexpired binding whose target, provider_model and provider are still enabled/healthy wins: route there (`affinity_status='hit'`).
+- **No binding:** select deterministically with **weighted rendezvous hashing** (highest-random-weight) over the eligible targets: `score_i = -ln(u(affinity_key, target_id)) / weight_i`. This keeps new-conversation distribution proportional to weights, makes concurrent first requests of the same conversation agree without a lock race, and changes only a small share of bindings when a target is added/removed. Insert the binding (`source='new'`).
+- **TTL:** sliding idle expiry, `affinity_ttl_sec` default **3600 s**, renewed on every hit. No fixed wall-clock cap: if a coding session runs for three hours, it stays pinned; once idle past the TTL the binding expires silently and the next request is treated as new. Provider cache eviction may happen sooner — staying pinned is never worse than switching. Expired rows are pruned periodically.
+- **Failover:** on a retryable error before any byte reaches the client, order remaining candidates by descending rendezvous score (excluding tried targets). When a fallback succeeds, **re-bind the affinity to the fallback target** (`source='fallback'`) and put the failed provider on a short cooldown — the conversation sticks to where its new cache was just written instead of ping-ponging back when the primary recovers. Charge the user only for the successful attempt. If all fail, release the hold and keep the previous binding until expiry.
+- **Soft affinity:** a pinned target is abandoned (and the binding re-pointed, `source='overflow'`) if it is disabled/removed/unhealthy, or (later, multi-node/scale) if it exceeds a configured provider concurrency or rate budget. Cache loss from overflow is recorded in `affinity_status` so admins can see it.
+- **Admin/config changes:** disabling a provider/target/model invalidates affected bindings lazily; changing weights does **not** move existing conversations (new ones use the new weights). Optional "clear affinity bindings" for a model. Setting `affinity_enabled=false` falls back to plain per-request weighted routing (not recommended for cache-heavy models).
+- **Persistence & cardinality:** hot map in gateway memory with an LRU cap (e.g. 200k bindings). Explicit-session-hint bindings are also written to `routing_affinities` (batched via the writer actor, `last_used_at`/expiry renewal at most once per minute per binding) so they survive restarts; content-fingerprint-only bindings may stay memory-only (or be sampled) because one-shot prompts would otherwise create one DB row per request. Expired rows are pruned periodically. Losing a content-fingerprint binding on restart only costs one cache miss. On later multi-node deployments the table (Postgres) + a short-TTL local cache keeps bindings global; deterministic rendezvous still resolves any cache miss consistently.
+- **Provider credentials:** if a provider later gets multiple upstream API keys/accounts for rate-limit headroom, the affinity binding targets the specific provider credential (not just the provider), so prompt-cache namespace stays consistent; credential rotation is treated like a target change (re-bind on next request).
+- **Privacy:** only keyed hashes are stored; no prompt/response text.
+
+**Metrics & economics.**
+
+- Per request: `usage_events.affinity_status` (`hit`, `new`, `fallback`, `expired`, `no_affinity`) and the existing cached-token counters.
+- Admin overview / model detail: cache-hit ratio (`cached_input_tokens / prompt_tokens`) by model **and provider**, affinity hit rate, fallback rate, cost/1k tokens with and without cache, effective margin per provider. Sell price is per public model, so provider cost and cache discount determine margin — weights should favor the providers that give the best blended cost/cache behaviour.
+- Users see cached tokens billed at the model's cached-input price in their usage rows (already in §6).
+
+**What we deliberately do not do.**
+
+- No gateway-side response cache (unchanged, §7.4).
+- No mid-stream failover or re-routing (cannot preserve a response once bytes were sent).
+- No per-request "cheapest provider" switching inside a conversation — that is exactly what destroys prompt caches. Provider choice for a new conversation can later be score-based (expected cost including cache hit odds × margin) using the metrics above, but stickiness always wins once a conversation is bound.
+
 ---
 
 ## 8. Security, privacy, abuse
@@ -571,6 +621,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Ledger invariants (property/randomized):** `available + reserved == SUM(ledger_entries)`, `reserved == SUM(active holds amounts)` (per user), no negative reserved, idempotent settlement, concurrent holds never overspend (spawn N tasks against small balance), sweep of expired holds.
 - **Integration tests with mock upstreams** (port existing mock patterns): OpenAI + Anthropic non-stream/stream, tool calls, cached-token usage, failover before/after first byte, client disconnect mid-stream, upstream timeout/500/malformed usage, 402 insufficient balance, rate-limit 429, key revoked/disabled, model mapping/weights distribution.
 - **Translation conformance:** Anthropic SSE event sequence, tool_use/tool_result mapping, usage mapping.
+- **Cache affinity tests:** same session/fingerprint sticks across turns; concurrent first requests bind to the same target; weighted rendezvous distribution matches weights across many affinity keys; sliding TTL renewal and expiry; failover re-binds to the successful fallback; disabled target invalidates binding; missing hints fall back to no-affinity weighted routing.
 - **Load tests:** gateway throughput/latency under concurrent streams; hold/settlement write throughput with writer actor; long-running stream memory profile.
 - **Security checks:** authz tests (user cannot access admin/other users' data), CSRF, session fixation, key hash-only storage, SSRF base URL validation, secret leakage grep in logs/responses, `cargo audit`.
 - **Backup/restore test:** Litestream restore to temp dir and boot services against it.
@@ -595,7 +646,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M0 — Sign-off** | Confirm §14 decisions; host/domain ready; upstream resale terms checked | Decisions recorded in this doc |
-| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, routing/failover, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events`, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass; real Relace call works through gateway; admin can add provider & public model & prices; user can create key and see requests in dashboard |
+| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; user can create key and see requests in dashboard |
 | **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402 insufficient balance, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; user usage/billing pages; admin revenue/cost/margin + ledger + users; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works |
 | **M3 — Onboarding, docs, emails, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit log; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; docs tested by copying snippets; restore drill documented |
 | **M4 — Top-ups & payments** | Voucher redemption polish; stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); admin 2FA + access hardening | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin audit covers money ops |
@@ -620,6 +671,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace when M1 lands; reuse existing tests as behavior spec | ☐ confirm |
 | 12 | Hosting & domains | Single Linux VPS (e.g. 2–4 vCPU, 4–8 GB, local SSD) + Caddy + systemd + Litestream; `api.<domain>`, `app.<domain>`, `<domain>` | ☐ confirm |
 | 13 | Admin access model | Same users table with `role='admin'`; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA | ☐ confirm |
+| 14 | Cache-affinity / sticky routing | Conversation-scoped sticky routing (§7.6): key = api_key + model + session fingerprint (explicit session header → `prompt_cache_key`/`user`/`metadata.user_id` → hash of system + first user message + tool names), sliding idle TTL 3600 s, weighted rendezvous for new bindings, re-bind on fallback, affinity metrics in admin | ☐ confirm |
 
 ---
 
