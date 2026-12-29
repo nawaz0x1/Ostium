@@ -119,7 +119,8 @@ Base: `https://api.<domain>/v1`
 | `POST /v1/messages` | Anthropic Messages; JSON + Anthropic SSE events; tools, images; streaming tool use |
 | `POST /v1/messages/count_tokens` | Free estimate; no balance hold |
 | `POST /v1/embeddings`, `/v1/responses`, other `POST /v1/*` | Optional pass-through once catalog supports non-chat models |
-| `GET /v1/models` | **Your catalog**: id/slug, display name, context limits, capabilities, your prices (per 1M tokens), cached/write prices |
+| `GET /v1/models` | **Public catalog** (no API key required by default; rate-limited): OpenAI-style list + RedPill-style rich metadata and **your prices** (see §3.1) |
+| `GET /v1/models/<slug>` | Single model object with the same shape (OpenAI `models.retrieve`-compatible) |
 | `GET /health` | Liveness |
 | `GET /v1/usage` (optional) | Account usage summary with API key auth (later) |
 
@@ -129,6 +130,61 @@ Base: `https://api.<domain>/v1`
 - **Response headers:** `X-Ostium-Request-Id`, `X-Ostium-Model`, `X-Ostium-Latency-Ms`; do **not** expose upstream provider identity to users (`X-Gateway-Provider` removed from public responses).
 - Streaming is never cached; failover is only allowed **before** the first byte is sent to the client.
 - Request limits: max body size (e.g. 8 MB), max `max_tokens`, per-key concurrency cap, upstream timeouts.
+
+### 3.1 `GET /v1/models` response — prices included (RedPill-style)
+
+Shaped like the `/v1/models` response of marketplaces such as RedPill (`pricing.prompt` / `pricing.completion` / `pricing.input_cache_read` as USD-per-token decimal strings) so model-explorer UIs and scripts can list your catalog with prices. Ostium adds human-readable `pricing_per_million` and **never reveals upstream providers**.
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "object": "model",
+      "created": 1765400000,
+      "owned_by": "ostium",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "description": "Fast general-purpose coding and chat model.",
+      "context_length": 1048576,
+      "max_output_length": 1048576,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "pricing": {
+        "prompt": "0.0000001",
+        "completion": "0.0000004",
+        "input_cache_read": "0.000000002",
+        "input_cache_write": "0.000000125"
+      },
+      "pricing_per_million": {
+        "prompt": "0.10",
+        "completion": "0.40",
+        "input_cache_read": "0.002",
+        "input_cache_write": "0.125"
+      },
+      "currency": "USD",
+      "billing_unit": "per_token",
+      "supported_parameters": ["temperature", "top_p", "max_tokens", "stop", "tools"],
+      "supported_endpoints": ["/v1/chat/completions", "/v1/messages"],
+      "supported_features": ["tools", "vision", "reasoning", "streaming"],
+      "deprecation_date": null,
+      "metadata": {}
+    }
+  ]
+}
+```
+
+Rules:
+
+- **Field mapping:** `id` = public model slug; `object:"model"`; `created` = model creation unix time; `owned_by:"ostium"`; `name`; `description`; `context_length`; `max_output_length`; `input_modalities` (default `["text"]`); `output_modalities` = `["text"]`; `supported_parameters`; `supported_endpoints` (default `["/v1/chat/completions","/v1/messages"]`); `supported_features` (`tools`, `vision`, `reasoning`, `streaming`); `deprecation_date` (ISO-8601 date or `null`); `metadata` (reserved object).
+- **`pricing`** — current `model_prices` snapshot at request time, **your selling prices only**, USD per token as trimmed decimal strings: `prompt` = uncached input, `completion` = output, `input_cache_read` = cached input, `input_cache_write` = cache write (included only when non-zero/configured).
+- **`pricing_per_million`** — the same four rates in USD per 1,000,000 tokens (human-readable, trimmed to at most 6 decimals).
+- **Formatting:** per-token = nano-per-token ÷ 1e9 with trailing zeros trimmed (`140` → `"0.00000014"`, `2` → `"0.000000002"`, `7500` → `"0.0000075"`); per-million = nano-per-token ÷ 1000 trimmed (`140` → `"0.14"`, `2` → `"0.002"`, `7500` → `"7.5"`).
+- **Hidden:** upstream provider IDs/names, upstream model IDs, provider cost rates and margins. Only public catalog data leaves the gateway.
+- **Filtering/order:** only enabled, non-removed models, ordered by `sort_order` then `id`; `deprecation_date` models stay visible until their removal date.
+- **Public by default:** `/v1/models` and `/v1/models/<slug>` work without an API key (like RedPill), rate-limited per IP; setting `public_models_endpoint=false` makes them require a key. They are never billed and never place balance holds.
+- **Caching:** `ETag` derived from `catalog_version` (and price version) + `If-None-Match` → `304`; `Cache-Control: public, max-age=60`.
+- **Single source:** `models.capabilities` JSON holds the list fields above; admin edits them with checkboxes/tag inputs. Website Models page, Playground model picker, `/docs` and `/v1/models` all render from the same snapshot.
 
 ---
 
@@ -315,7 +371,11 @@ models(                                   -- PUBLIC catalog users see and call
   slug TEXT NOT NULL UNIQUE,              -- model id exposed in API, e.g. 'deepseek-v4.1-flash'
   display_name TEXT NOT NULL, description TEXT,
   context_length INTEGER, max_output_tokens INTEGER,
-  capabilities TEXT NOT NULL DEFAULT '{}', -- JSON: {"tools":true,"vision":true,"reasoning":true}
+  capabilities TEXT NOT NULL DEFAULT '{}', -- JSON: {"tools":true,"vision":true,"reasoning":true,"streaming":true,
+                                          --        "input_modalities":["text","image"],"supported_parameters":[...],
+                                          --        "supported_endpoints":["/v1/chat/completions","/v1/messages"],
+                                          --        "supported_features":["tools","vision","reasoning","streaming"]}
+  deprecation_date INTEGER,               -- optional unix time; surfaced as ISO-8601 date in /v1/models
   enabled INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 )
@@ -532,7 +592,8 @@ settings(
 --       min_topup_nano, maintenance_mode, content_logging_enabled (default 'false'),
 --       affinity_enabled ('true'), affinity_ttl_sec ('3600', sliding idle expiry),
 --       usage_retention_days ('90'), min_output_floor ('16'),
---       site_theme (JSON palette/preset), theme_version, bulk_email_from_name/address
+--       site_theme (JSON palette/preset), theme_version, bulk_email_from_name/address,
+--       public_models_endpoint ('true')
 ```
 
 Notes:
@@ -791,6 +852,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Cache affinity tests:** same session/fingerprint sticks across turns; concurrent first requests bind to the same target; weighted rendezvous distribution matches weights across many affinity keys; sliding TTL renewal and expiry; failover re-binds to the successful fallback; disabled target invalidates binding; missing hints fall back to no-affinity weighted routing.
 - **Load tests:** gateway throughput/latency under concurrent streams; hold/settlement write throughput with writer actor; long-running stream memory profile.
 - **Security checks:** authz tests (user cannot access admin/other users' data), CSRF, session fixation, key hash-only storage, SSRF base URL validation, secret leakage grep in logs/responses, `cargo audit`.
+- **`/v1/models` pricing tests:** public list works without a key (and requires one when `public_models_endpoint=false`); each object's `pricing`/`pricing_per_million` strings match the current `model_prices` (e.g. 140 nano/token → `"0.00000014"` / `"0.14"`, 2 → `"0.000000002"` / `"0.002"`); disabled/hidden models excluded and order follows `sort_order,id`; no upstream provider id/cost/margin appears anywhere in the payload; `/v1/models/<slug>` matches the list entry; `ETag`/`If-None-Match` returns 304; price change bumps ETag immediately; requests are not billed.
 - **Import/export tests:** config bundle round-trip into a fresh DB reproduces providers/provider_models/models/prices/targets/settings/theme/pages/blog; merge upserts by natural keys without deleting unrelated rows; replace_config keeps users/wallets/ledger; dry-run counts match applied counts; API keys/secrets absent from default bundle; encrypted secrets pack round-trips with the right passphrase and fails with a wrong one; per-user bundle import is idempotent (re-run adds no duplicate ledger/usage), preserves balances via audited adjustments, and cannot be triggered by a non-admin; malformed/oversized/unknown-version bundles rejected atomically; pre-import snapshot restore works; every import writes `import_jobs` + audit.
 - **Blog tests:** draft posts hidden from public routes/RSS/sitemap; publish makes `/blog/<slug>` visible and included in RSS/sitemap; scheduled post stays hidden until its time then becomes visible; slug uniqueness/validation; Markdown sanitizer strips script/iframe/event handlers in blog bodies; archived/deleted posts disappear from listing/feeds; only admin/maintainer-permitted staff can mutate blog (permission test).
 - **Bulk email / theme / export tests:** campaign audience selection only targets verified+non-suppressed recipients, unsubscribe link honored, queue rate-limit and cancel; theme palette validation rejects non-hex/injection payloads, presets apply; Markdown sanitizer strips script/iframe/event handlers; export redaction (no password hashes, API-key hashes, provider secrets) and expiry; user self-export is scoped to own rows.
@@ -825,7 +887,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M0 — Sign-off** | Confirm §14 decisions; host/domain ready; upstream resale terms checked | Decisions recorded in this doc |
-| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), roles `user`/`maintainer`/`admin` with seeded first admin, admin-only promotion/demotion + last-admin guard, admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; maintainer can operate but cannot change roles/settings; admin can promote a user to maintainer/admin; user can create key and see requests in dashboard |
+| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), roles `user`/`maintainer`/`admin` with seeded first admin, admin-only promotion/demotion + last-admin guard, admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE), **public `/v1/models` + `/v1/models/<slug>` with RedPill-style pricing fields (§3.1)**, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; unauthenticated `GET /v1/models` returns the priced catalog with no upstream provider info; maintainer can operate but cannot change roles/settings; admin can promote a user to maintainer/admin; user can create key and see requests in dashboard |
 | **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402/effective-max_tokens clamp, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; **user post-login overview with token breakdown (input/cached/cache-write/output) and usage graphs**, full usage log + CSV, **billed Playground** (§7.7), billing page; admin revenue/cost/margin dashboard, users list/detail, credit editing via audited ledger adjustments (incl. set-balance), ledger/holds/usage explorers, provider cost/margin views; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works; user dashboard graphs/breakdown match seeded usage; Playground streams a real reply and appears billed as `source='playground'` |
 | **M3 — Onboarding, docs, blog, pages, appearance, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; **public blog** (`/blog`, `/blog/<slug>`, tags, RSS, sitemap, latest-on-landing) with **admin blog editor** (Markdown, drafts, scheduling, featured, cover URL, SEO); **Privacy/Terms/AUP/Refund/About content pages (admin Markdown editor, sanitized)**; **admin Appearance: theme presets + custom palette**; **admin data exports** (datasets, filters, CSV/ZIP, audited, expiring) + **user "Export my data"**; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit-log UI/export, system settings, banner/announcements, user notes; staff TOTP 2FA; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; `/privacy` published and true to code (no prompt storage, no KYC); admin publishes a blog post that appears at `/blog/<slug>` + RSS + sitemap and schedules another for later; admin changes theme and sees it live on landing/user app/blog; admin exports a dataset (no secrets) and user exports own data; docs tested by copying snippets; restore drill documented |
 | **M4 — Top-ups, payments, bulk email, import/export center** | Voucher redemption polish; **admin bulk email broadcasts** (compose/preview/test, audiences, queue + rate-limited worker, unsubscribe + suppression, delivery stats/cancel); **Import/Export center** (config bundle export/import, encrypted secrets pack, per-user bundles, full backup bundle, dry-run, merge/replace modes, pre-import snapshot + rollback, `import_jobs`); stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); staff access hardening (admin host allowlist/Access, 2FA audit) | Config bundle round-trips into a fresh DB; dry-run matches applied counts; per-user bundle re-import is idempotent; secrets pack fails with wrong passphrase; snapshot restore works; testnet stablecoin deposit credits once; admin sends test broadcast, unsubscribe suppresses future sends, delivery log matches; audit covers money + email + import ops |
@@ -860,6 +922,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 21 | Privacy page wording & no KYC | Publish `/privacy` stating: no prompt/message/completion storage, metadata-only (email, hashed credentials, usage/cost, timestamps, security IP), no KYC/identity verification, no ad/tracker cookies, no data sale, upstream processing disclosed, self-service export/delete. Accurate wording (not "zero data collected") | ✅ confirmed (required; worded accurately) |
 | 22 | Public blog | Server-rendered blog at `/blog`, `/blog/<slug>`, `/blog/tag/<tag>`, RSS + sitemap, latest posts on landing; admin-only Markdown editor with live preview, drafts, scheduling, tags, featured, cover image URL, SEO fields, aggregate view count; sanitized rendering; no comments, no third-party trackers; optional future: guest posts/authors, image uploads, newsletter | ✅ confirmed |
 | 23 | Export/import everything | Admin Import/Export center: versioned `ostium.config.v1` JSON config bundle (provider keys excluded by default; optional Argon2id+AES-GCM secrets pack), per-user bundles (export all or one; admin-only import; idempotent; balances via audited ledger adjustments; users export-only), full backup bundle, `dry_run` preview, `merge` / `replace_config` / `restore_full` modes, automatic pre-import DB snapshot + rollback, `import_jobs` + audit; admin-only + 2FA; SQLite/Litestream remains primary disaster-recovery | ☐ confirm |
+| 24 | Priced public `/v1/models` (RedPill-style) | `GET /v1/models` + `/v1/models/<slug>` return OpenAI list plus rich metadata and **your selling prices** in `pricing` (USD per token strings: `prompt`, `completion`, `input_cache_read`, `input_cache_write`) and `pricing_per_million`; public by default (rate-limited, toggleable); never exposes upstream providers/costs/margins; ETag caching; same snapshot powers Models page/Playground/docs. See §3.1 | ✅ confirmed (requested; fields as specified) |
 
 ---
 
