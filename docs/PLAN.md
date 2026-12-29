@@ -140,6 +140,8 @@ Base: `https://api.<domain>/v1`
 - `/docs` (or docs subdomain): quickstart with OpenAI Python/JS SDK, Anthropic SDK, Claude Code env vars, OpenCode config, curl examples, streaming notes, error codes, rate limits, cached-token explanation. **This page drives adoption — ship with M2.**
 - Signup (email + password) → verification email → login.
 - Forgot password / reset via email token.
+- **Legal & content pages** (Markdown, editable from the admin panel, sanitized rendering): `/privacy`, `/terms`, `/aup`, `/refund`, `/about`, plus landing copy and docs updates.
+  - `/privacy` is plain-language and must match what the code actually does: **we do not store your prompts, messages, or completions** — requests are proxied to upstream providers and only account/billing metadata is kept (email, hashed credentials, API-key prefix, token counts/costs, timestamps, IP for security); no selling data, no ad/tracking cookies, no training on your data; **no KYC or identity verification is required** to use the API (only an email address for the account, verification and receipts); raw usage metadata retained 90 days, financial records longer; self-service data export and account deletion. Wording is drafted at M3 against the implemented behavior and reviewed before publishing — it never claims "zero data collected", because account and billing metadata is unavoidable.
 
 ### 4.2 User dashboard (`app.<domain>`) — post-login home
 
@@ -155,10 +157,10 @@ Base: `https://api.<domain>/v1`
   - recent requests table (time, model, source/key, input/cached/output tokens, cost, latency, status, estimated badge).
 - **API keys:** create (name, optional expiry, RPM limit, spend limit, model allowlist) → secret shown once; enable/disable, revoke, last used, per-key spend/usage (masked key; link to usage filtered by key).
 - **Models:** catalog with your prices (input / output / cached input / cache write per 1M), capabilities, context limits, copyable model slug, "Try in Playground" button.
-- **Playground:** multi-turn chat UI billed to the wallet (see §7.7) — model picker with prices/context, system prompt, messages, temperature, max_tokens, streaming toggle; shows the estimated maximum cost/hold before sending and the actual input / cached / output tokens + cost after each reply; history stays in the browser only.
+- **Playground:** multi-turn chat UI billed to the wallet (see §7.7) — model picker with prices/context, system prompt, messages, temperature, max_tokens, streaming toggle; header always shows live **available / reserved balance** which updates after every reply; shows the estimated maximum cost/hold before sending and the actual input / cached / output tokens + cost after each reply; every reply is a real wallet deduction. **Previous records:** all previous Playground requests appear in the Usage log and Billing ledger (server-side metadata: model, tokens, cost, time, status; filter source = Playground); the chat transcripts themselves are kept only in the browser (`localStorage`, per device, "Clear history" button) — not on the server.
 - **Usage:** full filterable log (date range, model, API key, source, status) with per-request rows (time, model, key/source, input / cached input / cache write / output / reasoning tokens, cost, latency/TTFT, status, estimated marker), totals, CSV export and the same graphs filtered to the selection.
 - **Billing:** balance, ledger history (top-ups, charges, adjustments, promos), top-up instructions (voucher / stablecoin later), receipts/invoices later, low-balance banner + configurable email alert.
-- **Docs** link and **Account** (change password/email, active sessions, delete account with balance/top-up handling).
+- **Docs** link and **Account** (change password/email, active sessions, delete account with balance/top-up handling, **"Export my data"** = profile + usage metadata + ledger + key metadata as JSON/CSV, scoped to the user's own account).
 
 ### 4.3 Admin console (`app.<domain>/admin`) — full control surface
 
@@ -181,6 +183,9 @@ Three roles on `users.role`:
 | Promote/demote staff (`maintainer` ↔ `admin` ↔ `user`) | — | — | ✅ |
 | Admin audit log | own actions only | read-only | ✅ full + export |
 | Role management + global system configuration | — | — | ✅ |
+| Bulk email broadcasts (compose, audience, queue, delivery stats) | — | — | ✅ |
+| Website theme / appearance & legal/content pages | — | — | ✅ |
+| Data export jobs (any dataset, date/user filters) | — | ✅ | ✅ |
 
 - The first `admin` is seeded via CLI/env at setup; admins promote existing registered users (by email or id) to `maintainer` or `admin` and demote them back. **Guard:** the last active `admin` can never be demoted, deleted or suspended; role changes revoke the target's sessions and are audited.
 - No impersonation ("login as user"): staff inspect data and act through explicit, audited operations instead.
@@ -201,7 +206,10 @@ Three roles on `users.role`:
 - **Rate limits & abuse controls:** global defaults (RPM/TPM/concurrency), per-key overrides, login/signup/reset throttle settings, trial-credit rules, IP allow/deny lists (if enabled), flagged accounts, maintenance-mode toggle.
 - **System settings (admin):** signup open/closed, trial credit amount, minimum top-up, default/max `max_tokens`, upstream timeout defaults, body/header limits, affinity settings, currency display, maintenance mode, announcement/banner text shown in the user dashboard, SMTP settings + send test email, `content_logging_enabled` (default off, explicit warning modal), feature flags, session idle lifetime.
 - **Admin audit log:** append-only; every staff mutation and money action with actor, action, target, IP, timestamp, JSON diff; filter/search by actor/action/target/date; CSV export.
-- **Announcements / email (later):** compose banner/announcement, optional broadcast emails to verified users, price-change notices.
+- **Bulk email broadcasts (admin-only):** compose (subject + Markdown/HTML-sandboxed body), preview, test-send to self, choose audience (all verified users, paying users, inactive, users of a model, or pasted/selected user IDs; never unverified or suppressed addresses), schedule or send now; campaigns queue and are sent in rate-limited batches by a background worker through the configured SMTP/Resend provider; automatic unsubscribe link + `email_suppressions` list (unsubscribed/bounced/complained addresses are skipped forever); per-campaign delivery stats (queued/sent/failed/bounced) and per-recipient log; cancel queued campaign; all admin-only, 2FA-protected, audited. Transactional emails (verification, reset, low balance, receipts) remain separate system messages. Also banner/announcement text on the landing/user dashboard.
+- **Appearance / website theme (admin):** global theme settings for the public site, docs and user app: curated presets (default **Brutalist Yellow**, plus e.g. Terminal Green, Cobalt, Mono, Signal Red) and a custom palette (page background, surface, ink/text, muted, accent); live preview; saved as `settings.site_theme` and injected as CSS variables, with a theme version bump; reset to default. Only validated hex colors are accepted (regex + normalization) — no arbitrary CSS/JS/HTML fields, so no CSS injection/XSS. Admin console keeps its own readable styling (optionally follows the same palette).
+- **Content pages / legal editor (admin):** edit `/privacy`, `/terms`, `/aup`, `/refund`, `/about`, landing copy and docs snippets as Markdown with sanitized HTML rendering (no raw script/iframe/style), revision history (`content_pages` + audit), draft/publish toggle.
+- **Data export (admin):** dataset picker — users, wallets/balances, ledger, holds, usage_events, usage_daily, top-ups, vouchers + redemptions, API keys metadata, providers/provider models (config + cost, **never API keys**), models/prices/targets, audit log, email campaigns/deliveries, user notes; filters by date range/user/model/status; format CSV (multi-dataset ZIP/JSON optional); small exports stream synchronously, large ones run as background jobs (`export_jobs`) with a download link that expires (e.g. 24 h), row count and byte size; every export requires reason + is audited; secrets, hashes of API keys? (key hashes not exported; only prefix/last4/metadata), encrypted provider keys and password hashes are never included.
 - **Not in the panel (by design):** viewing user prompts/responses (content logging stays off), recovering API secrets, raw SQL/DB console, host-level shell/backups (those stay in systemd/Litestream).
 
 ### 4.4 Staff security
@@ -446,13 +454,47 @@ user_notes(                               -- internal staff notes on a user (not
   author_id INTEGER NOT NULL REFERENCES users(id), note TEXT NOT NULL, created_at INTEGER NOT NULL
 )
 -- index: user_notes(user_id, created_at), admin_audit_log(admin_id, created_at), admin_audit_log(target_type, target_id)
+
+content_pages(                            -- editable landing/legal/docs pages (sanitized Markdown)
+  slug TEXT PRIMARY KEY,                  -- 'privacy','terms','aup','refund','about','landing','docs'
+  title TEXT NOT NULL, body_md TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 1,
+  updated_by INTEGER REFERENCES users(id), updated_at INTEGER NOT NULL
+)
+
+email_campaigns(                          -- admin-only bulk email broadcasts (transactional mail is separate)
+  id TEXT PRIMARY KEY, subject TEXT NOT NULL, body_md TEXT NOT NULL,
+  audience TEXT NOT NULL,                 -- JSON: {"type":"all_verified"|"paying"|"inactive"|"model_users"|"user_ids", ...}
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','queued','sending','sent','cancelled','failed')),
+  scheduled_at INTEGER, created_by INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
+  total_recipients INTEGER NOT NULL DEFAULT 0, sent_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0
+)
+email_deliveries(
+  id INTEGER PRIMARY KEY, campaign_id TEXT NOT NULL REFERENCES email_campaigns(id),
+  user_id INTEGER REFERENCES users(id), email TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','failed','bounced','unsubscribed')),
+  provider_message_id TEXT, error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER
+)
+-- index: email_deliveries(campaign_id, status), email_deliveries(email)
+email_suppressions(email TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at INTEGER NOT NULL)
+
+export_jobs(                              -- admin data exports (also used for user self-export if async)
+  id TEXT PRIMARY KEY, requested_by INTEGER NOT NULL REFERENCES users(id),
+  dataset TEXT NOT NULL, filters TEXT, format TEXT NOT NULL DEFAULT 'csv',
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed','expired')),
+  file_path TEXT, row_count INTEGER, byte_size INTEGER, error TEXT,
+  created_at INTEGER NOT NULL, completed_at INTEGER, expires_at INTEGER
+)
+-- index: export_jobs(requested_by, created_at)
+
 settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
 )
 -- keys: catalog_version, signup_enabled, trial_credit_nano, default_rpm_limit,
 --       min_topup_nano, maintenance_mode, content_logging_enabled (default 'false'),
 --       affinity_enabled ('true'), affinity_ttl_sec ('3600', sliding idle expiry),
---       usage_retention_days ('90'), min_output_floor ('16')
+--       usage_retention_days ('90'), min_output_floor ('16'),
+--       site_theme (JSON palette/preset), theme_version, bulk_email_from_name/address
 ```
 
 Notes:
@@ -639,6 +681,7 @@ Scoping by conversation (not by the whole API key) avoids pinning unrelated work
 - **Flow:** browser → web app (`POST /app/playground/stream`, session-authenticated + CSRF) → gateway internal endpoint (`POST /internal/v1/chat/completions`, bound to `127.0.0.1`) with an HMAC-signed assertion header: `X-Ostium-Internal: v1;<unix_ts>;<user_id>;<hex_signature>` signed with `OSTIUM_INTERNAL_SECRET` (shared env on the same host). The gateway rejects non-loopback callers, bad signatures, timestamps older than 30 s, and rate-limits per user (e.g. RPM + 1–2 concurrent streams).
 - The gateway then runs the **exact same pipeline** as a public request: catalog lookup, effective-`max_tokens` clamp, balance hold (`api_key_id NULL`, `source='playground'`), weighted routing + cache affinity (keyed by user_id + model + session fingerprint), streaming with keep-alives, usage parsing, settlement, `usage_events.source='playground'`. Playground spend counts in the same wallet, usage graphs and billing history (filterable as "Playground").
 - **UI:** model picker with your prices/context, system prompt, multi-turn messages, temperature, `max_tokens`, streaming toggle; shows estimated maximum cost/hold before sending and the actual input / cached / output tokens + cost after each reply; 402/429/upstream errors shown inline. Conversation state stays in the browser (no server-side prompt storage by default).
+- **Balance & previous records:** the Playground header shows the live available/reserved balance and the estimated maximum cost before sending; after settlement it refreshes to the new balance and shows the actual tokens/cost. Every Playground reply is a normal `usage_events` row (`source='playground'`), so previous Playground calls are listed in the Usage log and Billing ledger with the same detail as API calls (filter source = Playground). Chat transcripts stay in the browser localStorage per device with a clear-history control; nothing prompt-related is stored server-side by default (an opt-in server-side transcript store is out of MVP scope because it would contradict the privacy page).
 - `/internal/*` endpoints are never exposed through the public proxy; see §8.
 
 ---
@@ -647,14 +690,16 @@ Scoping by conversation (not by the whole API key) avoids pinning unrelated work
 
 - **Passwords:** Argon2id (tuned params). **Sessions:** random 256-bit tokens, hashed in DB, HttpOnly/Secure/SameSite=Lax cookies, rotation on login, idle+absolute expiry, logout everywhere.
 - **API keys:** `sk-ost-` + 32 bytes random base62/hex; store SHA-256 hash + prefix; show once; last-used timestamp; constant-time compare not needed for hash lookup.
-- **Admin:** role checked server-side; optional TOTP 2FA (M4); recommend admin console on separate hostname or behind Cloudflare Access/IP allowlist; separate session lifetime; all admin mutations in `admin_audit_log`.
+- **Admin:** role checked server-side; staff TOTP 2FA; recommend admin console on separate hostname or behind Cloudflare Access/IP allowlist; separate session lifetime; all admin mutations in `admin_audit_log`.
+- **Bulk email / content / theme safety:** broadcasts are admin-only + 2FA + audited, rate-limited through a queue, always include an unsubscribe link, honour `email_suppressions`, and skip unverified/bounced addresses (anti-spam compliance). Markdown rendering for content pages/broadcasts strips raw HTML/script/iframe; theme input accepts validated hex colors only (no arbitrary CSS/JS).
 - **Secrets:** env file `0600` or systemd `EnvironmentFile`; `OSTIUM_ENCRYPTION_KEY` for provider keys; `OSTIUM_INTERNAL_SECRET` for web→gateway loopback assertions (Playground); DB backup encryption; never log keys, tokens, Authorization headers, or prompt content. Loopback-only `/internal/*` routes reject non-local peers and signed timestamps older than 30 s.
 - **TLS:** Caddy/nginx terminates TLS; HSTS; force HTTPS. Gateway bound to loopback/local only; public via reverse proxy. SSE: proxy buffering off, long read timeouts, compression off (or careful).
 - **Privacy:** default **metadata-only** logging (`usage_events` has no prompt/response text); no content stored for cache; error messages sanitized before returning/logging; no upstream provider identity in user-facing output.
 - **Input limits:** JSON body ≤ 8 MB; nested depth limit; header size limit; `max_tokens` cap; request timeout; max concurrent streams per key; signup/login rate limits + captcha/Turnstile if abused; trial credit anti-farming (email verification, IP/device heuristics, small amount).
 - **SSRF:** providers/base URLs editable by admin only; validate URL scheme (https/http) and optionally block link-local/metadata addresses; test connection endpoint restricted.
 - **Dependencies:** `cargo audit`/`cargo deny` in CI; pinned lockfile; minimal dependency set.
-- **Backups:** Litestream to private bucket; DB file/dir permissions `0700`/`0600`; encryption at rest if host provider supports it.
+- **Backups:** Litestream to private bucket; DB file/dir permissions `0700`/`0600`; encryption at rest if host provider supports it. Export files live outside the web root with random names, are admin-only, expire after 24 h, and never contain password hashes, API-key hashes, provider key ciphertext or plaintext secrets.
+- **Privacy claims vs code:** the published `/privacy` wording (no prompt/completion storage, metadata only, no KYC, no ad/trackers, no data sale) is enforced by defaults (`content_logging_enabled=false`, no response cache, no third-party analytics, retention job) and checked in the M3 release checklist.
 
 ---
 
@@ -690,7 +735,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Backups & DR:** Litestream continuous (RPO seconds); nightly snapshot; documented restore runbook; quarterly restore drill. Single host = single point of failure; acceptable for alpha, not for paid launch with SLA claims — keep expectations clear until multi-node/Postgres.
 - **Data growth & retention:** nightly rollup into `usage_daily`; prune raw `usage_events` older than `usage_retention_days` (default 90); ledger, top-ups and audit log are financial records and are kept long-term. Deleted users are anonymized in metadata but their financial rows remain. Monitor DB size and VACUUM/checkpoint health.
 - **Encryption key lifecycle:** `OSTIUM_ENCRYPTION_KEY` encrypts provider API keys at rest with versioned ciphertext; keep a copy in a password manager/secure offline backup outside the host (losing it means provider keys must be re-entered, DB is otherwise unusable for upstream calls). Support a rotate/re-encrypt maintenance command.
-- **Email deliverability:** dedicated sending subdomain, SPF + DKIM + DMARC configured; handle bounces/complaints; transactional emails only (verification, reset, low balance, receipts, critical service notices).
+- **Email deliverability:** dedicated sending subdomain, SPF + DKIM + DMARC configured; handle bounces/complaints; transactional emails (verification, reset, low balance, receipts, critical service notices) and admin-approved bulk broadcasts share the provider; bounce/complaint webhooks feed `email_suppressions`.
 - **Status & communication:** public status page or at least a `/status` note, incident runbook, staff alert destination (email/Telegram); advance notice to users for price changes and model deprecations (e.g. 7 days) via dashboard banner/email.
 - **SLO targets (v1):** gateway added latency p50 < 5 ms / p95 < 25 ms (excluding upstream and client); zero double-charges; no lost top-ups; RTO < 30 min from Litestream restore.
 
@@ -707,6 +752,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Cache affinity tests:** same session/fingerprint sticks across turns; concurrent first requests bind to the same target; weighted rendezvous distribution matches weights across many affinity keys; sliding TTL renewal and expiry; failover re-binds to the successful fallback; disabled target invalidates binding; missing hints fall back to no-affinity weighted routing.
 - **Load tests:** gateway throughput/latency under concurrent streams; hold/settlement write throughput with writer actor; long-running stream memory profile.
 - **Security checks:** authz tests (user cannot access admin/other users' data), CSRF, session fixation, key hash-only storage, SSRF base URL validation, secret leakage grep in logs/responses, `cargo audit`.
+- **Bulk email / theme / export tests:** campaign audience selection only targets verified+non-suppressed recipients, unsubscribe link honored, queue rate-limit and cancel; theme palette validation rejects non-hex/injection payloads, presets apply; Markdown sanitizer strips script/iframe/event handlers; export redaction (no password hashes, API-key hashes, provider secrets) and expiry; user self-export is scoped to own rows.
 - **Staff role & credit-edit tests:** permission matrix per role (user / maintainer / admin) on every sensitive route (role changes and system settings are admin-only); promotion/demotion, session invalidation on role change, last-admin guard; admin credit add/subtract/set-balance produce exactly one balanced ledger entry with reason + audit row; hold release; user-notes and audit-log access rules.
 - **Backup/restore test:** Litestream restore to temp dir and boot services against it.
 - **Shadow billing rollout:** deploy with charging computed + logged but **not deducted** for a day; reconcile against upstream dashboards manually; then enable live holds/deduction.
@@ -726,6 +772,9 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Stablecoin treasury & custody:** use a dedicated treasury wallet (hardware wallet or multisig) separate from the hot server; the server only needs a watch-only address/indexer API. Define confirmation depth (e.g. 6–12 blocks or chain-finality equivalent), reorg handling, minimum deposit, a depeg/USD-1:1 crediting policy, a manual-review threshold for large deposits, and a testnet rehearsal before mainnet. Crypto payments are irreversible — the refund policy must say so; support goodwill credits via audited adjustments.
 - **Abuse & takedown:** publish an abuse/DMCA contact and process for illegal content; reserve the right to suspend accounts; log staff actions in the audit log.
 - **Privacy operations:** document retention (raw usage metadata 90 days by default, financial records longer), user data export/delete flow, staff access policy, and that prompts are sent to upstream providers for processing (name the categories of subprocessors in the privacy policy).
+- **Privacy page content:** plain-language `/privacy` stating no prompt/completion storage, metadata-only collection, no KYC/identity verification, no ad/tracker cookies, no data sale, upstream processing, self-service export/delete; wording must stay truthful to the code (it says what minimal data *is* kept, not "nothing is collected").
+- **Bulk email compliance:** only verified opted-in-capable recipients, unsubscribe link + suppression list, physical sender identity/address in footer, provider bounce/complaint handling (CAN-SPAM/GDPR-style rules); admin-only with 2FA + audit; no marketing to unverified addresses.
+- **User exports:** self-service "Export my data" plus admin dataset exports follow data-portability expectations; exports audited and auto-expired.
 
 ---
 
@@ -736,8 +785,8 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | **M0 — Sign-off** | Confirm §14 decisions; host/domain ready; upstream resale terms checked | Decisions recorded in this doc |
 | **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), roles `user`/`maintainer`/`admin` with seeded first admin, admin-only promotion/demotion + last-admin guard, admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; maintainer can operate but cannot change roles/settings; admin can promote a user to maintainer/admin; user can create key and see requests in dashboard |
 | **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402/effective-max_tokens clamp, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; **user post-login overview with token breakdown (input/cached/cache-write/output) and usage graphs**, full usage log + CSV, **billed Playground** (§7.7), billing page; admin revenue/cost/margin dashboard, users list/detail, credit editing via audited ledger adjustments (incl. set-balance), ledger/holds/usage explorers, provider cost/margin views; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works; user dashboard graphs/breakdown match seeded usage; Playground streams a real reply and appears billed as `source='playground'` |
-| **M3 — Onboarding, docs, emails, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit-log UI/export, system settings, announcements, user notes; staff TOTP 2FA; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; docs tested by copying snippets; restore drill documented |
-| **M4 — Top-ups & payments** | Voucher redemption polish; stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); staff access hardening (admin host allowlist/Access, 2FA enforcement audit) | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin audit covers money ops |
+| **M3 — Onboarding, docs, pages, appearance, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; **Privacy/Terms/AUP/Refund/About content pages (admin Markdown editor, sanitized)**; **admin Appearance: theme presets + custom palette**; **admin data exports** (datasets, filters, CSV/ZIP, audited, expiring) + **user "Export my data"**; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit-log UI/export, system settings, banner/announcements, user notes; staff TOTP 2FA; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; `/privacy` published and true to code (no prompt storage, no KYC); admin changes theme and sees it live on landing/user app; admin exports a dataset (no secrets) and user exports own data; docs tested by copying snippets; restore drill documented |
+| **M4 — Top-ups, payments, bulk email** | Voucher redemption polish; **admin bulk email broadcasts** (compose/preview/test, audiences, queue + rate-limited worker, unsubscribe + suppression, delivery stats/cancel); stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); staff access hardening (admin host allowlist/Access, 2FA enforcement audit) | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin sends a test broadcast to a segment, unsubscribe suppresses future sends, delivery log matches; admin audit covers money + email ops |
 | **M5 — Scale path (when needed)** | Postgres migration; Redis/Valkey for holds/rate limits; second gateway node behind LB; read replicas/aggregates; price sync worker; load tests at target concurrency | Two gateway nodes settle atomically; measured latency/throughput at target load; documented runbooks |
 
 ---
@@ -763,7 +812,10 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 15 | Staff roles & admin control | Three roles: `user`, `maintainer` (day-to-day ops: users/credits/notes, providers, catalog/pricing, targets, vouchers/top-ups, usage, affinity clear), `admin` (everything + promote/demote staff + global settings + audit export). Credits edited only as audited ledger adjustments (including "set balance to X"). Last-admin guard. Staff TOTP 2FA. See §4.3–4.4 | ☐ confirm |
 | 16 | Usage retention & rollups | Nightly `usage_daily` aggregates kept indefinitely; raw `usage_events` pruned after 90 days (`usage_retention_days`); financial tables (ledger, top-ups, audit) permanent; deleted users anonymized in metadata | ☐ confirm |
 | 17 | Stablecoin rail & treasury | Chain/token to confirm (e.g. USDC on Base); one deposit address per user (or memo/reference); watch-only indexer + confirmations + unique tx hash; separate hardware/multisig treasury; manual review above threshold; testnet first | ☐ confirm |
-| 18 | Playground auth & billing | Web→gateway loopback-only internal endpoint with HMAC assertion (`OSTIUM_INTERNAL_SECRET`); same pipeline, holds and model prices as API; billed to user's wallet with `source='playground'`, `api_key_id NULL`; no API key secret exposed; conversation kept client-side only | ☐ confirm |
+| 18 | Playground auth & billing | Web→gateway loopback-only internal endpoint with HMAC assertion (`OSTIUM_INTERNAL_SECRET`); same pipeline, holds and model prices as API; billed to user's wallet with `source='playground'`, `api_key_id NULL`; live balance shown; previous Playground calls visible in usage/billing; chat transcripts browser-only. **Confirmed scope: Playground bills tokens/cost from the user's wallet and users see balance + previous records** | ✅ confirmed (as requested) |
+| 19 | Admin bulk email | Admin-only; verified + non-suppressed recipients; audience filters; queue + rate-limited worker via SMTP/Resend; unsubscribe link + suppression list; delivery log/stats; audited; 2FA | ☐ confirm |
+| 20 | Website theme & content pages | Admin Appearance: presets (brutalist default) + custom palette (validated hex colors → CSS variables), live preview; legal/content pages edited as sanitized Markdown with revisions/publish toggle | ☐ confirm |
+| 21 | Privacy page wording & no KYC | Publish `/privacy` stating: no prompt/message/completion storage, metadata-only (email, hashed credentials, usage/cost, timestamps, security IP), no KYC/identity verification, no ad/tracker cookies, no data sale, upstream processing disclosed, self-service export/delete. Accurate wording (not "zero data collected") | ✅ confirmed (required; worded accurately) |
 
 ---
 
