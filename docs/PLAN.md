@@ -141,14 +141,24 @@ Base: `https://api.<domain>/v1`
 - Signup (email + password) → verification email → login.
 - Forgot password / reset via email token.
 
-### 4.2 User dashboard (`app.<domain>`)
+### 4.2 User dashboard (`app.<domain>`) — post-login home
 
-- **Overview:** balance (available/reserved), low-balance warning, spend this month, recent requests.
-- **API keys:** create (name, optional expiry, optional RPM limit, optional monthly spend limit, optional model allowlist) → secret shown once; enable/disable, revoke, last used, per-key spend.
-- **Models:** catalog with your prices (input / output / cached input / cache write per 1M), capabilities, context limits, copyable model slug; "try it" playground optional later.
-- **Usage:** filter by date/model/key; per-request rows (time, model, tokens in/out/cached, cost, latency, status); totals; estimated-usage marker.
-- **Billing:** ledger history (top-ups, charges, adjustments, promos), top-up instructions (voucher / stablecoin later), invoices/downloads later.
-- **Account:** change password, email, delete account (respecting outstanding balance/usage).
+**Landing / Overview ("how much have I used?")** — shown immediately after login:
+
+- **Cards:** available balance, reserved (active holds), spend today / this month / all time, requests, total tokens, active API keys.
+- **Token breakdown** for selectable range (24h / 7d / 30d / 90d / all time, matching the user's local timezone display):
+  - total tokens; **input (uncached)**; **cached input** (with cache-hit % and money **saved by cache** vs the uncached input price); **cache write**; **output** (with reasoning-token sub-count); estimated-usage count; average latency.
+- **Graphs** (vanilla JS/SVG charts — no external libraries; queries against `usage_events` / `usage_daily`, hourly buckets for 24h/7d and daily buckets for 30d/90d/all):
+  - usage over time — stacked bars for input / cached / output tokens (toggle metric: tokens, requests, spend, cache savings);
+  - spend by model (bar) and tokens by model (stacked);
+  - usage by API key and by source (API vs Playground);
+  - recent requests table (time, model, source/key, input/cached/output tokens, cost, latency, status, estimated badge).
+- **API keys:** create (name, optional expiry, RPM limit, spend limit, model allowlist) → secret shown once; enable/disable, revoke, last used, per-key spend/usage (masked key; link to usage filtered by key).
+- **Models:** catalog with your prices (input / output / cached input / cache write per 1M), capabilities, context limits, copyable model slug, "Try in Playground" button.
+- **Playground:** multi-turn chat UI billed to the wallet (see §7.7) — model picker with prices/context, system prompt, messages, temperature, max_tokens, streaming toggle; shows the estimated maximum cost/hold before sending and the actual input / cached / output tokens + cost after each reply; history stays in the browser only.
+- **Usage:** full filterable log (date range, model, API key, source, status) with per-request rows (time, model, key/source, input / cached input / cache write / output / reasoning tokens, cost, latency/TTFT, status, estimated marker), totals, CSV export and the same graphs filtered to the selection.
+- **Billing:** balance, ledger history (top-ups, charges, adjustments, promos), top-up instructions (voucher / stablecoin later), receipts/invoices later, low-balance banner + configurable email alert.
+- **Docs** link and **Account** (change password/email, active sessions, delete account with balance/top-up handling).
 
 ### 4.3 Admin console (`app.<domain>/admin`) — full control surface
 
@@ -315,8 +325,8 @@ model_targets(                            -- provider per model (many allowed) +
 -- index: model_targets(model_id)
 
 routing_affinities(                       -- sticky routing for upstream prompt-cache continuity (see §7.6)
-  affinity_key TEXT PRIMARY KEY,          -- hex SHA-256 of (api_key_id, model_id, session fingerprint)
-  api_key_id INTEGER NOT NULL REFERENCES api_keys(id),
+  affinity_key TEXT PRIMARY KEY,          -- hex SHA-256 of (api_key_id or playground user_id, model_id, session fingerprint)
+  api_key_id INTEGER REFERENCES api_keys(id), -- NULL for Playground bindings (user_id is hashed into affinity_key)
   model_id INTEGER NOT NULL REFERENCES models(id),
   provider_model_id INTEGER NOT NULL REFERENCES provider_models(id),
   source TEXT NOT NULL DEFAULT 'new' CHECK (source IN ('new','fallback','overflow')),
@@ -339,7 +349,7 @@ holds(
   id TEXT PRIMARY KEY,                    -- ulid
   request_id TEXT NOT NULL UNIQUE,        -- idempotency for the whole request
   user_id INTEGER NOT NULL REFERENCES users(id),
-  api_key_id INTEGER NOT NULL REFERENCES api_keys(id),
+  api_key_id INTEGER REFERENCES api_keys(id), -- NULL for Playground requests (source='playground')
   amount_nano INTEGER NOT NULL CHECK (amount_nano >= 0),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','settled','released','expired')),
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, closed_at INTEGER
@@ -385,7 +395,8 @@ voucher_redemptions(
 -- ── Usage (metadata only — never prompt/response content by default) ───────
 usage_events(
   id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
-  user_id INTEGER NOT NULL, api_key_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL, api_key_id INTEGER, -- NULL for Playground requests
+  source TEXT NOT NULL DEFAULT 'api' CHECK (source IN ('api','playground')),
   model_id INTEGER NOT NULL, model_slug TEXT NOT NULL,
   provider_id INTEGER NOT NULL, upstream_model_id TEXT NOT NULL,
   endpoint TEXT NOT NULL,                 -- '/v1/chat/completions', '/v1/messages', ...
@@ -412,12 +423,15 @@ usage_events(
 
 usage_daily(                              -- nightly rollup for fast dashboards; raw rows can then be pruned
   day TEXT NOT NULL,                      -- 'YYYY-MM-DD' UTC
-  user_id INTEGER NOT NULL, model_id INTEGER NOT NULL, provider_id INTEGER NOT NULL, api_key_id INTEGER,
+  user_id INTEGER NOT NULL, model_id INTEGER NOT NULL, provider_id INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('api','playground')),
+  api_key_id INTEGER NOT NULL DEFAULT 0,  -- 0 = Playground / no API key
   requests INTEGER NOT NULL, errors INTEGER NOT NULL,
   input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
   charge_nano INTEGER NOT NULL DEFAULT 0, cost_nano INTEGER NOT NULL DEFAULT 0, margin_nano INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, user_id, model_id, provider_id, api_key_id)
+  PRIMARY KEY (day, user_id, model_id, provider_id, source, api_key_id)
 )
 -- raw usage_events retention: settings.usage_retention_days (default 90); ledger / topups / audit kept long-term
 
@@ -619,6 +633,14 @@ Scoping by conversation (not by the whole API key) avoids pinning unrelated work
 - No mid-stream failover or re-routing (cannot preserve a response once bytes were sent).
 - No per-request "cheapest provider" switching inside a conversation — that is exactly what destroys prompt caches. Provider choice for a new conversation can later be score-based (expected cost including cache hit odds × margin) using the metrics above, but stickiness always wins once a conversation is bound.
 
+### 7.7 Playground (in-dashboard, billed, no API-key secret needed)
+
+- The Playground is a multi-turn chat UI served by the web app at `app.<domain>/playground`. It never exposes or stores API key secrets, so it cannot call the public API with the user's key.
+- **Flow:** browser → web app (`POST /app/playground/stream`, session-authenticated + CSRF) → gateway internal endpoint (`POST /internal/v1/chat/completions`, bound to `127.0.0.1`) with an HMAC-signed assertion header: `X-Ostium-Internal: v1;<unix_ts>;<user_id>;<hex_signature>` signed with `OSTIUM_INTERNAL_SECRET` (shared env on the same host). The gateway rejects non-loopback callers, bad signatures, timestamps older than 30 s, and rate-limits per user (e.g. RPM + 1–2 concurrent streams).
+- The gateway then runs the **exact same pipeline** as a public request: catalog lookup, effective-`max_tokens` clamp, balance hold (`api_key_id NULL`, `source='playground'`), weighted routing + cache affinity (keyed by user_id + model + session fingerprint), streaming with keep-alives, usage parsing, settlement, `usage_events.source='playground'`. Playground spend counts in the same wallet, usage graphs and billing history (filterable as "Playground").
+- **UI:** model picker with your prices/context, system prompt, multi-turn messages, temperature, `max_tokens`, streaming toggle; shows estimated maximum cost/hold before sending and the actual input / cached / output tokens + cost after each reply; 402/429/upstream errors shown inline. Conversation state stays in the browser (no server-side prompt storage by default).
+- `/internal/*` endpoints are never exposed through the public proxy; see §8.
+
 ---
 
 ## 8. Security, privacy, abuse
@@ -626,7 +648,7 @@ Scoping by conversation (not by the whole API key) avoids pinning unrelated work
 - **Passwords:** Argon2id (tuned params). **Sessions:** random 256-bit tokens, hashed in DB, HttpOnly/Secure/SameSite=Lax cookies, rotation on login, idle+absolute expiry, logout everywhere.
 - **API keys:** `sk-ost-` + 32 bytes random base62/hex; store SHA-256 hash + prefix; show once; last-used timestamp; constant-time compare not needed for hash lookup.
 - **Admin:** role checked server-side; optional TOTP 2FA (M4); recommend admin console on separate hostname or behind Cloudflare Access/IP allowlist; separate session lifetime; all admin mutations in `admin_audit_log`.
-- **Secrets:** env file `0600` or systemd `EnvironmentFile`; `OSTIUM_ENCRYPTION_KEY` for provider keys; DB backup encryption; never log keys, tokens, Authorization headers, or prompt content.
+- **Secrets:** env file `0600` or systemd `EnvironmentFile`; `OSTIUM_ENCRYPTION_KEY` for provider keys; `OSTIUM_INTERNAL_SECRET` for web→gateway loopback assertions (Playground); DB backup encryption; never log keys, tokens, Authorization headers, or prompt content. Loopback-only `/internal/*` routes reject non-local peers and signed timestamps older than 30 s.
 - **TLS:** Caddy/nginx terminates TLS; HSTS; force HTTPS. Gateway bound to loopback/local only; public via reverse proxy. SSE: proxy buffering off, long read timeouts, compression off (or careful).
 - **Privacy:** default **metadata-only** logging (`usage_events` has no prompt/response text); no content stored for cache; error messages sanitized before returning/logging; no upstream provider identity in user-facing output.
 - **Input limits:** JSON body ≤ 8 MB; nested depth limit; header size limit; `max_tokens` cap; request timeout; max concurrent streams per key; signup/login rate limits + captcha/Turnstile if abused; trial credit anti-farming (email verification, IP/device heuristics, small amount).
@@ -681,6 +703,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Ledger invariants (property/randomized):** `available + reserved == SUM(ledger_entries)`, `reserved == SUM(active holds amounts)` (per user), no negative reserved, idempotent settlement, concurrent holds never overspend (spawn N tasks against small balance), sweep of expired holds.
 - **Integration tests with mock upstreams** (port existing mock patterns): OpenAI + Anthropic non-stream/stream, tool calls, cached-token usage, failover before/after first byte, client disconnect mid-stream, upstream timeout/500/malformed usage, 402 insufficient balance, rate-limit 429, key revoked/disabled, model mapping/weights distribution.
 - **Translation conformance:** Anthropic SSE event sequence, tool_use/tool_result mapping, usage mapping.
+- **User dashboard & Playground tests:** SQL aggregations for input / cached / cache-write / output / reasoning breakdown, cache-hit % and cache-savings money, hourly/daily buckets and per-model/per-key grouping match seeded events; CSV export columns; Playground HMAC auth accepts valid loopback assertions and rejects tampered/expired/non-loopback requests; playground calls bill the user with `source='playground'`, `api_key_id NULL`, and show up in usage filters.
 - **Cache affinity tests:** same session/fingerprint sticks across turns; concurrent first requests bind to the same target; weighted rendezvous distribution matches weights across many affinity keys; sliding TTL renewal and expiry; failover re-binds to the successful fallback; disabled target invalidates binding; missing hints fall back to no-affinity weighted routing.
 - **Load tests:** gateway throughput/latency under concurrent streams; hold/settlement write throughput with writer actor; long-running stream memory profile.
 - **Security checks:** authz tests (user cannot access admin/other users' data), CSRF, session fixation, key hash-only storage, SSRF base URL validation, secret leakage grep in logs/responses, `cargo audit`.
@@ -712,7 +735,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 |---|---|---|
 | **M0 — Sign-off** | Confirm §14 decisions; host/domain ready; upstream resale terms checked | Decisions recorded in this doc |
 | **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), roles `user`/`maintainer`/`admin` with seeded first admin, admin-only promotion/demotion + last-admin guard, admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; maintainer can operate but cannot change roles/settings; admin can promote a user to maintainer/admin; user can create key and see requests in dashboard |
-| **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402 insufficient balance, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; user usage/billing pages; admin revenue/cost/margin dashboard, users list/detail, credit editing via audited ledger adjustments (incl. set-balance), ledger/holds/usage explorers, provider cost/margin views; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works |
+| **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402/effective-max_tokens clamp, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; **user post-login overview with token breakdown (input/cached/cache-write/output) and usage graphs**, full usage log + CSV, **billed Playground** (§7.7), billing page; admin revenue/cost/margin dashboard, users list/detail, credit editing via audited ledger adjustments (incl. set-balance), ledger/holds/usage explorers, provider cost/margin views; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works; user dashboard graphs/breakdown match seeded usage; Playground streams a real reply and appears billed as `source='playground'` |
 | **M3 — Onboarding, docs, emails, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit-log UI/export, system settings, announcements, user notes; staff TOTP 2FA; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; docs tested by copying snippets; restore drill documented |
 | **M4 — Top-ups & payments** | Voucher redemption polish; stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); staff access hardening (admin host allowlist/Access, 2FA enforcement audit) | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin audit covers money ops |
 | **M5 — Scale path (when needed)** | Postgres migration; Redis/Valkey for holds/rate limits; second gateway node behind LB; read replicas/aggregates; price sync worker; load tests at target concurrency | Two gateway nodes settle atomically; measured latency/throughput at target load; documented runbooks |
@@ -740,6 +763,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 15 | Staff roles & admin control | Three roles: `user`, `maintainer` (day-to-day ops: users/credits/notes, providers, catalog/pricing, targets, vouchers/top-ups, usage, affinity clear), `admin` (everything + promote/demote staff + global settings + audit export). Credits edited only as audited ledger adjustments (including "set balance to X"). Last-admin guard. Staff TOTP 2FA. See §4.3–4.4 | ☐ confirm |
 | 16 | Usage retention & rollups | Nightly `usage_daily` aggregates kept indefinitely; raw `usage_events` pruned after 90 days (`usage_retention_days`); financial tables (ledger, top-ups, audit) permanent; deleted users anonymized in metadata | ☐ confirm |
 | 17 | Stablecoin rail & treasury | Chain/token to confirm (e.g. USDC on Base); one deposit address per user (or memo/reference); watch-only indexer + confirmations + unique tx hash; separate hardware/multisig treasury; manual review above threshold; testnet first | ☐ confirm |
+| 18 | Playground auth & billing | Web→gateway loopback-only internal endpoint with HMAC assertion (`OSTIUM_INTERNAL_SECRET`); same pipeline, holds and model prices as API; billed to user's wallet with `source='playground'`, `api_key_id NULL`; no API key secret exposed; conversation kept client-side only | ☐ confirm |
 
 ---
 
