@@ -150,21 +150,57 @@ Base: `https://api.<domain>/v1`
 - **Billing:** ledger history (top-ups, charges, adjustments, promos), top-up instructions (voucher / stablecoin later), invoices/downloads later.
 - **Account:** change password, email, delete account (respecting outstanding balance/usage).
 
-### 4.3 Admin console (`app.<domain>/admin`, role=admin)
+### 4.3 Admin console (`app.<domain>/admin`) — full control surface
 
-- **Overview:** revenue, provider cost, margin, requests, tokens, error rate, cache-token savings, active users, balance liabilities, margin warnings (sell < cost); cache-hit ratio (`cached_input / prompt`) by model and provider, affinity hit rate and fallback rate (§7.6).
-- **Providers:** CRUD (name, base URL, encrypted API key, kind, timeout, flags); enable/disable; connection test (`GET /models`); never show keys after save.
-- **Provider models & cost:** list upstream models (auto-sync from provider `/models` incl. pricing when reported, e.g. Relace) → cost per token (input/output/cached/cache-write) with source `synced` or `manual`, price effective dates, last synced.
-- **Models (catalog):** create public model (slug, name, description, context/output limits, capabilities, enabled); set/update prices with history; map one or many **targets** `(provider_model, weight, priority, enabled)`; preview routing.
-- **Users:** search, view balance/usage, suspend/activate, manual credit/debit with reason (ledger adjustment), recent sessions/keys, force logout.
-- **Top-ups & vouchers:** manual credits, voucher generation/redemption log, stablecoin deposits (later), failed top-ups.
-- **Usage explorer:** all requests across users (metadata only), filter by user/key/model/provider/status/date.
-- **Audit log:** every admin action (price change, credit, provider key change, user status, model toggle) with actor, IP, time, diff.
-- **Settings:** trial credit, signup open/closed, defaults for rate limits, currency display, maintenance mode.
+The admin panel is the control room for the entire business: every entity, price, balance, setting, role and record can be viewed and managed from one place. Every mutation is authorized by role, executed transactionally, and appended to `admin_audit_log` with actor, IP, time and a JSON diff.
 
-### 4.4 Admin security
+#### Roles & permissions
 
-- Admin role check on every admin route (server-side). Recommend additionally: admin on a separate hostname or behind Cloudflare Access/IP allowlist; TOTP 2FA for admins (M4); session revocation; no admin signup (promote via CLI/config).
+Three roles on `users.role`:
+
+| Capability | `user` | `maintainer` | `admin` |
+|---|---|---|---|
+| Own dashboard, keys, usage | ✅ | ✅ | ✅ |
+| View users, usage, ledger, holds, top-ups | — | ✅ | ✅ |
+| Edit user status, credits, notes, revoke sessions/keys | — | ✅ | ✅ |
+| Providers, credentials, provider models & cost sync | — | ✅ | ✅ |
+| Catalog: models, prices, targets/weights, affinity clearing | — | ✅ | ✅ |
+| Vouchers, manual top-ups, stablecoin review | — | ✅ | ✅ |
+| Usage explorer + CSV exports | — | ✅ | ✅ |
+| System settings (signup, trial, limits, maintenance, SMTP, content logging) | — | view only | ✅ |
+| Promote/demote staff (`maintainer` ↔ `admin` ↔ `user`) | — | — | ✅ |
+| Admin audit log | own actions only | read-only | ✅ full + export |
+| Role management + global system configuration | — | — | ✅ |
+
+- The first `admin` is seeded via CLI/env at setup; admins promote existing registered users (by email or id) to `maintainer` or `admin` and demote them back. **Guard:** the last active `admin` can never be demoted, deleted or suspended; role changes revoke the target's sessions and are audited.
+- No impersonation ("login as user"): staff inspect data and act through explicit, audited operations instead.
+- `maintainer` is the day-to-day operator (support, catalog, pricing, providers, credits); `admin` owns staff roles and global system configuration. Exact boundary is open decision #15.
+
+#### Capability inventory (everything in the panel)
+
+- **Dashboard / business overview:** revenue, provider cost, margin (overall, per model, per provider), margin warnings (`sell < cost`), request/token totals, input/output/cached/cache-write token split, error rate, latency, active users, wallet liabilities (available/reserved), cache-hit ratio per model/provider, affinity hit/fallback rate, upstream health/cooldown, system info (version, uptime, DB/WAL size, backup status, disk free).
+- **Users:** list/search/filter/sort; user detail (email, role, status, created, last login, balance available/reserved, lifetime top-up/spend, ledger, holds, keys, sessions, usage); edit email (marked unverified until re-verified); change status (`active` / `suspended` / `deleted` soft); **edit credits** — add, subtract, grant promo, refund, or "set balance to X" (implemented as an append-only ledger `adjustment` for the difference, reason required, audited; never a silent balance overwrite); release/cancel an active hold; suspend/revoke individual keys or all sessions; internal notes; export user data (CSV/JSON metadata); soft-delete rules (refuse if balance ≠ 0 or active holds unless balance is written off via adjustment).
+- **Roles & staff:** list staff; search a user → promote to `maintainer` or `admin`; demote; revoke staff sessions; last-admin guard; full history of role changes in the audit log. (Invite-by-email for staff can come later; MVP promotes existing accounts.)
+- **Providers:** create/edit/delete (delete only when unused) / enable/disable; name, slug, base URL, API key (set/replace/clear; encrypted at rest, shown masked only, never retrievable), kind, timeout, `stream_usage` flag, extra headers; connection test; view request/error/latency stats and cooldown state; reset cooldown.
+- **Provider models & cost:** list/sync upstream models from `GET {base_url}/models` (auto-import names, limits, pricing when reported); edit cost per token (input / output / cached input / cache write), source `synced` vs `manual`, effective date, last sync time; enable/disable individual upstream models; capabilities/limits; "sync now"; bulk cost update.
+- **Catalog (public models):** create/edit/soft-delete; slug, display name, description, context/output limits, capabilities (tools/vision/reasoning), enabled, sort order; **prices** (input / output / cached input / cache write, USD per 1M tokens, with full price history + effective date; bulk markup/reprice); **provider per model:** add/remove targets `(provider_model, weight 0–100, priority, enabled)`, effective-share preview, test-route preview; per-model affinity override/TTL and "clear affinity bindings"; mark deprecated/hidden.
+- **Routing & affinity:** target weights/priorities; affinity enabled + TTL settings; live affinity statistics (bindings count by model/provider, hit/fallback/overflow/expired rates); search/clear bindings by model, provider or user; reset provider cooldowns.
+- **Money & top-ups:** global ledger explorer (filter by user, kind, date, admin); holds explorer (active/expired/settled/released, release hold); top-ups list with status; manual top-up credit for a user; pending credit queue (vouchers, stablecoin later) with approve/reject/credit; **vouchers:** create (single/batch), amount, max redemptions, expiry, enable/disable, delete unused, redemption log; refunds/promo grants; all money ops require reason + audit.
+- **API keys:** global key list/search by prefix, user, status, last used; metadata only (never the secret — hashed); edit limits (enabled, expiry, RPM/TPM/concurrency, spend cap, allowed models); revoke/disable; force logout sessions.
+- **Usage explorer:** all requests across users (metadata only); filters: user, key, model, provider, status, stream, estimated, affinity status, date range; row detail with token breakdown, rate snapshot, cost, charge, margin, latency/TTFT, request id, error code; CSV export; error summary view.
+- **Rate limits & abuse controls:** global defaults (RPM/TPM/concurrency), per-key overrides, login/signup/reset throttle settings, trial-credit rules, IP allow/deny lists (if enabled), flagged accounts, maintenance-mode toggle.
+- **System settings (admin):** signup open/closed, trial credit amount, minimum top-up, default/max `max_tokens`, upstream timeout defaults, body/header limits, affinity settings, currency display, maintenance mode, announcement/banner text shown in the user dashboard, SMTP settings + send test email, `content_logging_enabled` (default off, explicit warning modal), feature flags, session idle lifetime.
+- **Admin audit log:** append-only; every staff mutation and money action with actor, action, target, IP, timestamp, JSON diff; filter/search by actor/action/target/date; CSV export.
+- **Announcements / email (later):** compose banner/announcement, optional broadcast emails to verified users, price-change notices.
+- **Not in the panel (by design):** viewing user prompts/responses (content logging stays off), recovering API secrets, raw SQL/DB console, host-level shell/backups (those stay in systemd/Litestream).
+
+### 4.4 Staff security
+
+- Role check (`user` / `maintainer` / `admin`) enforced server-side on every route, with permission tests per role.
+- Staff accounts (`admin` + `maintainer`) get TOTP 2FA, session revocation and stricter session lifetimes; recommend the admin console on a separate hostname or behind Cloudflare Access/IP allowlist in addition to login.
+- Last active admin guard; role changes require confirmation + reason and invalidate the target's sessions; no self-demotion while last admin.
+- Every staff mutation writes `admin_audit_log` in the same transaction as the change (or immediately, fail-closed).
+- No admin signup; the first admin is seeded by CLI/env, further admins are promoted by an existing admin.
 
 ---
 
@@ -178,7 +214,7 @@ users(
   id INTEGER PRIMARY KEY,
   email TEXT NOT NULL UNIQUE COLLATE NOCASE,
   password_hash TEXT,                     -- Argon2id; NULL only for future OAuth-only users
-  role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user','admin')),
+  role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user','maintainer','admin')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','deleted')),
   email_verified_at INTEGER,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
@@ -374,18 +410,35 @@ usage_events(
 -- indexes: usage_events(user_id, created_at DESC), (api_key_id, created_at),
 --           (model_id, created_at), (provider_id, created_at), (status_code, created_at)
 
+usage_daily(                              -- nightly rollup for fast dashboards; raw rows can then be pruned
+  day TEXT NOT NULL,                      -- 'YYYY-MM-DD' UTC
+  user_id INTEGER NOT NULL, model_id INTEGER NOT NULL, provider_id INTEGER NOT NULL, api_key_id INTEGER,
+  requests INTEGER NOT NULL, errors INTEGER NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  charge_nano INTEGER NOT NULL DEFAULT 0, cost_nano INTEGER NOT NULL DEFAULT 0, margin_nano INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, user_id, model_id, provider_id, api_key_id)
+)
+-- raw usage_events retention: settings.usage_retention_days (default 90); ledger / topups / audit kept long-term
+
 -- ── Admin audit & settings ──────────────────────────────────────────────────
 admin_audit_log(
-  id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES users(id),
+  id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES users(id), -- staff actor (maintainer or admin)
   action TEXT NOT NULL, target_type TEXT, target_id TEXT, details TEXT, ip TEXT,
   created_at INTEGER NOT NULL
 )
+user_notes(                               -- internal staff notes on a user (not visible to the user)
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  author_id INTEGER NOT NULL REFERENCES users(id), note TEXT NOT NULL, created_at INTEGER NOT NULL
+)
+-- index: user_notes(user_id, created_at), admin_audit_log(admin_id, created_at), admin_audit_log(target_type, target_id)
 settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
 )
 -- keys: catalog_version, signup_enabled, trial_credit_nano, default_rpm_limit,
 --       min_topup_nano, maintenance_mode, content_logging_enabled (default 'false'),
---       affinity_enabled ('true'), affinity_ttl_sec ('3600', sliding idle expiry)
+--       affinity_enabled ('true'), affinity_ttl_sec ('3600', sliding idle expiry),
+--       usage_retention_days ('90'), min_output_floor ('16')
 ```
 
 Notes:
@@ -458,8 +511,9 @@ hold_nano = prompt_est_tokens * sell_input_nano
 hold_nano = min(hold_nano, max_hold_per_request_setting)
 ```
 
-- If `max_tokens` is missing (Anthropic requires it; OpenAI optional), use a configured default cap.
-- Before the request: atomically move `hold_nano` from `available` → `reserved` (`BEGIN IMMEDIATE`), insert `holds` row. If `available < hold_nano` → **402 insufficient_balance** (recommended default; see open decisions).
+- `effective_max_tokens = min(requested max_tokens (or configured default), model.max_output_tokens, affordable output tokens)` where `affordable output tokens` is the largest output count whose hold still fits in `available` after covering the prompt estimate. If `effective_max_tokens` is below the configured floor (e.g. 16 tokens) or `available` cannot cover prompt estimate + floor → **402 insufficient_balance**. Otherwise the upstream request's `max_tokens` is rewritten to `effective_max_tokens` and the hold is reserved for that amount. This avoids rejecting Claude-Code-style requests with huge `max_tokens` when the remaining balance only covers a shorter reply (documented in user docs; normal `max_tokens` stop reason if the cap is hit). Open decision #5.
+- Before the request: atomically move `hold_nano` from `available` → `reserved` (`BEGIN IMMEDIATE`), insert `holds` row.
+- `hold.expires_at = now + upstream_timeout_sec + 300`: it must outlive the longest allowed stream. Holds are never expired while their request is still active; the sweep only releases stale holds left behind by crashed processes.
 - For `/v1/messages/count_tokens`: no hold.
 
 ### 6.6 Settlement
@@ -506,6 +560,8 @@ On completion (or abort):
 ### 7.2 Anthropic-format request (`POST /v1/messages`)
 
 Same pipeline: Anthropic body → validate (`max_tokens` required, default if missing) → translate to OpenAI chat-completions → run steps 1–10 → translate response back: JSON `message` with `text`/`tool_use` blocks, stop reasons, usage (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` where available), or Anthropic SSE event stream (`message_start` → `content_block_start` → deltas (`text_delta`/`input_json_delta`) → `content_block_stop` → `message_delta` → `message_stop`). Auth via `x-api-key` or Bearer.
+
+**Streaming keep-alive / proxy compatibility.** While waiting for the first upstream chunk or during long reasoning gaps, the gateway emits protocol-safe keep-alives about every 15 s — SSE comment lines (`: keepalive\n\n`) for OpenAI streams and official `event: ping` frames for Anthropic streams — so clients, load balancers and CDNs do not time out idle connections. Reverse proxies must have response buffering off and idle timeouts above the upstream timeout (see §10). Keep-alives are not logged, billed or cached.
 
 ### 7.3 Catalog & config propagation
 
@@ -610,6 +666,10 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Migrations:** checked-in SQL migrations; run by a `migrate` subcommand at deploy; `VACUUM INTO` backup before migrating; backward-compatible rollout (expand/contract) once live.
 - **Observability:** `tracing` structured logs (JSON to stderr/journald), request IDs, no secrets; `/metrics` (Prometheus text) on internal port with counters: requests by model/status, tokens, charge/cost/margin, hold failures, upstream errors/latency, stream counts, DB write latency. Alerts (healthchecks/Uptime Kuma): process down, 5xx rate, upstream error rate, DB disk > 80%, Litestream replication lag, signup failures, low balance rejects spike.
 - **Backups & DR:** Litestream continuous (RPO seconds); nightly snapshot; documented restore runbook; quarterly restore drill. Single host = single point of failure; acceptable for alpha, not for paid launch with SLA claims — keep expectations clear until multi-node/Postgres.
+- **Data growth & retention:** nightly rollup into `usage_daily`; prune raw `usage_events` older than `usage_retention_days` (default 90); ledger, top-ups and audit log are financial records and are kept long-term. Deleted users are anonymized in metadata but their financial rows remain. Monitor DB size and VACUUM/checkpoint health.
+- **Encryption key lifecycle:** `OSTIUM_ENCRYPTION_KEY` encrypts provider API keys at rest with versioned ciphertext; keep a copy in a password manager/secure offline backup outside the host (losing it means provider keys must be re-entered, DB is otherwise unusable for upstream calls). Support a rotate/re-encrypt maintenance command.
+- **Email deliverability:** dedicated sending subdomain, SPF + DKIM + DMARC configured; handle bounces/complaints; transactional emails only (verification, reset, low balance, receipts, critical service notices).
+- **Status & communication:** public status page or at least a `/status` note, incident runbook, staff alert destination (email/Telegram); advance notice to users for price changes and model deprecations (e.g. 7 days) via dashboard banner/email.
 - **SLO targets (v1):** gateway added latency p50 < 5 ms / p95 < 25 ms (excluding upstream and client); zero double-charges; no lost top-ups; RTO < 30 min from Litestream restore.
 
 ---
@@ -624,6 +684,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Cache affinity tests:** same session/fingerprint sticks across turns; concurrent first requests bind to the same target; weighted rendezvous distribution matches weights across many affinity keys; sliding TTL renewal and expiry; failover re-binds to the successful fallback; disabled target invalidates binding; missing hints fall back to no-affinity weighted routing.
 - **Load tests:** gateway throughput/latency under concurrent streams; hold/settlement write throughput with writer actor; long-running stream memory profile.
 - **Security checks:** authz tests (user cannot access admin/other users' data), CSRF, session fixation, key hash-only storage, SSRF base URL validation, secret leakage grep in logs/responses, `cargo audit`.
+- **Staff role & credit-edit tests:** permission matrix per role (user / maintainer / admin) on every sensitive route (role changes and system settings are admin-only); promotion/demotion, session invalidation on role change, last-admin guard; admin credit add/subtract/set-balance produce exactly one balanced ledger entry with reason + audit row; hold release; user-notes and audit-log access rules.
 - **Backup/restore test:** Litestream restore to temp dir and boot services against it.
 - **Shadow billing rollout:** deploy with charging computed + logged but **not deducted** for a day; reconcile against upstream dashboards manually; then enable live holds/deduction.
 - CI (`.github/workflows/ci.yml` rewrite): fmt, clippy `-D warnings`, `cargo test`, `cargo audit`; release workflow builds `ostium-web`/`ostium-gateway` archives with checksums on `v*` tags.
@@ -638,6 +699,10 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 - **Consumer disclosures:** prices per 1M tokens, cached pricing, that usage is estimated when upstream omits usage, that balances are prepaid, expiry of promo credits, no cash refunds policy.
 - **Payments (later):** stablecoin top-ups — decide chain/token (e.g. USDC on Base/Polygon/Ethereum), one deposit address per user or shared address + unique memo/reference, confirmation depth, credit at USD 1:1 (stablecoin depeg policy), idempotent tx hash crediting, reorg handling, manual review threshold, accounting records. Check local tax/KYC obligations before enabling crypto sales. Stripe/card optional later.
 - **License:** project remains PolyForm Noncommercial 1.0.0; commercial operation by the licensor is permitted. Decide CLA before accepting outside code contributions.
+- **Business identity:** legal entity/name, contact address and support email must exist before publishing ToS/Privacy/Refund pages; check local tax/VAT/bookkeeping obligations for digital services and crypto receipts.
+- **Stablecoin treasury & custody:** use a dedicated treasury wallet (hardware wallet or multisig) separate from the hot server; the server only needs a watch-only address/indexer API. Define confirmation depth (e.g. 6–12 blocks or chain-finality equivalent), reorg handling, minimum deposit, a depeg/USD-1:1 crediting policy, a manual-review threshold for large deposits, and a testnet rehearsal before mainnet. Crypto payments are irreversible — the refund policy must say so; support goodwill credits via audited adjustments.
+- **Abuse & takedown:** publish an abuse/DMCA contact and process for illegal content; reserve the right to suspend accounts; log staff actions in the audit log.
+- **Privacy operations:** document retention (raw usage metadata 90 days by default, financial records longer), user data export/delete flow, staff access policy, and that prompts are sent to upstream providers for processing (name the categories of subprocessors in the privacy policy).
 
 ---
 
@@ -646,10 +711,10 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M0 — Sign-off** | Confirm §14 decisions; host/domain ready; upstream resale terms checked | Decisions recorded in this doc |
-| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; user can create key and see requests in dashboard |
-| **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402 insufficient balance, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; user usage/billing pages; admin revenue/cost/margin + ledger + users; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works |
-| **M3 — Onboarding, docs, emails, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit log; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; docs tested by copying snippets; restore drill documented |
-| **M4 — Top-ups & payments** | Voucher redemption polish; stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); admin 2FA + access hardening | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin audit covers money ops |
+| **M1 — Foundation, accounts, catalog, shadow gateway** | Rust workspace; SQLite migrations + store/writer actor; web: signup/login/sessions/email-token flows (SMTP or dev log), user API keys (hashed), roles `user`/`maintainer`/`admin` with seeded first admin, admin-only promotion/demotion + last-admin guard, admin providers + provider_models + models + targets + prices; gateway: key auth, catalog snapshot, weighted routing/failover with **cache-affinity sticky sessions (§7.6)**, OpenAI `/v1/chat/completions` (JSON+SSE) and `/v1/models`, usage parsing & `usage_events` incl. cached tokens & affinity status, **shadow charges (logged, not deducted)** | Mock-upstream integration tests pass (incl. affinity sticky/fallback/TTL); real Relace call works through gateway and a multi-turn conversation hits upstream cached tokens while staying on one provider; admin can add provider & public model & prices; maintainer can operate but cannot change roles/settings; admin can promote a user to maintainer/admin; user can create key and see requests in dashboard |
+| **M2 — Wallets, live billing, Anthropic API** | Holds/settlement/ledger/top-up (manual credit), 402 insufficient balance, low-balance UX; Anthropic `/v1/messages` + `count_tokens` with streaming tools; user usage/billing pages; admin revenue/cost/margin dashboard, users list/detail, credit editing via audited ledger adjustments (incl. set-balance), ledger/holds/usage explorers, provider cost/margin views; price/sell margin warnings; invariant/property tests; shadow→live cutover | Concurrency/ledger tests pass; streaming + non-streaming billing exact on mock & real upstream incl. cached tokens; no negative surprises in reconciliation; Anthropic smoke tests + real Relace tool-stream works |
+| **M3 — Onboarding, docs, emails, hardening** | Public landing + `/docs` with SDK/Claude Code/OpenCode snippets & pricing table; email verification/reset + low-balance email; rate limits (RPM/TPM/concurrency), signup/login throttles, trial credit, vouchers; admin audit-log UI/export, system settings, announcements, user notes; staff TOTP 2FA; Litestream + restore drill; `/metrics` + basic alerts; graceful shutdown/drain | New user can sign up, verify, get trial credit, create key, call a model, see billing; docs tested by copying snippets; restore drill documented |
+| **M4 — Top-ups & payments** | Voucher redemption polish; stablecoin deposit watcher (chain/indexer, confirmations, idempotent `tx_hash`, admin review queue) or Stripe; invoices/receipts (basic); staff access hardening (admin host allowlist/Access, 2FA enforcement audit) | Testnet stablecoin deposit credits once; reorg/duplicate handling tested; admin audit covers money ops |
 | **M5 — Scale path (when needed)** | Postgres migration; Redis/Valkey for holds/rate limits; second gateway node behind LB; read replicas/aggregates; price sync worker; load tests at target concurrency | Two gateway nodes settle atomically; measured latency/throughput at target load; documented runbooks |
 
 ---
@@ -662,7 +727,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 2 | Email delivery provider for verification/reset | Resend or any SMTP (configurable); dev mode logs links | ☐ confirm |
 | 3 | Frontend approach | Server-rendered Askama + HTMX + small vanilla JS (Rust everywhere, no SPA build); Leptos SPA only if needed later | ☐ confirm |
 | 4 | Public model naming | Friendly slugs (`deepseek-v4.1-flash`) mapped via `model_targets` to upstream IDs; allow slug equal to upstream ID if desired | ☐ confirm |
-| 5 | Insufficient balance policy | Reject with 402 when `available < hold`; optional "clamp max_tokens to affordable" later | ☐ confirm |
+| 5 | Insufficient balance / max_tokens policy | Clamp effective `max_tokens` to what available balance covers (after prompt estimate + 16-token floor); 402 only if prompt + floor can't be covered. See §6.5 | ☐ confirm |
 | 6 | Trial credit & min top-up | e.g. $0.25–$1 trial for verified emails; min top-up configurable; USD only | ☐ confirm |
 | 7 | Gateway response cache | Remove entirely for MVP; price provider-side cached tokens only | ☐ confirm |
 | 8 | Content logging | Metadata only by default; no prompt/response storage | ☐ confirm |
@@ -670,8 +735,11 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 10 | Price entry units | Admin enters USD per 1M tokens (input/output/cached input/cache write); stored nano-USD/token; provider cost sync from `/models` where available, manual override | ☐ confirm |
 | 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace when M1 lands; reuse existing tests as behavior spec | ☐ confirm |
 | 12 | Hosting & domains | Single Linux VPS (e.g. 2–4 vCPU, 4–8 GB, local SSD) + Caddy + systemd + Litestream; `api.<domain>`, `app.<domain>`, `<domain>` | ☐ confirm |
-| 13 | Admin access model | Same users table with `role='admin'`; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA | ☐ confirm |
-| 14 | Cache-affinity / sticky routing | Conversation-scoped sticky routing (§7.6): key = api_key + model + session fingerprint (explicit session header → `prompt_cache_key`/`user`/`metadata.user_id` → hash of system + first user message + tool names), sliding idle TTL 3600 s, weighted rendezvous for new bindings, re-bind on fallback, affinity metrics in admin | ☐ confirm |
+| 13 | Admin access model | Same users table with `role` in user/maintainer/admin; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA for staff | ☐ confirm |
+| 14 | Cache-affinity / sticky routing | Conversation-scoped sticky routing (§7.6): key = api_key + model + session fingerprint (explicit session header → `prompt_cache_key`/`user`/`metadata.user_id` → hash of system + first user message + tool names), sliding idle TTL 3600 s, weighted rendezvous for new bindings, re-bind on fallback, affinity metrics in admin | ✅ confirmed (recommended design) |
+| 15 | Staff roles & admin control | Three roles: `user`, `maintainer` (day-to-day ops: users/credits/notes, providers, catalog/pricing, targets, vouchers/top-ups, usage, affinity clear), `admin` (everything + promote/demote staff + global settings + audit export). Credits edited only as audited ledger adjustments (including "set balance to X"). Last-admin guard. Staff TOTP 2FA. See §4.3–4.4 | ☐ confirm |
+| 16 | Usage retention & rollups | Nightly `usage_daily` aggregates kept indefinitely; raw `usage_events` pruned after 90 days (`usage_retention_days`); financial tables (ledger, top-ups, audit) permanent; deleted users anonymized in metadata | ☐ confirm |
+| 17 | Stablecoin rail & treasury | Chain/token to confirm (e.g. USDC on Base); one deposit address per user (or memo/reference); watch-only indexer + confirmations + unique tx hash; separate hardware/multisig treasury; manual review above threshold; testnet first | ☐ confirm |
 
 ---
 
