@@ -1,0 +1,55 @@
+//! `ostium-gateway` binary entrypoint (`api.<domain>` data-plane HTTP server).
+//!
+//! Environment variables:
+//! - `OSTIUM_DATABASE_URL`: SQLite URL (default: `sqlite://data/ostium.db`)
+//! - `OSTIUM_ENCRYPTION_KEY`: 32-byte master key for decrypting provider API keys
+//! - `OSTIUM_GATEWAY_BIND`: socket address to listen on (default: `127.0.0.1:3000`)
+
+use std::net::SocketAddr;
+
+use ostium_gateway::{GatewayState, build_gateway_router};
+use ostium_store::OstiumStore;
+use ostium_store::crypto::EncryptionKey;
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ostium_gateway=info,ostium_store=info".into()),
+        )
+        .init();
+
+    let db_url = std::env::var("OSTIUM_DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite://data/ostium.db".to_string());
+    if let Some(path) = db_url.strip_prefix("sqlite://")
+        && let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let enc_key = EncryptionKey::from_env_or_dev_default();
+    let store = OstiumStore::connect(&db_url, enc_key).await?;
+    let state = GatewayState::new(store).await?;
+    state.spawn_background_tasks();
+
+    let bind_str =
+        std::env::var("OSTIUM_GATEWAY_BIND").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
+    let addr: SocketAddr = bind_str.parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!("ostium-gateway listening on http://{addr}");
+
+    let app = build_gateway_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("ostium-gateway shutting down gracefully...");
+}
