@@ -722,3 +722,16 @@ html[data-theme="dark"] { color-scheme: dark; }
 .contact-icon { width: 40px; height: 40px; flex: none; display: inline-grid; place-items: center; border-radius: 11px; border: 2px solid var(--line-strong); box-shadow: 2px 2px 0 var(--shadow-color); font-family: var(--font-mono); font-weight: 900; font-size: 0.88rem; }
 .contact-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
 .contact-foot p { margin: 0; }
+
+.key-name-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.key-name-line .btn-sm { padding: 3px 7px; font-size: 0.68rem; }
+#api-keys > .key-create-row { margin-top: 4px; }
+
+.model-search-card { max-width: none !important; }
+.model-search-toolbar { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px 18px; }
+.model-search-toolbar .segmented { min-height: 42px; align-items: center; }
+
+.models-toolbar { display: flex; align-items: flex-end; flex-wrap: wrap; justify-content: space-between; gap: 12px 18px; margin-bottom: 16px; }
+.models-toolbar .field { flex: 1 1 280px; max-width: 560px; }
+.models-toolbar .model-view-controls { align-items: flex-end; gap: 12px; }
+.models-toolbar .segmented { min-height: 42px; align-items: center; }

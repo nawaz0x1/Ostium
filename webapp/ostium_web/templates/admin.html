@@ -451,7 +451,7 @@
                 Concurrency: {{ k.max_concurrent if k.max_concurrent is not none else '∞' }}
                 {% if k.allowed_models %}<div>Models: {{ k.allowed_models|join(', ') }}</div>{% endif %}
               </td>
-              <td class="num">${{ k.spent_nano|usd }}{% if k.spend_limit_nano is not none %}<div class="stat-sub">cap ${{ k.spend_limit_nano|usd }}</div>{% endif %}</td>
+              <td class="num">${{ k.spent_nano|usd_min2 }}{% if k.spend_limit_nano is not none %}<div class="stat-sub">cap ${{ k.spend_limit_nano|usd_min2 }}</div>{% endif %}</td>
               <td class="num">{{ k.last_used_at|ts if k.last_used_at else '—' }}</td>
               <td><div class="row-actions">
                 <button class="btn btn-sm btn-ghost" type="button" onclick="openEditKeyModal({{ k.id }})">Edit Limits</button>

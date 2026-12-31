@@ -497,7 +497,22 @@ def create_app(config: Config | None = None) -> FastAPI:
             return f"{s}K"
         return str(n)
 
+    def _usd_min2_filter(value: Any) -> str:
+        """USD with at least 2 decimal places (e.g. 0 -> 0.00, 1.5 -> 1.50, 0.001946 -> 0.001946)."""
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return "0.00"
+        plain = format_nano_usd(n)
+        if "." in plain:
+            whole, frac = plain.split(".", 1)
+            if len(frac) < 2:
+                frac = frac.ljust(2, "0")
+            return whole + "." + frac
+        return plain + ".00"
+
     templates.env.filters["usd"] = _usd_filter
+    templates.env.filters["usd_min2"] = _usd_min2_filter
     templates.env.filters["short_tokens"] = _short_tokens_filter
     templates.env.filters["rate"] = _rate_filter
     templates.env.filters["ts"] = _ts_filter
@@ -846,6 +861,11 @@ def create_app(config: Config | None = None) -> FastAPI:
             accessible_models = []
         default_model = accessible_models[0]["slug"] if accessible_models else "your-model-slug"
         gateway_base = _public_gateway_base(request, store)
+        existing_names = {k["name"] for k in keys}
+        key_seq = 1
+        while f"Key {key_seq}" in existing_names:
+            key_seq += 1
+        default_key_name = f"Key {key_seq}"
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -859,6 +879,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "usage_totals": usage_totals,
                 "gateway_base": gateway_base,
                 "default_model": default_model,
+                "default_key_name": default_key_name,
                 **{k: v for k, v in _site_context().items()},
             },
         )
@@ -1057,6 +1078,15 @@ def create_app(config: Config | None = None) -> FastAPI:
         auth = require_user(request, store, True)
         store.delete_user_api_key(auth["user"]["id"], key_id)
         return {"ok": True}
+
+    @app.post("/api/keys/{key_id}/rename")
+    def api_rename_key(key_id: int, request: Request, payload: Any = Body(...)) -> dict[str, Any]:
+        """Renames one of the owner's API keys without changing the secret."""
+        auth = require_user(request, store, True)
+        body = _mapping(payload)
+        name = _require_str(body, "name")
+        store.rename_api_key(auth["user"]["id"], key_id, name)
+        return {"ok": True, "name": name.strip()}
 
     @app.post("/api/keys/{key_id}/attach-secret")
     def api_attach_key_secret(

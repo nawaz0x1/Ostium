@@ -938,6 +938,21 @@ class Store:
                     raise not_found("API key not found")
                 raise forbidden("Revoked API keys cannot be resumed; create a new key")
 
+    def rename_api_key(self, user_id: int, key_id: int, new_name: str) -> None:
+        """Renames one of the user's API keys (owner-only; does not change the secret)."""
+        clean = (new_name or "").strip()
+        if not clean:
+            raise validation("key name is required")
+        if len(clean) > 80:
+            raise validation("key name is too long (max 80 chars)")
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE api_keys SET name = ? WHERE id = ? AND user_id = ?",
+                (clean, key_id, user_id),
+            )
+            if cur.rowcount == 0:
+                raise not_found("API key not found")
+
     def attach_api_key_secret(self, user_id: int, key_id: int, raw_secret: str) -> None:
         """Enables copy-later for a legacy hash-only key by verifying and encrypting its secret.
 

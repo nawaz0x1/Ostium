@@ -9,12 +9,6 @@
     <p class="card-sub">Search available models and compare live selling prices per 1M tokens.</p>
   </div>
   <div class="row-actions">
-    <div class="model-view-controls">
-      <div class="segmented" role="group" aria-label="Model view">
-        <button type="button" class="seg-btn active" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
-        <button type="button" class="seg-btn" data-model-view="table" onclick="setModelView('table')">Table</button>
-      </div>
-    </div>
     {% if current_user %}
       <a class="btn" href="/app">Dashboard</a>
     {% else %}
@@ -34,12 +28,18 @@
   </div>
 </div>
 
-<div class="card model-search-card">
+<div class="models-toolbar">
   <div class="field">
     <label for="modelSearch">Search models</label>
     <input id="modelSearch" type="search" placeholder="Search by model name, slug or description…" oninput="filterModels()" autocomplete="off">
   </div>
-  <div class="stat-sub" id="modelCount">Showing {{ models|length }} model{% if models|length != 1 %}s{% endif %}</div>
+  <div class="model-view-controls">
+    <span class="stat-sub" id="modelCount">Showing {{ models|length }} model{% if models|length != 1 %}s{% endif %}</span>
+    <div class="segmented" role="group" aria-label="Model view">
+      <button type="button" class="seg-btn active" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
+      <button type="button" class="seg-btn" data-model-view="table" onclick="setModelView('table')">Table</button>
+    </div>
+  </div>
 </div>
 
 <div class="model-grid" id="modelsGrid">

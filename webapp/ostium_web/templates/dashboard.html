@@ -92,6 +92,46 @@
     <span class="badge badge-manual">{{ keys|length }} key{% if keys|length != 1 %}s{% endif %}</span>
   </div>
 
+  <div class="key-create-row">
+    <div class="field">
+      <label for="keyName">Key name</label>
+      <input id="keyName" type="text" value="{{ default_key_name }}" placeholder="Key 1" autocomplete="off" maxlength="80">
+      <div class="stat-sub">Default name <strong>{{ default_key_name }}</strong> — edit before creating, or rename later.</div>
+    </div>
+    <button class="btn" type="button" onclick="createKey()">+ Create API Key</button>
+  </div>
+  <details class="advanced-options">
+    <summary>Advanced limits &amp; model allowlist (optional)</summary>
+    <div class="form-grid" style="margin-top:12px">
+      <div class="field">
+        <label for="keyRpm">Requests / minute limit</label>
+        <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keyTpm">Tokens / minute limit</label>
+        <input id="keyTpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keyConcurrency">Max concurrent streams</label>
+        <input id="keyConcurrency" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keySpendLimit">Lifetime spend cap (USD)</label>
+        <input id="keySpendLimit" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
+      </div>
+      <div class="field wide">
+        <label for="keyModels">Model allowlist (comma-separated slugs)</label>
+        <input id="keyModels" type="text" placeholder="model-slug-1, model-slug-2" autocomplete="off">
+      </div>
+    </div>
+  </details>
+  <p class="hint">
+    Leave advanced fields blank for no limit. Keys are encrypted at rest so you can <strong>Copy</strong> them later.
+    <strong>Pause</strong> temporarily disables a key (requests get 403) and <strong>Resume</strong> re-enables it instantly;
+    <strong>Delete</strong> removes it permanently. Legacy hash-only keys can use <strong>Link Existing Secret</strong> or
+    <strong>Replace with Copyable Key</strong>.
+  </p>
+
   <div id="newKeyBox" class="secret-box" hidden>
     <div class="secret-head">
       <strong>New API key created</strong>
@@ -193,45 +233,6 @@ codex</pre>
     </div>
   </div>
 
-  <div class="key-create-row">
-    <div class="field">
-      <label for="keyName">Key name</label>
-      <input id="keyName" type="text" placeholder="e.g. Claude Code" autocomplete="off">
-    </div>
-    <button class="btn" type="button" onclick="createKey()">+ Create API Key</button>
-  </div>
-  <details class="advanced-options">
-    <summary>Advanced limits &amp; model allowlist (optional)</summary>
-    <div class="form-grid" style="margin-top:12px">
-      <div class="field">
-        <label for="keyRpm">Requests / minute limit</label>
-        <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-      </div>
-      <div class="field">
-        <label for="keyTpm">Tokens / minute limit</label>
-        <input id="keyTpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-      </div>
-      <div class="field">
-        <label for="keyConcurrency">Max concurrent streams</label>
-        <input id="keyConcurrency" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-      </div>
-      <div class="field">
-        <label for="keySpendLimit">Lifetime spend cap (USD)</label>
-        <input id="keySpendLimit" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
-      </div>
-      <div class="field wide">
-        <label for="keyModels">Model allowlist (comma-separated slugs)</label>
-        <input id="keyModels" type="text" placeholder="model-slug-1, model-slug-2" autocomplete="off">
-      </div>
-    </div>
-  </details>
-  <p class="hint">
-    Leave advanced fields blank for no limit. Keys are encrypted at rest so you can <strong>Copy</strong> them later.
-    <strong>Pause</strong> temporarily disables a key (requests get 403) and <strong>Resume</strong> re-enables it instantly;
-    <strong>Delete</strong> removes it permanently. Legacy hash-only keys can use <strong>Link Existing Secret</strong> or
-    <strong>Replace with Copyable Key</strong>.
-  </p>
-
   <div class="table-wrap" style="margin-top:14px">
     <table class="table">
       <thead>
@@ -248,7 +249,11 @@ codex</pre>
       <tbody>
         {% for k in keys %}
           <tr>
-            <td><strong>{{ k.name }}</strong>
+            <td>
+              <div class="key-name-line">
+                <strong id="keyName_{{ k.id }}">{{ k.name }}</strong>
+                <button class="btn btn-sm btn-ghost" type="button" onclick="renameKey({{ k.id }})" title="Edit key name">✎ Rename</button>
+              </div>
               {% if k.rpm_limit or k.tpm_limit or k.max_concurrent or k.allowed_models %}
                 <div class="stat-sub">
                   {% if k.rpm_limit %}RPM {{ k.rpm_limit }}{% endif %}
@@ -269,7 +274,7 @@ codex</pre>
               {% endif %}
               {% if not k.secret_stored and not k.revoked_at %}<div class="stat-sub" title="Only the SHA-256 hash was stored when this key was created; copy is impossible until you link its existing secret or replace it.">Legacy key — secret not stored</div>{% endif %}
             </td>
-            <td class="num">${{ k.spent_nano|usd }}</td>
+            <td class="num">${{ k.spent_nano|usd_min2 }}</td>
             <td class="num">{% if k.created_at %}{{ k.created_at|ts }}{% else %}—{% endif %}</td>
             <td class="num">{% if k.last_used_at %}{{ k.last_used_at|ts }}{% else %}—{% endif %}</td>
             <td>
@@ -575,7 +580,8 @@ async function createKey() {
   const concEl = document.getElementById('keyConcurrency');
   const spendEl = document.getElementById('keySpendLimit');
   const modelsEl = document.getElementById('keyModels');
-  const name = (nameEl.value || '').trim() || 'Default Key';
+  const inputName = (nameEl.value || '').trim();
+  const name = inputName || 'Key 1';
   const rpmRaw = (rpmEl.value || '').trim();
   const tpmRaw = (tpmEl.value || '').trim();
   const concRaw = (concEl.value || '').trim();
@@ -616,13 +622,26 @@ async function createKey() {
   copyBtn.textContent = 'Copy';
   box.hidden = false;
   showKeySetup(secret);
-  nameEl.value = '';
+  const m = name.match(/^Key (\d+)$/);
+  nameEl.value = m ? ('Key ' + (parseInt(m[1], 10) + 1)) : '';
   rpmEl.value = '';
   tpmEl.value = '';
   concEl.value = '';
   spendEl.value = '';
   modelsEl.value = '';
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function renameKey(id) {
+  const nameEl = document.getElementById('keyName_' + id);
+  const current = nameEl ? nameEl.textContent.trim() : '';
+  const next = prompt('Rename API key', current);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed) { alert('Key name is required.'); return; }
+  if (trimmed.length > 80) { alert('Key name must be 80 characters or fewer.'); return; }
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id) + '/rename', { name: trimmed });
+  if (data) window.location.reload();
 }
 
 async function pauseKey(id) {

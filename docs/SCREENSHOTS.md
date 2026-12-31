@@ -50,9 +50,10 @@ database (seeded with a demo user, providers, models, markup, API keys and sampl
 
 - Unified **sidebar workspace** (Dashboard, Usage & Spend, API Keys, Recent Requests, Billing, Account, Docs, Admin), balance and ledger summary, and an interactive **Usage & Spend** bar chart
   with **Spend / Tokens** toggle and ranges (Today, Yesterday, Week, Month, Year, Last 6 months).
-- Own API keys with **Copy** (encrypted copy-later), **Pause**/**Resume** (resumable disable) and
-  **Delete**, optional RPM / TPM / max-concurrent / spend cap / model allowlist, plus legacy-key
-  **Link Existing Secret** / **Replace with Copyable Key** options.
+- Own API keys with editable default names (`Key 1`, `Key 2`, …), inline **✎ Rename**, **Copy**
+  (encrypted copy-later), **Pause**/**Resume** (resumable disable) and **Delete**, optional
+  RPM / TPM / max-concurrent / spend cap / model allowlist, plus legacy-key **Link Existing Secret** /
+  **Replace with Copyable Key** options. Spend values show at least 2 decimals.
 - Recent requests include token breakdown, cache hits (`cached_input_tokens`), latency, affinity
   status and spend.
 

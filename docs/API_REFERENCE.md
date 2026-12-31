@@ -140,6 +140,7 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `POST /api/keys/{id}/reveal` | CSRF-protected owner-only reveal/copy of the decrypted key secret (legacy keys without encrypted storage return 404; revoked keys 403) |
 | `POST /api/keys/{id}/attach-secret` | `{secret}` — link an existing legacy key's raw secret: verifies SHA-256 against `key_hash`, encrypts/stores it so Copy works later; mismatch → 400 |
 | `POST /api/keys/{id}/replace` | create a new copyable key with the same name/limits/allowed models, encrypt it, and pause the old legacy key; returns `{"key": meta, "secret": "sk-ost-..."}` |
+| `POST /api/keys/{id}/rename` | `{name}` (CSRF, owner-only) — rename a key later without changing its secret; dashboard defaults new keys to `Key 1`, `Key 2`, … and supports inline **Rename** |
 | `POST /api/keys/{id}/pause` | temporarily pause own key (`enabled=0`, resumable; gateway rejects requests with 403 `key_disabled`) |
 | `POST /api/keys/{id}/resume` | resume a paused own key (`enabled=1`) |
 | `DELETE /api/keys/{id}` | soft-revoke own key permanently (legacy API; dashboard uses Pause/Delete) |
