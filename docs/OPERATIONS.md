@@ -6,6 +6,8 @@ Companion to [`SETUP.md`](SETUP.md) (installation/deployment) and [`ARCHITECTURE
 
 ## 1. Local / Development Run Commands
 
+Quickest boot for the whole system: `./run.sh start` (add `status`, `logs`, `stop`, `restart`). Details in [`SETUP.md`](SETUP.md) §3; manual commands below.
+
 ```bash
 # Rust gateway release build
 make build                       # target/release/ostium-gateway

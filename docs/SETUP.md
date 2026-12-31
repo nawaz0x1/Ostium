@@ -65,6 +65,23 @@ Because the processes are separate, restarting the Python `ostium-web` for UI or
 
 ## 3. Local Quickstart (Development)
 
+### One-command boot: `./run.sh`
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate && pip install -r webapp/requirements-dev.txt
+./run.sh start      # boots Rust gateway (:3000) + Python webapp (:3001), logs in data/logs/
+./run.sh status     # shows PIDs + /health
+./run.sh logs       # tail logs
+./run.sh stop       # graceful stop
+```
+
+`./run.sh` creates `data/.enc_key` if absent, uses `data/ostium.db`, exports the shared
+`OSTIUM_ENCRYPTION_KEY` to both processes, sources `./.env` if present, builds
+`target/release/ostium-gateway` via cargo if missing, waits for both `/health` endpoints, and
+prints URLs + admin credentials. Override defaults with `OSTIUM_DATA_DIR`, `OSTIUM_GATEWAY_BIND`,
+`OSTIUM_WEB_BIND`, `OSTIUM_ADMIN_EMAIL`, `OSTIUM_ADMIN_PASSWORD`, `OSTIUM_WEB_PYTHON`,
+`OSTIUM_GATEWAY_BIN`. Use the explicit manual steps below if you prefer foreground processes.
+
 ### Step 3.1 — Clone & Verify the Build
 
 ```bash

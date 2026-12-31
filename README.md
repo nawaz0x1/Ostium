@@ -89,6 +89,20 @@ flowchart LR
 
 > **Full step-by-step guide:** see [`docs/SETUP.md`](docs/SETUP.md) for the complete local walkthrough, provider/model configuration via UI or `curl`, client SDK snippets, production systemd + Caddy + Litestream deployment, and troubleshooting.
 
+### One-command boot (whole system)
+
+```bash
+./run.sh start      # starts Rust gateway (:3000) + Python webapp (:3001), waits for /health
+./run.sh status     # PID + health for both services
+./run.sh logs       # tail recent logs
+./run.sh stop       # stop both
+./run.sh restart    # rebuild/restart both
+```
+
+`run.sh` auto-creates `data/.enc_key`, creates `data/ostium.db`, builds `ostium-gateway` if missing,
+loads optional `./.env`, logs to `data/logs/`, and seeds the admin account. Requires Python webapp
+dependencies installed (`pip install -r webapp/requirements.txt`, or a venv at `.venv/`).
+
 ### 1. Build & run tests
 
 ```bash
