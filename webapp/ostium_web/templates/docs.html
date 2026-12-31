@@ -220,6 +220,7 @@ codex</pre>
     <li><code>503</code> no healthy upstream target — admin should check Provider Health and link a target.</li>
     <li>OpenAI routes return <code>{"error":{"message","type","code"}}</code>; Anthropic routes return <code>{"type":"error","error":{"type","message"}}</code>.</li>
     <li>Optional sticky-cache hint header: <code>X-Ostium-Session: my-session-id</code> (multi-turn conversations stay pinned automatically too).</li>
+    <li><strong>Sticky affinity vs prompt cache:</strong> <code>Affinity = HIT</code> means your session stayed on the same provider; actual <code>CACHED</code> tokens are reported by the upstream. Upstream prompt caching needs a long identical prefix (typically ~1024+ tokens); the first request writes the cache (<code>CACHED 0</code>) and the next identical long request should show cached tokens. Tiny prompts usually will not cache.</li>
   </ul>
   <div class="table-wrap" style="margin-top:12px">
     <table class="table">

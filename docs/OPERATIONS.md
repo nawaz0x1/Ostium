@@ -88,6 +88,7 @@ Fresh DBs default to `shadow_billing_enabled=true` (metering recorded, wallets u
 | Provider test says SSRF/address not allowed | Provider resolves to link-local/metadata address; use a routable/private upstream URL |
 | Sync says `Synced 0 model costs` | Provider `/models` lacks recognized pricing fields; set manual costs in Upstream Models; check provider slug/key |
 | Auto-markup skipped `missing_upstream_cost` | Upstream reported `$0` input+output; set manual provider costs |
+| **CACHED tokens stay 0 even though Affinity = HIT** | **Affinity HIT only means the gateway routed sticky to the same provider; it does not guarantee the upstream cached the prompt.** Upstream prompt caching requires a sufficiently long identical prefix (typically ~1024+ tokens on DeepSeek/Relace; verified live: 2016-token prompt → first call cached 0, second/third calls cached 1536 tokens). Very short prompts (e.g. 9 tokens), changing system/first-message/tool prefixes, or provider-side TTL eviction will show `CACHED 0`. Also the first call only writes cache (`cached=0` is expected); the second identical call should hit. Gateway parses Relace/OpenAI `prompt_tokens_details.cached_tokens` automatically. |
 | `SELL < COST` warning | Raise selling price/markup or fix manual cost |
 | Gateway 401/403 | Key revoked/disabled/expired, or key allowlist blocks model, or user suspended |
 | Gateway 429 | API key RPM/TPM/max_concurrent limit or auth server rate limit; edit in Admin → API Keys |
