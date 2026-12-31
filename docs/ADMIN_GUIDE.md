@@ -54,7 +54,7 @@ Each model row shows ID, name/slug, pricing mode badge (`AUTO +X% (basis)` + fix
 
 Row actions:
 - **Edit Model** — metadata (display name, description, context length, max output, sort order, visibility), automatic markup on/off, markup % override (blank inherits global), fixed overrides for input/output/cached/cache-write (blank inherits global), max vs weighted basis.
-- **Auto-Markup** — same percentage + fixed-point controls with clear hints showing inherited global defaults; save triggers immediate repricing of the model.
+- **Auto-Markup** — same percentage + fixed-point controls with clear hints/preview showing inherited global defaults; save triggers immediate repricing of the model. **Percent input convention (UI):** `20` or `20%` = +20.00%; a bare fraction `< 1` such as `0.2` is auto-interpreted as a fraction = +20.00% (so `0.2` = `20%`); to explicitly mean 0.20% write `0.2%`. A live preview under every markup field shows the exact percent/basis points before saving. Raw API `markup_percent` remains a standard percent number (`20` = +20%, `0.2` = +0.20%).
 - **Manual Price** — set explicit sell prices $/1M and disable auto-markup (`source='manual'`).
 - **Hide / Publish** — toggles `enabled` (hidden models disappear from `/v1/models` and routing).
 - **Clear Affinity** — removes sticky conversation bindings for this model.

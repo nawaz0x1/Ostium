@@ -94,6 +94,12 @@ class DocsTest(unittest.TestCase):
                 "modelSelect",
             ):
                 self.assertIn(needle, html, f"/docs missing {needle!r}")
+            admin_template = (
+                REPO_ROOT / "webapp" / "ostium_web" / "templates" / "admin.html"
+            ).read_text(encoding="utf-8")
+            self.assertIn("parseMarkupInput", admin_template)
+            self.assertIn("normalizeMarkupPercent", admin_template)
+            self.assertIn("Fraction detected", admin_template)
             r2 = client.get("/connect", follow_redirects=False)
             self.assertIn(r2.status_code, (301, 302, 303, 307, 308))
         finally:

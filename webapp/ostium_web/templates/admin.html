@@ -450,7 +450,7 @@
           <div class="field"><label for="setInterval">Sync interval (sec, min 60; used in interval mode)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
           <div class="field"><label for="setPctEnabled">Percentage markup</label><label class="check-field"><input id="setPctEnabled" type="checkbox" {% if settings.percentage_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply percentage markup to all models</label></div>
           <div class="field"><label for="setFixedEnabled">Fixed-point markup</label><label class="check-field"><input id="setFixedEnabled" type="checkbox" {% if settings.fixed_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply fixed add-ons to all models</label></div>
-          <div class="field"><label for="setMarkupPct">Default markup (%)</label><input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setMarkupPct">Default markup (%)</label><input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}><div id="setMarkupPreview" class="stat-sub"></div></div>
           <div class="field"><label for="setFixIn">Default fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
           <div class="field"><label for="setFixOut">Default fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
           <div class="field"><label for="setFixCache">Default fixed cached ($/1M)</label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
@@ -590,6 +590,40 @@ function fmtPctFromBps(bps) {
   const frac = Math.abs(n % 100).toString().padStart(2, '0');
   return whole + '.' + frac;
 }
+/**
+ * Markup input parser for admin forms.
+ * Accepted forms:
+ *   "20" or "20%"  -> +20.00% (2000 bps)
+ *   "0.2" (value < 1 without % sign) -> treated as a fraction -> +20.00% (2000 bps)
+ *   "0.2%"         -> explicitly +0.20% (20 bps)
+ * Returns { percent: string to send to API, bps, preview, fractionNote }.
+ */
+function parseMarkupInput(raw) {
+  let s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (s === '') {
+    return { percent: '', bps: null, preview: 'Blank = inherit the global default markup.', fractionNote: false };
+  }
+  let explicitPercent = false;
+  if (s.endsWith('%')) { explicitPercent = true; s = s.slice(0, -1).trim(); }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) {
+    return { percent: s, bps: null, preview: 'Invalid markup percentage.', fractionNote: false };
+  }
+  let pct = n;
+  let fractionNote = false;
+  if (!explicitPercent && n > 0 && n < 1) {
+    pct = n * 100;
+    fractionNote = true;
+  }
+  const bps = Math.round(pct * 100);
+  const preview = (fractionNote ? 'Fraction detected → treated as ' + String(Number(pct.toFixed(2))) + '% → ' : '') +
+    '+' + String(Number(pct.toFixed(2))) + '% markup (' + bps + ' bps)';
+  return { percent: String(pct), bps, preview, fractionNote };
+}
+function normalizeMarkupPercent(raw) {
+  const parsed = parseMarkupInput(raw);
+  return parsed.bps === null ? String(raw === undefined || raw === null ? '' : raw).trim() : parsed.percent;
+}
 function findProvider(id) { return (ADMIN.providers || []).find((p) => Number(p.id) === Number(id)); }
 function findProviderModel(id) { return (ADMIN.provider_models || []).find((p) => Number(p.id) === Number(id)); }
 function findModel(id) { return (ADMIN.models || []).find((m) => Number(m.id) === Number(id)); }
@@ -654,6 +688,18 @@ function makeField(f) {
     hint.className = 'stat-sub';
     hint.textContent = f.hint;
     wrap.appendChild(hint);
+  }
+  if (f.name === 'markup_percent') {
+    const preview = document.createElement('div');
+    preview.className = 'stat-sub markup-preview';
+    const update = () => {
+      const parsed = parseMarkupInput(input.value);
+      preview.textContent = parsed.preview;
+      preview.style.color = parsed.bps === null && input.value.trim() !== '' ? 'var(--danger)' : 'var(--muted)';
+    };
+    input.addEventListener('input', update);
+    update();
+    wrap.appendChild(preview);
   }
   return wrap;
 }
@@ -864,7 +910,7 @@ function openAddModelModal() {
       { name: 'auto_markup_enabled', label: 'Automatic markup (percentage + fixed)', type: 'checkbox', value: true },
       { name: 'percentage_markup_enabled', label: 'Use percentage markup', type: 'checkbox', value: true },
       { name: 'fixed_markup_enabled', label: 'Use fixed-point markup', type: 'checkbox', value: true },
-      { name: 'markup_percent', label: 'Markup (%)', value: s.default_markup_percent || '50', hint: 'Enter percentage points: 20 means +20%. 0.2 means +0.20%. Leave blank to inherit global default.' },
+      { name: 'markup_percent', label: 'Markup (%)', value: s.default_markup_percent || '50', hint: 'Enter 20 (or 20%) for +20%. A fraction like 0.2 is auto-treated as +20% too; write 0.2% for +0.20%. Blank = inherit global.' },
       { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: s.default_fixed_input_per_million || '0' },
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: s.default_fixed_output_per_million || '0' },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: s.default_fixed_cached_input_per_million || '0' },
@@ -890,7 +936,7 @@ function editModel(id) {
       { name: 'auto_markup_enabled', label: 'Automatic markup enabled', type: 'checkbox', value: m.auto_markup_enabled },
       { name: 'percentage_markup_enabled', label: 'Use percentage markup on this model', type: 'checkbox', value: m.percentage_markup_enabled !== false },
       { name: 'fixed_markup_enabled', label: 'Use fixed-point markup on this model', type: 'checkbox', value: m.fixed_markup_enabled !== false },
-      { name: 'markup_percent', label: 'Markup (%) override (blank = global default)', value: m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : '', hint: '20 means +20% (2000 bps); 0.2 means +0.20% (20 bps). Blank inherits the global default.' },
+      { name: 'markup_percent', label: 'Markup (%) override (blank = global default)', value: m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : '', hint: 'Enter 20 or 20% for +20%; fraction 0.2 is auto-treated as +20%; write 0.2% for +0.20%. Blank = inherit global.' },
       { name: 'fixed_input_per_million', label: 'Fixed input override ($/1M, blank = global)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '' },
       { name: 'fixed_output_per_million', label: 'Fixed output override ($/1M, blank = global)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '' },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached override ($/1M, blank = global)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '' },
@@ -899,7 +945,10 @@ function editModel(id) {
       { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: m.enabled },
       { name: 'sort_order', label: 'Sort order', type: 'number', value: m.sort_order },
     ],
-    onSubmit: (p) => apiCall('/admin/api/models/' + id, p, 'PUT'),
+    onSubmit: (p) => {
+      p.markup_percent = normalizeMarkupPercent(p.markup_percent);
+      return apiCall('/admin/api/models/' + id, p, 'PUT');
+    },
   });
 }
 function editMarkup(id) {
@@ -915,14 +964,17 @@ function editMarkup(id) {
       { name: 'auto_markup_enabled', label: 'Enable automatic markup', type: 'checkbox', value: m.auto_markup_enabled },
       { name: 'percentage_markup_enabled', label: 'Apply percentage markup on this model', type: 'checkbox', value: m.percentage_markup_enabled !== false },
       { name: 'fixed_markup_enabled', label: 'Apply fixed-point markup on this model', type: 'checkbox', value: m.fixed_markup_enabled !== false },
-      { name: 'markup_percent', label: 'Percentage markup (%)', value: pct, placeholder: 'blank = global ' + (s.default_markup_percent || '50') + '%', hint: 'Applies to input, output, cached and cache-write buckets.' },
+      { name: 'markup_percent', label: 'Percentage markup (%)', value: pct, placeholder: 'blank = global ' + (s.default_markup_percent || '50') + '%', hint: 'Enter 20 or 20% for +20%; fraction 0.2 is auto-treated as +20%; write 0.2% for +0.20%. Applies to all token buckets.' },
       { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_input_per_million || '0') },
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_output_per_million || '0') },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_cached_input_per_million || '0') },
       { name: 'fixed_cache_write_per_million', label: 'Fixed cache-write add-on ($/1M)', value: fixed.cache_write_nano !== null && fixed.cache_write_nano !== undefined ? fmtRate(fixed.cache_write_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_cache_write_per_million || '0') },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
     ],
-    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/auto-markup', p, 'POST'),
+    onSubmit: (p) => {
+      p.markup_percent = normalizeMarkupPercent(p.markup_percent);
+      return apiCall('/admin/api/models/' + id + '/auto-markup', p, 'POST');
+    },
   });
 }
 function editManualPrice(id) {
@@ -1156,7 +1208,7 @@ async function saveAllSettings() {
     auto_price_sync_interval_sec: parseInt(document.getElementById('setInterval').value || '3600', 10),
     percentage_markup_enabled: document.getElementById('setPctEnabled').checked,
     fixed_markup_enabled: document.getElementById('setFixedEnabled').checked,
-    default_markup_percent: document.getElementById('setMarkupPct').value.trim(),
+    default_markup_percent: normalizeMarkupPercent(document.getElementById('setMarkupPct').value),
     default_fixed_input_per_million: document.getElementById('setFixIn').value.trim() || '0',
     default_fixed_output_per_million: document.getElementById('setFixOut').value.trim() || '0',
     default_fixed_cached_input_per_million: document.getElementById('setFixCache').value.trim() || '0',
@@ -1212,5 +1264,16 @@ async function runImport() {
     alert(err.message);
   }
 }
+(function initMarkupPreview() {
+  const input = document.getElementById('setMarkupPct');
+  const preview = document.getElementById('setMarkupPreview');
+  if (!input || !preview) return;
+  const update = () => {
+    const parsed = parseMarkupInput(input.value);
+    preview.textContent = parsed.preview + ' · enter 20 or 20% for +20%, or fraction 0.2 for +20%; write 0.2% for +0.20%.';
+  };
+  input.addEventListener('input', update);
+  update();
+})();
 </script>
 {% endblock %}

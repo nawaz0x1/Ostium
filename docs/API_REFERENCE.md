@@ -149,7 +149,7 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `GET /admin/api/models` | public models admin view (auto-markup/fixed overrides/current_sell/price_source/margin warning) |
 | `POST /admin/api/models` | create `{slug, display_name, description?, context_length?, max_output_tokens?, input_per_million?..., auto_markup_enabled?, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?, enabled?, sort_order?}`; slug matching an upstream model ID auto-links target + prices immediately |
 | `PUT /admin/api/models/{id}` | partial metadata/auto-markup/visibility update |
-| `POST /admin/api/models/{id}/auto-markup` | `{auto_markup_enabled, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?}` → immediate reprice report |
+| `POST /admin/api/models/{id}/auto-markup` | `{auto_markup_enabled, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?}` → immediate reprice report. API `markup_percent` is standard percent (`20` = +20%, `0.2` = +0.20%); the admin UI additionally auto-converts bare fractions `< 1` like `0.2` to 20% and shows a live preview. |
 | `POST /admin/api/models/{id}/price` | manual sell rates `{input_per_million, output_per_million, cached_input_per_million?, cache_write_per_million?, disable_auto_markup?}` |
 | `DELETE /admin/api/models/{id}` / `POST .../enable` | hide/publish model |
 | `GET /admin/api/models/{id}/targets` | list targets |
