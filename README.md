@@ -212,7 +212,6 @@ benchmarks/
 docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
   DB_BENCHMARK.md           # SQLite read/write capacity benchmark methodology & sample results
-  ADMIN_GUIDE.md
   ARCHITECTURE.md           # Design choices, request lifecycle, routing, billing, security, code map
   ADMIN_GUIDE.md            # Every admin console feature + admin API cheat-sheet
   API_REFERENCE.md          # OpenAI + Anthropic gateway API and control-plane JSON API
