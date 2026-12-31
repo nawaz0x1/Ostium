@@ -1,10 +1,10 @@
-# Continuous integration for the Ostium Rust workspace.
+# Continuous integration for the Ostium Rust gateway + Python control plane.
 #
 # Runs on every push to `main` and on every pull request:
-#   1. `cargo fmt --check`      — formatting must match rustfmt defaults
-#   2. `cargo clippy -D warnings` — no lint warnings allowed (see AGENTS.md §3)
-#   3. `cargo test --workspace` — unit tests + end-to-end mock-upstream tests
-#   4. `cargo build --release`  — produces ostium-gateway + ostium-web artifacts
+#   1. Rust: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`
+#   2. Python webapp: install requirements + run pytest end-to-end tests against the
+#      freshly built Rust `ostium-gateway` binary and mock upstreams
+#   3. Build release artifacts: `target/release/ostium-gateway` + `webapp/`
 name: CI
 
 on:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   check:
-    name: fmt · clippy · test
+    name: fmt · clippy · Rust tests · Python webapp tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -30,6 +30,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Cache cargo registry and target dir
         uses: Swatinem/rust-cache@v2
@@ -40,8 +45,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test
+      - name: Rust tests
         run: cargo test --workspace
+
+      - name: Install Python webapp dependencies
+        run: python -m pip install -r webapp/requirements-dev.txt
+
+      - name: Python webapp unit + end-to-end tests
+        run: |
+          cargo build -p ostium-gateway
+          PYTHONPATH=webapp python -m pytest -q webapp/tests
 
   build:
     name: release build
@@ -56,13 +69,16 @@ jobs:
       - name: Cache cargo registry and target dir
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build release gateway binary
         run: cargo build --release --workspace
 
-      - name: Upload binaries
+      - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ostium-linux-x86_64
           path: |
             target/release/ostium-gateway
-            target/release/ostium-web
+            webapp/ostium_web
+            webapp/requirements.txt
+            webapp/pyproject.toml
+            migrations

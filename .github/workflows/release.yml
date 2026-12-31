@@ -1,9 +1,9 @@
-# Tag-triggered release workflow for the Ostium Rust workspace.
+# Tag-triggered release workflow for Ostium (Rust gateway + Python control plane).
 #
 # Push a tag like `v0.2.0-alpha.0` whose version matches `[workspace.package].version`
-# in the root Cargo.toml. The workflow verifies the version, runs the full test suite,
-# builds both binaries, packages them with docs + migrations, and publishes a GitHub
-# release with SHA-256 checksums. Tags containing alpha/beta/rc are marked prerelease.
+# in the root Cargo.toml. The workflow verifies the version, runs Rust + Python tests,
+# builds `ostium-gateway`, packages it with the Python `webapp/`, migrations and docs,
+# and publishes a GitHub release with SHA-256 checksums.
 name: Release
 
 on:
@@ -26,6 +26,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Cache cargo registry and target dir
         uses: Swatinem/rust-cache@v2
 
@@ -41,21 +46,30 @@ jobs:
             exit 1
           fi
 
-      - name: Test
+      - name: Rust tests
         run: cargo test --workspace
 
-      - name: Build release binaries
+      - name: Build release gateway binary
         run: cargo build --release --workspace
+
+      - name: Install Python webapp dependencies
+        run: python -m pip install -r webapp/requirements-dev.txt
+
+      - name: Python webapp tests
+        run: PYTHONPATH=webapp python -m pytest -q webapp/tests
 
       - name: Package release assets
         run: |
           set -euo pipefail
           NAME="ostium-${GITHUB_REF_NAME}-linux-x86_64"
           mkdir -p "dist/${NAME}/docs"
-          cp target/release/ostium-gateway target/release/ostium-web "dist/${NAME}/"
+          cp target/release/ostium-gateway "dist/${NAME}/"
+          cp -r webapp "dist/${NAME}/webapp"
+          rm -rf "dist/${NAME}/webapp/.pytest_cache"
+          find "dist/${NAME}/webapp" -type d -name __pycache__ -prune -exec rm -rf {} +
           cp -r migrations "dist/${NAME}/"
           cp README.md LICENSE SECURITY.md CHANGELOG.md AGENTS.md "dist/${NAME}/"
-          cp docs/SETUP.md docs/PLAN.md "dist/${NAME}/docs/"
+          cp docs/SETUP.md docs/WEBAPP_TRANSITION.md docs/PLAN.md "dist/${NAME}/docs/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
           ls -lh dist
@@ -72,15 +86,18 @@ jobs:
             ${{ env.ASSET }}
             ${{ env.ASSET_SHA }}
           body: |
-            **Ostium ${{ github.ref_name }}** — prebuilt Linux x86_64 binaries (`ostium-gateway` + `ostium-web`).
+            **Ostium ${{ github.ref_name }}** — Rust data-plane gateway (`ostium-gateway`) + Python control-plane webapp (`webapp/`).
 
             ```bash
             sha256sum -c ostium-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
             tar -xzf ostium-${{ github.ref_name }}-linux-x86_64.tar.gz
             cd ostium-${{ github.ref_name }}-linux-x86_64
+            python3 -m venv .venv && . .venv/bin/activate
+            pip install -r webapp/requirements.txt
             ```
 
-            Follow `docs/SETUP.md` inside the archive for first-run and production (systemd + Caddy + Litestream) setup.
-            SQLite is statically bundled; no system database libraries are required.
+            Follow `docs/SETUP.md` in the archive for first-run and production setup
+            (Python `ostium-web` on `:3001`, Rust `ostium-gateway` on `:3000`, systemd,
+            Caddy SSE config, Litestream backups).
 
             See [CHANGELOG.md](https://github.com/nawaz0x1/Ostium/blob/main/CHANGELOG.md) for changes and known limitations.
