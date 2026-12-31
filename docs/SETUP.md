@@ -2,7 +2,9 @@
 
 This guide walks you step-by-step through setting up **Ostium** locally for development/testing and deploying it in production on a Linux VPS with **systemd**, **Caddy** (automatic HTTPS + SSE streaming support), and **Litestream** (continuous SQLite backups).
 
-> **Repository note:** `main` is a pure Rust workspace (`ostium-core`, `ostium-store`, `ostium-gateway`, `ostium-web`). The legacy single-binary C prototype was removed from `main` to avoid confusion and remains available only in the `v0.1.0-alpha` git tag.
+> **Architecture note:** the data-plane gateway (`ostium-gateway`, `:3000`) is Rust for hyper-fast SSE/JSON proxying, while the control-plane web app (`ostium-web`, `:3001`) is Python (FastAPI + Jinja2) for a feature-rich, easy-to-iterate UI. Both share the same SQLite WAL DB, migrations, encryption key and security contract. See [`WEBAPP_TRANSITION.md`](WEBAPP_TRANSITION.md) for the full rationale and compatibility contract.
+>
+> **Repository note:** the legacy single-binary C prototype was removed from `main` to avoid confusion and remains available only in the `v0.1.0-alpha` git tag.
 
 ---
 
@@ -23,26 +25,39 @@ This guide walks you step-by-step through setting up **Ostium** locally for deve
 
 ## 1. System Overview
 
-Ostium runs as **two lightweight Rust binaries** sharing **one SQLite (WAL) database**:
+Ostium runs as **two lightweight processes** sharing **one SQLite (WAL) database**: a Rust data-plane binary (`ostium-gateway`) and a Python control-plane webapp (`ostium-web`):
 
 | Binary | Default Bind | Public Hostname | Purpose |
 |---|---|---|---|
-| `ostium-web` | `127.0.0.1:3001` | `<domain>` & `app.<domain>` | Landing page, signup/login, user dashboard (API keys, wallet balance, usage), and `/admin` staff console (providers, `/models` sync, 50% + fixed-point auto-markup, targets, credits, roles, settings). |
-| `ostium-gateway` | `127.0.0.1:3000` | `api.<domain>` | High-concurrency OpenAI-compatible data plane (`GET /v1/models`, `POST /v1/chat/completions`, JSON + SSE streaming), sticky cache-affinity routing, pre-first-byte failover, and background provider price sync. |
+| `ostium-web` (Python FastAPI + Jinja2) | `127.0.0.1:3001` | `<domain>` & `app.<domain>` | Landing page, signup/login, user dashboard (API keys, wallet balance, usage), and `/admin` control room: all users (credits, roles, status, email, notes), all API keys & request limits, providers with live health tests, upstream costs, public models with per-model percentage + fixed markup/manual prices/targets, global settings, config export/import, audit log. |
+| `ostium-gateway` (Rust) | `127.0.0.1:3000` | `api.<domain>` | High-concurrency OpenAI-compatible data plane (`GET /v1/models`, `POST /v1/chat/completions`, JSON + SSE streaming), sticky cache-affinity routing, pre-first-byte failover, and background provider price sync. |
 
-Because the binaries are separate, restarting `ostium-web` for UI or admin updates **never drops active SSE inference streams** on `ostium-gateway`.
+Because the processes are separate, restarting the Python `ostium-web` for UI or admin updates **never drops active SSE inference streams** on the Rust `ostium-gateway`.
+
+### Admin console feature highlights (`/admin`)
+
+- **Overview:** revenue, upstream cost/margin, requests, tokens, and **provider health** (Alive/Unreachable, HTTP status, latency, last test message).
+- **Providers:** add/edit/delete, test connectivity, sync `/models` & reprice, per-provider health badge.
+- **Upstream Models:** edit manual cost per 1M for input/output/cached/cache-write, context/output limits, enable/disable, delete.
+- **Public Models:** per-model metadata edit, automatic markup with **both percentage and fixed-point add-ons** (input/output/cached/cache-write), max vs weighted basis, manual pricing, target linking (select upstream model from dropdown, weight, priority), remove target, hide/publish, clear cache-affinity bindings.
+- **Users:** view balances/reserved/lifetime spend; add/deduct credits or **set exact balance**; role changes (admin only, last-admin guard); suspend/activate (admin only); change email; internal notes; create API keys for any user.
+- **API Keys:** global key list across users; edit RPM/TPM/concurrency limits, lifetime spend cap, allowed model allowlist, expiry, enabled state; revoke.
+- **Settings:** auto price sync, interval, default markup %, fixed in/out/cached/cache-write add-ons, signups, public `/v1/models`, shadow billing, affinity on/off/TTL, min output floor, trial credit.
+- **Export / Import:** download `ostium.config.v1` JSON (settings + providers + provider models + public models + price history + targets); optional admin-only provider secrets export; upload/paste bundle and import with `dry_run` preview, `merge`, or `replace_config`; all imports audited.
+- **Audit Log:** append-only history of every mutation.
 
 ---
 
 ## 2. Prerequisites
 
 - **OS:** Linux (x86_64 or aarch64), macOS, or WSL2.
-- **Rust Toolchain:** Rust `1.85+` (Edition 2024 supported). Install via [rustup](https://rustup.rs):
+- **Rust Toolchain (gateway):** Rust `1.85+` (Edition 2024 supported). Install via [rustup](https://rustup.rs):
   ```bash
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   source "$HOME/.cargo/env"
   rustc --version
   ```
+- **Python (webapp):** Python `3.11+` (3.12/3.13/3.14 supported) with `venv` and `pip`. Verify with `python3 --version`.
 - **Utilities:** `openssl` (to generate secrets), `curl`, and optionally `jq` and `sqlite3`.
   *(SQLite itself is bundled into Ostium via `libsqlite3-sys`, so no system `-dev` database libraries are required to compile!)*
 
@@ -56,18 +71,23 @@ Because the binaries are separate, restarting `ostium-web` for UI or admin updat
 git clone https://github.com/nawaz0x1/Ostium.git
 cd Ostium
 
-# Optional: run the same checks CI runs (fmt + clippy -D warnings + all tests)
-make check
+# 1. Build the Rust gateway binary
+make build        # cargo build --release --workspace -> target/release/ostium-gateway
 
-# Build optimized release binaries
-make build        # equivalent to: cargo build --release --workspace
+# 2. Create the Python virtualenv and install webapp dependencies
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r webapp/requirements-dev.txt
+
+# 3. Optional: run the same checks CI runs (Rust fmt/clippy/tests + Python webapp pytest suite)
+make check
 ```
 
-Compiled binaries are placed in:
-- `./target/release/ostium-web`
-- `./target/release/ostium-gateway`
+Compiled / runnable artifacts:
+- Rust data-plane binary: `./target/release/ostium-gateway`
+- Python control-plane app: `webapp/` (run with `PYTHONPATH=webapp python3 -m ostium_web`)
 
-> **Using a prebuilt release archive instead of building from source?** Download the `ostium-v*-linux-x86_64.tar.gz` asset from the GitHub Releases page, verify its `.sha256` file, extract it, and run `./ostium-web` / `./ostium-gateway` directly — SQLite is statically bundled, so no `-dev` packages are needed. SQL migrations are compiled into `ostium-store` via `sqlx::migrate!("../../migrations")`; the `migrations/` folder in the archive is included for reference/auditing and is not required at runtime.
+> **Using a prebuilt release archive instead of building from source?** Download the `ostium-v*-linux-x86_64.tar.gz` asset from the GitHub Releases page, verify its `.sha256` file, extract it, create a venv (`python3 -m venv .venv && . .venv/bin/activate`) and `pip install -r webapp/requirements.txt`. The archive layout is `./ostium-gateway` (already built), `./webapp/`, `./migrations/`, `./docs/` — skip Steps 3.1 build commands and start `./ostium-gateway` instead of `./target/release/ostium-gateway`. SQLite is statically bundled, so no `-dev` packages are needed for the version of Python or operating system.
 
 ### Step 3.2 — Generate Your Master Encryption Key
 
@@ -81,21 +101,24 @@ chmod 600 data/.enc_key
 
 > **Important:** Back up `OSTIUM_ENCRYPTION_KEY` in a password manager in production. If you lose it, encrypted upstream provider API keys in SQLite cannot be decrypted and would need to be re-entered.
 
-### Step 3.3 — Start `ostium-web` (Control Plane on `:3001`)
+### Step 3.3 — Start `ostium-web` (Python Control Plane on `:3001`)
 
-In **Terminal 1**:
+In **Terminal 1** (with the virtualenv activated):
 
 ```bash
+source .venv/bin/activate
 export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
 export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
 export OSTIUM_WEB_BIND="127.0.0.1:3001"
 export OSTIUM_ADMIN_EMAIL="admin@ostium.local"
 export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
 
-./target/release/ostium-web
+PYTHONPATH=webapp python3 -m ostium_web
+# Alternative production-style command:
+# PYTHONPATH=webapp uvicorn ostium_web.main:app --host 127.0.0.1 --port 3001 --proxy-headers
 ```
 
-On first boot, `ostium-web` creates `data/ostium.db` in WAL mode, runs embedded SQL migrations (`migrations/0001_initial.sql`), and seeds your initial `admin` user (`admin@ostium.local`).
+On first boot, `ostium-web` creates `data/ostium.db` in WAL mode, applies the shared SQL migrations (`migrations/0001_initial.sql`, `migrations/0002_control_plane.sql`), and seeds your initial `admin` user (`admin@ostium.local`). It is fully compatible with an existing database created by the Rust gateway/store.
 
 ### Step 3.4 — Start `ostium-gateway` (Data Plane on `:3000`)
 
@@ -122,7 +145,7 @@ curl -s http://127.0.0.1:3000/health | jq .
 ### Step 3.5 — Verify, Stop & Reset Local State
 
 - **Check both ports are listening:** `ss -ltnp | grep -E ':(3000|3001)'`
-- **Watch logs:** both binaries log to stderr; prefix commands with `RUST_LOG=ostium_gateway=debug,ostium_store=debug,ostium_web=debug` for more detail. The seeded admin log line confirms `ostium-web` created the account.
+- **Watch logs:** both processes log to stderr (Python also logs to stdout/uvicorn); set `RUST_LOG=debug` for verbose Rust logs and Python debug logging. The `ensured initial admin user` log line confirms `ostium-web` created the account.
 - **Stop the services:** press `Ctrl+C` in each terminal (both handle graceful shutdown).
 - **Reset a local dev database completely** (deletes users, providers, encrypted keys, wallets, usage):
   ```bash
@@ -138,6 +161,7 @@ curl -s http://127.0.0.1:3000/health | jq .
   export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
   export OSTIUM_WEB_BIND="127.0.0.1:3001"
   export OSTIUM_GATEWAY_BIND="127.0.0.1:3000"
+  export OSTIUM_AUTH_RATE_LIMIT_PER_MIN=60
   EOF
   chmod 600 data/dev.env
   source data/dev.env   # run in both terminals before starting the binaries
@@ -434,9 +458,21 @@ sudo mkdir -p /opt/ostium/bin /var/lib/ostium /etc/ostium
 sudo chown -R ostium:ostium /var/lib/ostium
 sudo chmod 700 /var/lib/ostium
 
-# Copy compiled release binaries
-sudo cp target/release/ostium-gateway target/release/ostium-web /opt/ostium/bin/
-sudo chmod 755 /opt/ostium/bin/ostium-gateway /opt/ostium/bin/ostium-web
+# Install the Rust gateway binary and the Python webapp
+# Source checkout: build first (`make build`); prebuilt archive: replace source paths with ./ostium-gateway, ./webapp, ./migrations
+sudo cp target/release/ostium-gateway /opt/ostium/bin/
+sudo chmod 755 /opt/ostium/bin/ostium-gateway
+sudo rm -rf /opt/ostium/webapp /opt/ostium/migrations
+sudo cp -r webapp /opt/ostium/webapp
+sudo cp -r migrations /opt/ostium/migrations
+sudo chown -R ostium:ostium /opt/ostium/migrations
+sudo rm -rf /opt/ostium/webapp/.pytest_cache
+sudo find /opt/ostium/webapp -type d -name __pycache__ -prune -exec rm -rf {} +
+sudo chown -R ostium:ostium /opt/ostium/webapp
+sudo python3 -m venv /opt/ostium/venv
+sudo /opt/ostium/venv/bin/pip install --upgrade pip
+sudo /opt/ostium/venv/bin/pip install -r /opt/ostium/webapp/requirements.txt
+sudo chown -R ostium:ostium /opt/ostium/venv
 ```
 
 Create `/etc/ostium/ostium.env` (`chmod 600`):
@@ -449,7 +485,8 @@ OSTIUM_WEB_BIND=127.0.0.1:3001
 OSTIUM_SECURE_COOKIES=true
 OSTIUM_ADMIN_EMAIL=admin@yourdomain.com
 OSTIUM_ADMIN_PASSWORD=<strong-initial-admin-password>
-RUST_LOG=ostium_gateway=info,ostium_web=info,ostium_store=info
+OSTIUM_AUTH_RATE_LIMIT_PER_MIN=60
+RUST_LOG=info
 ```
 
 ```bash
@@ -465,7 +502,7 @@ Create `/etc/systemd/system/ostium-web.service`:
 
 ```ini
 [Unit]
-Description=Ostium Control Plane & Admin Web Server
+Description=Ostium Control Plane (Python FastAPI webapp)
 After=network-online.target
 Wants=network-online.target
 
@@ -473,9 +510,13 @@ Wants=network-online.target
 Type=simple
 User=ostium
 Group=ostium
-WorkingDirectory=/var/lib/ostium
+WorkingDirectory=/opt/ostium/webapp
 EnvironmentFile=/etc/ostium/ostium.env
-ExecStart=/opt/ostium/bin/ostium-web
+Environment=PYTHONPATH=/opt/ostium/webapp
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ostium/venv/bin/python -m ostium_web
+# Or with multiple workers behind uvicorn:
+# ExecStart=/opt/ostium/venv/bin/uvicorn ostium_web.main:app --host 127.0.0.1 --port 3001 --workers 2 --proxy-headers
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
@@ -602,7 +643,9 @@ dbs:
 | `OSTIUM_ADMIN_EMAIL` | `ostium-web` | First boot | — | Email for initial seeded `admin` user (idempotent if already created). |
 | `OSTIUM_ADMIN_PASSWORD` | `ostium-web` | First boot | — | Password (min 8 chars) for initial seeded `admin` user. |
 | `OSTIUM_SECURE_COOKIES` | `ostium-web` | Yes (HTTPS) | `false` | Set `true` behind HTTPS reverse proxy so session cookies carry `; Secure`. |
-| `RUST_LOG` | both | No | `info` | `tracing` log filter (e.g. `ostium_gateway=info,ostium_store=info`). |
+| `OSTIUM_AUTH_RATE_LIMIT_PER_MIN` | `ostium-web` | No | `60` | Per-IP sliding-window limit for login/signup attempts per minute. |
+| `OSTIUM_MIGRATIONS_DIR` | `ostium-web` | No | auto-detected | Override path to shared `migrations/*.sql` directory. |
+| `RUST_LOG` | both | No | `info` | Log verbosity (`debug` enables verbose mode in both processes). |
 
 ---
 
@@ -633,7 +676,9 @@ dbs:
 
 | Symptom | Cause & Fix |
 |---|---|
-| `decryption failed (wrong OSTIUM_ENCRYPTION_KEY)` | `ostium-web` and `ostium-gateway` were started with different `OSTIUM_ENCRYPTION_KEY` values. Ensure both read the exact same `/etc/ostium/ostium.env`. |
+| `decryption failed (wrong encryption key / corrupted ciphertext)` | `ostium-web` and `ostium-gateway` were started with different `OSTIUM_ENCRYPTION_KEY` values. Ensure both read the exact same `/etc/ostium/ostium.env`. |
+| `ModuleNotFoundError: No module named 'fastapi'` | Activate the virtualenv and install `webapp/requirements.txt` (or run with `/opt/ostium/venv/bin/python` in systemd). |
+| `could not locate migrations/0001_initial.sql` | Start `ostium-web` from the repo/archive root (where `migrations/` exists) or set `OSTIUM_MIGRATIONS_DIR=/path/to/migrations`. |
 | `403 missing or invalid X-CSRF-Token header` | State-changing `POST`/`DELETE` routes on `ostium-web` require the `X-CSRF-Token` header matching the `ostium_csrf` cookie returned at login. |
 | `503 no_healthy_provider` on `/v1/chat/completions` | Either the public model has no enabled target in `model_targets` (`weight > 0`), or the upstream provider URL/API key returned an error. Run `POST /admin/api/providers/{id}/sync` to verify connectivity. |
 | Auto-markup skipped with `missing_upstream_cost` | The upstream `/models` payload omitted pricing (`$0` input and output). Ostium's safety guard refused to overwrite your public selling price with `$0`. Set manual provider costs via `POST /admin/api/provider-models`. |

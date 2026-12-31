@@ -16,17 +16,19 @@
 - **Operators (`admin` / `maintainer`)** connect upstream providers (encrypted at rest with AES-256-GCM), attach one or more weighted providers per public model, and configure **manual prices** or **automatic provider price sync + 50% percentage markup + fixed-point (`in` / `out` / `cached`) add-ons**.
 
 > **Architecture, setup & contributor docs:**
-> - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, SDK examples, systemd, Caddy SSE config, and Litestream backups).
+> - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).
+> - [`docs/WEBAPP_TRANSITION.md`](docs/WEBAPP_TRANSITION.md) — **Why the control plane moved to Python (FastAPI + Jinja2) while the gateway stays Rust**, compatibility/security contract, deployment and rollback.
 > - [`AGENTS.md`](AGENTS.md) — **Developer & AI-Agent Architecture Guide** (crate boundaries, integer money invariants, auto-markup pipeline, cache-affinity routing, and M2–M5 extension points).
 > - [`docs/PLAN.md`](docs/PLAN.md) — Full product, database, billing, and milestone specification (M1–M5).
 >
-> **Repository note:** `main` contains only the Rust workspace. The legacy single-binary C prototype was removed to avoid confusion and remains available solely at the [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha) git tag.
+> **Repository note:** `main` contains the Rust gateway workspace (`crates/`) plus the Python control-plane webapp (`webapp/`). The legacy single-binary C prototype was removed to avoid confusion and remains available solely at the [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha) git tag.
 
 ---
 
 ## Highlights (Rust M1)
 
-- **Two decoupled Rust binaries, one SQLite WAL store** — `ostium-gateway` (high-concurrency data plane, `:3000`) and `ostium-web` (accounts, user dashboard, brutalist admin console, `:3001`). Deploying or restarting the web control plane never drops active SSE inference streams.
+- **Rust data plane + Python control plane, one SQLite WAL store** — `ostium-gateway` stays Rust (Axum/Tokio, `:3000`) for hyper-fast SSE/JSON proxying, routing, metering and background price sync; `ostium-web` is a Python **FastAPI + Jinja2** app (`:3001`) for rapid, feature-rich UI iteration (accounts, dashboard, full-featured admin console with users, credits, API-key request limits, per-model pricing/markup, provider health, config export/import, and audit log). Deploying or restarting the web app never drops active SSE streams.
+- **Complete admin console** — manage every user (credits add/subtract/set-balance, role, suspend/activate, change email, internal notes), all API keys across users (RPM/TPM/concurrency limits, spend caps, model allowlists, expiry, revoke), providers (alive health tests, edit/delete/sync), upstream model costs (manual or synced), public models (metadata, automatic percentage + fixed-point in/out/cached markup, manual prices, target weights/priorities, visibility, clear cache affinity), global settings, JSON config export/import (with preview dry-run, merge, replace), and the full audit log.
 - **Automatic provider price check + 50% & fixed-point (`in`/`out`/`cached`) markup** — polls upstream `GET {provider.base_url}/models`, parses RedPill / OpenRouter / Relace / LiteLLM pricing schemas into integer nano-USD, preserves manual cost overrides (`cost_source = 'manual'`), and automatically updates public selling prices using:
   ```text
   sell_bucket = round_half_up(basis_cost * (1 + markup_pct)) + fixed_bucket_addon
@@ -48,12 +50,12 @@ flowchart LR
     BR["Browser (Users & Staff)"]
   end
 
-  subgraph ControlPlane["ostium-web (:3001)"]
+  subgraph ControlPlane["ostium-web — Python FastAPI (:3001)"]
     WEB["Auth · User Dashboard · Admin Console"]
     SYNC_ON_DEMAND["On-Demand /models Sync & Auto-Markup"]
   end
 
-  subgraph DataPlane["ostium-gateway (:3000)"]
+  subgraph DataPlane["ostium-gateway — Rust (:3000)"]
     CAT["Atomic CatalogSnapshot + Key Cache"]
     AFF["Cache-Affinity + Weighted Rendezvous Router"]
     PROXY["Pooled HTTPS Proxy + SSE Keep-Alives"]
@@ -82,8 +84,12 @@ flowchart LR
 
 ```bash
 # From the repository root
-make check          # cargo fmt --check + clippy -D warnings + cargo test --workspace
-make build          # cargo build --release --workspace -> target/release/{ostium-web,ostium-gateway}
+# Python control-plane dependencies
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r webapp/requirements-dev.txt
+
+make check          # Rust fmt/clippy/tests + Python webapp pytest suite
+make build          # cargo build --release --workspace -> target/release/ostium-gateway
 ```
 
 ### 2. Create a local secrets directory
@@ -96,9 +102,9 @@ openssl rand -hex 32 > data/.enc_key
 chmod 600 data/.enc_key
 ```
 
-### 3. Start the control-plane web app (`:3001`)
+### 3. Start the Python control-plane web app (`:3001`)
 
-In **Terminal 1**:
+In **Terminal 1** (with the venv active):
 
 ```bash
 export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
@@ -107,10 +113,11 @@ export OSTIUM_ADMIN_EMAIL="admin@example.com"
 export OSTIUM_ADMIN_PASSWORD="change-this-strong-password"
 export OSTIUM_WEB_BIND="127.0.0.1:3001"
 
-./target/release/ostium-web      # or: cargo run -p ostium-web
+PYTHONPATH=webapp python3 -m ostium_web
+# or: PYTHONPATH=webapp uvicorn ostium_web.main:app --host 127.0.0.1 --port 3001 --proxy-headers
 ```
 
-On first boot it creates `data/ostium.db` in WAL mode, applies `migrations/0001_initial.sql`, and seeds the `admin` user. Open `http://127.0.0.1:3001`, sign in as `admin@example.com`, open **Admin Console** (`/admin`), add an upstream provider, click **Sync `/models` & Reprice**, and create a public model with **Auto-Markup (`50%` + optional fixed `In` / `Out` / `Cached` $/1M add-ons)**.
+On first boot it creates `data/ostium.db` in WAL mode, applies `migrations/0001_initial.sql` and `migrations/0002_control_plane.sql`, and seeds the `admin` user. Open `http://127.0.0.1:3001`, sign in as `admin@example.com`, open **Admin Console** (`/admin`), add an upstream provider, click **Sync `/models` & Reprice**, and create a public model with **Auto-Markup (`50%` + optional fixed `In` / `Out` / `Cached` $/1M add-ons)**.
 
 ### 4. Start the data-plane API gateway (`:3000`)
 
@@ -176,18 +183,25 @@ SECURITY.md                 # Security model, deployment checklist and reporting
 CHANGELOG.md                # Release history (Rust 0.2.0-alpha.0 + legacy v0.1.0-alpha)
 migrations/
   0001_initial.sql          # SQLite WAL schema, seed data & default settings
+  0002_control_plane.sql    # Additive provider_health + user_notes tables (Python admin)
 crates/
   core/                     # ostium-core: nano-USD money, hybrid auto-markup, usage & SSE parser,
                             #              cache-affinity rendezvous hashing, RedPill catalog builder
   store/                    # ostium-store: SQLite pool, AES-256-GCM & Argon2id, RBAC, price sync & ledger
-  gateway/                  # ostium-gateway (:3000): /v1/models, /v1/chat/completions, background price sync
-  web/                      # ostium-web (:3001): landing, auth/CSRF, user dashboard, /admin control room
-    tests/e2e_system.rs     # End-to-end mock-upstream integration tests (gateway + web + auto-markup)
+  gateway/                  # ostium-gateway (:3000, Rust): /v1/models, /v1/chat/completions, price sync
+webapp/
+  ostium_web/               # ostium-web (:3001, Python FastAPI): routes, SQLite store, crypto/money/pricing parity
+    templates/              #   Jinja2 pages: landing, dashboard, full admin control room
+    static/                 #   Brutalist CSS + vanilla JS (no CDN assets)
+  tests/                    #   pytest: crypto/money/pricing units + admin API + full gateway e2e
+  requirements.txt          #   runtime Python dependencies; requirements-dev.txt adds pytest/httpx
+  pyproject.toml            #   installable `ostium-web` console script
 docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
+  WEBAPP_TRANSITION.md      # Rust gateway -> Python webapp rationale, compat contract, deployment/rollback
   PLAN.md                   # Complete M0–M5 product & engineering specification
 .github/workflows/
-  ci.yml                    # Rust CI: fmt, clippy, test, release build artifacts
+  ci.yml                    # Rust fmt/clippy/tests + Python pytest e2e + release artifacts
   release.yml               # Tag-triggered release packaging (checksums, binaries, migrations)
 ```
 
@@ -204,6 +218,9 @@ docs/
 | `OSTIUM_ADMIN_EMAIL` | `ostium-web` | — | Seeds initial `admin` account on startup if not present |
 | `OSTIUM_ADMIN_PASSWORD` | `ostium-web` | — | Password for initial seeded `admin` account |
 | `OSTIUM_SECURE_COOKIES` | `ostium-web` | `false` | Adds `; Secure` to session cookies when behind HTTPS reverse proxy |
+| `OSTIUM_AUTH_RATE_LIMIT_PER_MIN` | `ostium-web` | `60` | Per-IP login/signup rate limit per minute |
+| `OSTIUM_MIGRATIONS_DIR` | `ostium-web` | auto-detected | Override path to shared `migrations/*.sql` directory |
+| `RUST_LOG` | both | `info` | Log verbosity (`debug` enables verbose mode) |
 
 ---
 

@@ -8,15 +8,15 @@
 
 ## 1. Workspace Layout & Crate Boundaries
 
-Ostium is split into **two independent deployable binaries** sharing one SQLite WAL database (`docs/PLAN.md` §2.1–2.4) so control-plane restarts never drop active SSE inference streams:
+Ostium is split into **two independent deployable processes** sharing one SQLite WAL database (`docs/PLAN.md` §2.1–2.4): a Rust data-plane binary (`ostium-gateway`) and a Python control-plane webapp (`ostium-web`) so control-plane restarts never drop active SSE inference streams:
 
 | Path | Crate | Role |
 |---|---|---|
 | `crates/core` | `ostium-core` | Pure, IO-free domain logic: integer nano-USD money (`money.rs`), settlement/holds/upstream `/models` price extraction & percentage auto-markup (`pricing.rs`), OpenAI/Anthropic/SSE usage parsing (`usage.rs`), cache-affinity fingerprinting & weighted rendezvous hashing (`affinity.rs`), and RedPill-style `/v1/models` serialization (`catalog.rs`). **Keep free of DB/HTTP runtime dependencies.** |
 | `crates/store` | `ostium-store` | SQLite WAL connection pool, embedded migrations (`migrations/`), single-writer lock serialization, AES-256-GCM provider key encryption & Argon2id password hashing (`crypto.rs`), typed domain records (`models.rs`), RBAC + last-admin guard, wallet/ledger invariants, and transactional provider price sync + auto-markup repricing (`lib.rs`). |
 | `crates/gateway` | `ostium-gateway` | Data-plane Axum server (`api.<domain>`, default `:3000`): API-key auth cache, immutable `CatalogSnapshot` hot-swap, `GET /v1/models` + `/v1/models/{*slug}` with `ETag`/`304`, `POST /v1/chat/completions` (JSON + SSE streaming pass-through with `: keepalive` frames), pre-first-byte failover, sticky cache-affinity routing (`state.rs`, `routes.rs`), and background provider `/models` price sync worker (`sync.rs`). |
-| `crates/web` | `ostium-web` | Control-plane Axum server (`<domain>` & `app.<domain>`, default `:3001`): brutalist HTML UI (`ui.rs`), `HttpOnly` cookie sessions + `X-CSRF-Token` validation (`auth.rs`), user API key & usage dashboard, and `/admin` staff console (`routes.rs`). |
-| `migrations/` | SQLx migrations | `0001_initial.sql` — portable SQLite DDL & seeded default `settings`. |
+| `webapp/` | `ostium-web` | Python FastAPI + Jinja2 control-plane server (`<domain>` & `app.<domain>`, default `:3001`): SQLite repository (`store.py`), crypto/money/pricing parity modules, cookie sessions + CSRF + RBAC (`auth.py`), full-featured admin console (users/credits/roles/status/notes, all API-key limits, provider health/edit/delete, upstream costs, per-model percentage+fixed markup/manual prices/targets, settings, JSON config export/import, audit log) in `routes.py` + `templates/`/`static/`. `pytest` suite in `webapp/tests/`. |
+| `migrations/` | Shared SQL migrations | `0001_initial.sql` — portable SQLite DDL & seeded default `settings`; `0002_control_plane.sql` — additive `provider_health` + `user_notes` tables for the Python admin console. Both Rust `sqlx::migrate!` and Python `db.py` apply them idempotently. |
 
 ---
 
@@ -70,20 +70,25 @@ Ostium is split into **two independent deployable binaries** sharing one SQLite 
 ## 3. Running & Testing
 
 ```bash
-# Run all unit and end-to-end integration tests
+# Rust unit + gateway e2e tests
 cargo test --workspace
 
-# Lint check
+# Rust lint check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the control-plane web app (:3001) with an initial seeded admin
+# Python control-plane tests (needs gateway binary + requirements-dev.txt)
+python3 -m venv .venv && source .venv/bin/activate && pip install -r webapp/requirements-dev.txt
+cargo build -p ostium-gateway
+PYTHONPATH=webapp python3 -m pytest -q webapp/tests
+
+# Run the Python control-plane web app (:3001) with an initial seeded admin
 OSTIUM_DATABASE_URL="sqlite://data/ostium.db" \
 OSTIUM_ENCRYPTION_KEY="replace-with-32-byte-hex-secret-in-prod" \
 OSTIUM_ADMIN_EMAIL="admin@example.com" \
 OSTIUM_ADMIN_PASSWORD="change-this-password" \
-cargo run -p ostium-web
+PYTHONPATH=webapp python3 -m ostium_web
 
-# Run the data-plane API gateway (:3000) against the same SQLite DB
+# Run the Rust data-plane API gateway (:3000) against the same SQLite DB
 OSTIUM_DATABASE_URL="sqlite://data/ostium.db" \
 OSTIUM_ENCRYPTION_KEY="replace-with-32-byte-hex-secret-in-prod" \
 cargo run -p ostium-gateway
@@ -98,7 +103,7 @@ cargo run -p ostium-gateway
   - Wire `holds` table pre-authorization (`active` → `settled` / `released` / startup crash sweep) in `OstiumStore` and flip `settings.shadow_billing_enabled` to `"false"` after shadow reconciliation.
   - Add `POST /internal/v1/chat/completions` on `ostium-gateway` verifying loopback peer + `X-Ostium-Internal` HMAC signature (`OSTIUM_INTERNAL_SECRET`) for the billed Playground (`source = 'playground'`, `api_key_id = NULL`).
 - **M3 — Docs, Blog, Content Pages, Theme, TOTP 2FA & Exports**:
-  - Add migrations `0002_content_and_blog.sql` (`content_pages`, `blog_posts`, `export_jobs`) and sanitized Markdown rendering + CSS variable theme injection in `ostium-web`.
+  - Add migration `0003_content_and_blog.sql` (`content_pages`, `blog_posts`, `export_jobs`) and sanitized Markdown rendering + CSS variable theme injection in `ostium-web`.
 - **M4 — Vouchers, Stablecoin Watcher, Bulk Email & Import/Export Center**:
   - Add `vouchers`/`topups`, `email_campaigns`/`email_suppressions`, and `import_jobs` (`ostium.config.v1` bundles with `dry_run`, `merge`, `replace_config`, `restore_full` + `VACUUM INTO` pre-import snapshot).
 

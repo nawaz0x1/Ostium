@@ -4,7 +4,7 @@
 
 Please open a private security advisory on GitHub (or email the maintainer) instead of filing a public issue for anything that could expose provider keys, session tokens, API keys, or billing/ledger integrity.
 
-## Built-in Protections (Rust `0.2.0-alpha`)
+## Built-in Protections (Rust gateway + Python webapp, `0.2.0-alpha.0`)
 
 - **Encrypted upstream credentials at rest**: Provider API keys are encrypted with **AES-256-GCM** using random 96-bit nonces (`OSTIUM_ENCRYPTION_KEY`, 32-byte key from environment) before being stored in `providers.api_key_enc`. Decrypted keys never appear in admin API responses or logs.
 - **Hashed user credentials & tokens**:
@@ -23,7 +23,8 @@ Please open a private security advisory on GitHub (or email the maintainer) inst
 
 ## Production Deployment Checklist
 
-1. Bind `ostium-gateway` (`127.0.0.1:3000`) and `ostium-web` (`127.0.0.1:3001`) to loopback behind a TLS-terminating reverse proxy (e.g., Caddy or Nginx) with `OSTIUM_SECURE_COOKIES=true`.
+1. Bind `ostium-gateway` (Rust, `127.0.0.1:3000`) and `ostium-web` (Python FastAPI, `127.0.0.1:3001`) to loopback behind a TLS-terminating reverse proxy (e.g., Caddy or Nginx) with `OSTIUM_SECURE_COOKIES=true`. Serve the Python webapp from a dedicated venv (`requirements.txt` pinned), never as root.
 2. Generate a strong 32-byte `OSTIUM_ENCRYPTION_KEY` (`openssl rand -hex 32`), store it in a `0600` environment file AND back it up in an offline password manager (losing this key makes encrypted provider API keys unrecoverable).
 3. Restrict SQLite database directory permissions to `0700` / `0600` and replicate WAL changes to private encrypted object storage via Litestream.
-4. Never commit `data/`, `.env` files, or real API keys.
+4. Never commit `data/`, `.env` files, or real API keys. `OSTIUM_AUTH_RATE_LIMIT_PER_MIN` throttles login/signup per IP; the webapp enforces a 2 MB request body cap, CSRF on all session-authenticated mutations, and strict security headers/CSP.
+5. Config export bundles never include user credentials, password hashes, session tokens, or API-key hashes; the optional provider-secrets export is **admin-only** and must be handled as sensitive material (delete after migration). Imports are admin-only, CSRF-protected, validated, and audited; `dry_run` previews before applying.
