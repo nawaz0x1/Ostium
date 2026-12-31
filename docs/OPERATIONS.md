@@ -4,6 +4,8 @@ Companion to [`SETUP.md`](SETUP.md) (installation/deployment) and [`ARCHITECTURE
 
 ---
 
+> **Upgrades and feature releases:** follow [`UPGRADING.md`](UPGRADING.md) — back up the DB + `.enc_key`, keep migrations additive, preserve `/v1` API/model-slug compatibility, and use the pre-deploy checklist so existing users and keys are unaffected.
+
 ## 1. Local / Development Run Commands
 
 Quickest boot for the whole system: `./run.sh start` (add `status`, `logs`, `stop`, `restart`). Details in [`SETUP.md`](SETUP.md) §3; manual commands below.

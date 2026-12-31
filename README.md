@@ -22,6 +22,7 @@
 > - [`docs/SCREENSHOTS.md`](docs/SCREENSHOTS.md) — **UI tour & screenshots** of the landing page, user dashboard, `/docs` guide and every admin tab (also shown inline below).
 > - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — **OpenAI + Anthropic gateway endpoints and full control-plane JSON API** with curl examples.
 > - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Day-2 runbook, monitoring, backups/restore, live billing cutover, troubleshooting, incident checklist.
+> - [`docs/UPGRADING.md`](docs/UPGRADING.md) — **Safe post-deploy UI/feature changes**: upgrade rules, additive migrations, backups, rollback and pre-deploy checklist so existing users/keys/data aren't harmed.
 > - [`docs/TESTING.md`](docs/TESTING.md) — Test commands, matrix and guidance for adding tests.
 > - [`docs/WEBAPP_TRANSITION.md`](docs/WEBAPP_TRANSITION.md) — **Why the control plane moved to Python (FastAPI + Jinja2) while the gateway stays Rust**, compatibility/security contract, deployment and rollback.
 > - [`AGENTS.md`](AGENTS.md) — **Developer & AI-Agent Architecture Guide** (crate boundaries, integer money invariants, auto-markup pipeline, cache-affinity routing, and M2–M5 extension points).
@@ -261,6 +262,7 @@ docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
   DB_BENCHMARK.md           # SQLite read/write capacity benchmark methodology & sample results
   SCREENSHOTS.md            # UI tour: banner + screenshots of every page/admin tab
+  UPGRADING.md              # Safe upgrade/feature-change rules and production deploy checklist
   ARCHITECTURE.md           # Design choices, request lifecycle, routing, billing, security, code map
   ADMIN_GUIDE.md            # Every admin console feature + admin API cheat-sheet
   API_REFERENCE.md          # OpenAI + Anthropic gateway API and control-plane JSON API
