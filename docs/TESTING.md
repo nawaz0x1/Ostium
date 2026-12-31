@@ -61,6 +61,10 @@ CI (`.github/workflows/ci.yml`) runs the same sequence: Rust fmt/clippy/tests, t
 
 ---
 
+## 2b. Database Benchmark
+
+`benchmarks/db_bench.py` measures shared SQLite read/write capacity under realistic modes (`read`, `write`, `settlement`, `gateway`, `mixed`). See [`DB_BENCHMARK.md`](DB_BENCHMARK.md) for methodology, commands and sample results.
+
 ## 3. Notes for Future Agents
 
 - Add Rust tests in the module (`#[cfg(test)]`) for pure logic or `crates/gateway/tests/` for gateway behavior.

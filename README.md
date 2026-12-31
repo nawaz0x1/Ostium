@@ -207,8 +207,12 @@ webapp/
   tests/                    #   pytest: crypto/money/pricing units + admin API + full gateway e2e
   requirements.txt          #   runtime Python dependencies; requirements-dev.txt adds pytest/httpx
   pyproject.toml            #   installable `ostium-web` console script
+benchmarks/
+  db_bench.py               # Standalone SQLite WAL read/write/mixed/gateway capacity benchmark
 docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
+  DB_BENCHMARK.md           # SQLite read/write capacity benchmark methodology & sample results
+  ADMIN_GUIDE.md
   ARCHITECTURE.md           # Design choices, request lifecycle, routing, billing, security, code map
   ADMIN_GUIDE.md            # Every admin console feature + admin API cheat-sheet
   API_REFERENCE.md          # OpenAI + Anthropic gateway API and control-plane JSON API
