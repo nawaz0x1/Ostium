@@ -1,39 +1,41 @@
-CC ?= cc
-CFLAGS ?= -O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
-LDFLAGS ?=
-LIBS = -lpthread -ldl -lm
+# Convenience wrappers around cargo for the Ostium Rust workspace.
+# The legacy C prototype was removed from `main` and remains only in the
+# `v0.1.0-alpha` git tag for historical reference.
+#
+# See docs/SETUP.md for the full local + production runbook.
+#   make            -> release build of ostium-gateway + ostium-web
+#   make check      -> fmt check + clippy (-D warnings) + tests (same as CI)
+#   make run-web    -> run control plane on :3001 (uses env from docs/SETUP.md)
+#   make run-gateway-> run data plane on :3000
 
-SRCS = src/main.c src/util.c src/json.c src/sha256.c src/state.c src/upstream.c \
-       src/server.c src/gateway.c src/admin.c src/anthropic.c
-OBJS = $(SRCS:src/%.c=build/%.o)
+CARGO ?= cargo
 
-all: ostium
+all: build
 
 build:
-	@mkdir -p build
+	$(CARGO) build --release --workspace
 
-build/web_assets.h: web/index.html tools/embed.py | build
-	python3 tools/embed.py web/index.html build/web_assets.h
+test:
+	$(CARGO) test --workspace
 
-build/%.o: src/%.c | build
-	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
+fmt:
+	$(CARGO) fmt --all
 
-# gateway.c includes web_assets.h
-build/gateway.o: build/web_assets.h
-build/main.o build/upstream.o: src/version.h
+lint:
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
-ostium: $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+check:
+	$(CARGO) fmt --all -- --check
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) test --workspace
 
-test: ostium
-	python3 tests/smoke_test.py
+run-web:
+	$(CARGO) run -p ostium-web
 
-bench/loadgen: bench/loadgen.c
-	$(CC) -O2 -pthread -o $@ $<
-
-bench-tools: bench/loadgen
+run-gateway:
+	$(CARGO) run -p ostium-gateway
 
 clean:
-	rm -rf build ostium bench/loadgen
+	$(CARGO) clean
 
-.PHONY: all clean test bench-tools
+.PHONY: all build test fmt lint check run-web run-gateway clean

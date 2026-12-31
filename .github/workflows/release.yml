@@ -1,3 +1,9 @@
+# Tag-triggered release workflow for the Ostium Rust workspace.
+#
+# Push a tag like `v0.2.0-alpha.0` whose version matches `[workspace.package].version`
+# in the root Cargo.toml. The workflow verifies the version, runs the full test suite,
+# builds both binaries, packages them with docs + migrations, and publishes a GitHub
+# release with SHA-256 checksums. Tags containing alpha/beta/rc are marked prerelease.
 name: Release
 
 on:
@@ -8,36 +14,48 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build
-        run: make
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify version
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches workspace version
         run: |
           set -euo pipefail
-          BIN_VERSION="$(./ostium --version | awk '{print $2}')"
+          CRATE_VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"([^"]+)"/\1/')"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          echo "tag:     ${GITHUB_REF_NAME}"
-          echo "binary:  ${BIN_VERSION}"
-          if [ "${BIN_VERSION}" != "${TAG_VERSION}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match binary version ${BIN_VERSION}"
+          echo "tag:       ${GITHUB_REF_NAME}"
+          echo "workspace: ${CRATE_VERSION}"
+          if [ "${CRATE_VERSION}" != "${TAG_VERSION}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version ${CRATE_VERSION}"
             exit 1
           fi
 
-      - name: Smoke test
-        run: python3 tests/smoke_test.py
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
 
       - name: Package release assets
         run: |
           set -euo pipefail
           NAME="ostium-${GITHUB_REF_NAME}-linux-x86_64"
-          mkdir -p "dist/${NAME}"
-          cp ostium README.md LICENSE SECURITY.md CHANGELOG.md "dist/${NAME}/"
+          mkdir -p "dist/${NAME}/docs"
+          cp target/release/ostium-gateway target/release/ostium-web "dist/${NAME}/"
+          cp -r migrations "dist/${NAME}/"
+          cp README.md LICENSE SECURITY.md CHANGELOG.md AGENTS.md "dist/${NAME}/"
+          cp docs/SETUP.md docs/PLAN.md "dist/${NAME}/docs/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
           ls -lh dist
@@ -54,17 +72,15 @@ jobs:
             ${{ env.ASSET }}
             ${{ env.ASSET_SHA }}
           body: |
-            **Ostium ${{ github.ref_name }}** — prebuilt Linux x86_64 binary.
-
-            Download the `.tar.gz` below (contains the `ostium` binary, `README.md`, `LICENSE`, `SECURITY.md` and `CHANGELOG.md`) and verify it with the `.sha256` file:
+            **Ostium ${{ github.ref_name }}** — prebuilt Linux x86_64 binaries (`ostium-gateway` + `ostium-web`).
 
             ```bash
             sha256sum -c ostium-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
             tar -xzf ostium-${{ github.ref_name }}-linux-x86_64.tar.gz
             cd ostium-${{ github.ref_name }}-linux-x86_64
-            ./ostium --version
             ```
 
-            Runtime requirement: Linux with `libcurl.so.4` (no build tools needed for the binary).
+            Follow `docs/SETUP.md` inside the archive for first-run and production (systemd + Caddy + Litestream) setup.
+            SQLite is statically bundled; no system database libraries are required.
 
-            See [CHANGELOG.md](https://github.com/nawaz0x1/Ostium/blob/main/CHANGELOG.md) for the full list of changes and known limitations.
+            See [CHANGELOG.md](https://github.com/nawaz0x1/Ostium/blob/main/CHANGELOG.md) for changes and known limitations.
