@@ -3,6 +3,8 @@
 Port of ``crates/core/src/money.rs``. All monetary values are integer nano-USD:
 ``1 USD = 1_000_000_000 nano``. Per-token rates are exact integers, e.g.
 ``$0.14 / 1M tokens = 140 nano/token`` and ``$0.002 / 1M tokens = 2 nano/token``.
+
+Invariants: integer arithmetic only (Python arbitrary precision int; Rust i64/i128); no floats for money, charges, balances or markups. Mirrors Rust vectors in `crates/core/src/money.rs`; unit tests live in `webapp/tests/test_core_units.py`.
 """
 
 from __future__ import annotations

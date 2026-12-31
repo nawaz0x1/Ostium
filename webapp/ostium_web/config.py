@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# Immutable runtime configuration assembled once from environment variables. Passed explicitly
+# into ``create_app(config)`` so tests can construct isolated apps with temp DBs/ports.
 @dataclass(frozen=True)
 class Config:
     database_url: str
@@ -97,6 +99,10 @@ def load_config() -> Config:
 
 
 def find_migrations_dir(explicit: str | None = None) -> Path:
+    # Resolution order: explicit OSTIUM_MIGRATIONS_DIR → repo/archive root ``migrations/`` next to
+    # the webapp package → package-local copy → current working directory. Raises a clear error
+    # when deployments forget to copy migrations beside the webapp.
+
     """Locates `migrations/0001_initial.sql` without duplicating the SQL file."""
     candidates: list[Path] = []
     if explicit:

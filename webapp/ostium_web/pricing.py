@@ -2,6 +2,8 @@
 
 Port of the pricing logic in ``crates/core/src/pricing.rs``. All rates are integer
 nano-USD per token with exact integer arithmetic (no floats).
+
+Sections: TokenRates/AutoPriceBasis → markup math → auto-markup decision logic → upstream `/models` parsing (RedPill/LiteLLM/Relace modality arrays/context metadata). Keep behavior identical to `crates/core/src/pricing.rs`; tests in `webapp/tests/test_core_units.py`.
 """
 
 from __future__ import annotations

@@ -1,0 +1,262 @@
+<!-- /docs Connect page: base URLs, curl/OpenAI/Anthropic/Claude Code/Codex/OpenCode snippets with copy buttons and model picker. -->
+{% extends "base.html" %}
+{% block title %}Docs &amp; Client Setup — Ostium{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Connect &amp; Setup Guide</h1>
+    <p class="card-sub">
+      Use Ostium with any OpenAI-compatible client or Anthropic Messages client (Claude Code,
+      OpenCode, Codex, OpenAI/Anthropic SDKs, curl). Same API key, same models, your live prices.
+    </p>
+  </div>
+  <div class="row-actions">
+    {% if current_user %}
+      <a class="btn" href="/app">Get an API Key</a>
+    {% else %}
+      <a class="btn" href="/#auth">Sign In / Create Account</a>
+    {% endif %}
+    <a class="btn btn-ghost" href="/">View Models &amp; Prices</a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>1. Base URLs &amp; Authentication</h2><p class="card-sub">Use the same <code>sk-ost-…</code> key for both API formats.</p></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>API style</th><th>Base URL</th><th>Auth header</th><th>Primary endpoints</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>OpenAI-compatible</strong></td>
+          <td><code>{{ gateway_base }}/v1</code></td>
+          <td><code>Authorization: Bearer sk-ost-...</code></td>
+          <td><code>POST /chat/completions</code>, <code>GET /models</code></td>
+        </tr>
+        <tr>
+          <td><strong>Anthropic Messages</strong></td>
+          <td><code>{{ gateway_base }}</code> <span class="stat-sub">(no <code>/v1</code> for Anthropic SDK base_url)</span></td>
+          <td><code>x-api-key: sk-ost-...</code> or <code>Authorization: Bearer</code></td>
+          <td><code>POST /v1/messages</code>, <code>POST /v1/messages/count_tokens</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="notice">
+    <strong>Get a key:</strong> open <a href="/app">Dashboard</a> → <em>API Keys</em> → <em>Create API Key</em>.
+    The secret is shown once — copy it into your client config or environment variable.
+  </div>
+  <div class="field" style="max-width:420px">
+    <label for="modelSelect">Model used in snippets below</label>
+    <select id="modelSelect" onchange="updateSnippets()">
+      {% for m in models %}
+        <option value="{{ m.slug }}">{{ m.slug }} — {{ m.display_name }} (in ${{ m.pricing_per_million.prompt }} / out ${{ m.pricing_per_million.completion }} per 1M)</option>
+      {% else %}
+        <option value="your-model-slug">your-model-slug (add a public model in Admin first)</option>
+      {% endfor %}
+    </select>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>2. Quick Test with curl</h2><p class="card-sub">Replace <code>YOUR_API_KEY</code> with your <code>sk-ost-…</code> secret.</p></div>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>OpenAI chat completions</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre id="curl-openai">curl {{ gateway_base }}/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<span class="model-slot">{{ default_model }}</span>",
+    "messages": [{"role": "user", "content": "Reply with: pong"}],
+    "stream": false
+  }'</pre>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Anthropic Messages (streaming)</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre id="curl-anthropic">curl -N {{ gateway_base }}/v1/messages \
+  -H "x-api-key: YOUR_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<span class="model-slot">{{ default_model }}</span>",
+    "max_tokens": 256,
+    "stream": true,
+    "messages": [{"role": "user", "content": "Say hello"}]
+  }'</pre>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Priced public catalog</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>curl {{ gateway_base }}/v1/models</pre>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>3. OpenAI SDKs (Python / Node)</h2></div>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Python</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>from openai import OpenAI
+
+client = OpenAI(
+    base_url="{{ gateway_base }}/v1",
+    api_key="YOUR_API_KEY",
+)
+
+stream = client.chat.completions.create(
+    model="<span class="model-slot">{{ default_model }}</span>",
+    messages=[{"role": "user", "content": "Write a binary search in Rust."}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)</pre>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Node / TypeScript</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "{{ gateway_base }}/v1",
+  apiKey: process.env.OSTIUM_API_KEY,
+});
+
+const res = await client.chat.completions.create({
+  model: "<span class="model-slot">{{ default_model }}</span>",
+  messages: [{ role: "user", content: "Hello from TypeScript!" }],
+});
+console.log(res.choices[0].message.content);</pre>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>4. Anthropic SDK &amp; Claude Code</h2><p class="card-sub">Anthropic SDK base URL points at the gateway root (no <code>/v1</code>). Streaming text and tool-use are supported.</p></div>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Anthropic Python SDK</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="{{ gateway_base }}",
+    api_key="YOUR_API_KEY",
+)
+
+msg = client.messages.create(
+    model="<span class="model-slot">{{ default_model }}</span>",
+    max_tokens=256,
+    system="You are concise.",
+    messages=[{"role": "user", "content": "Explain prompt caching in one sentence."}],
+)
+print(msg.content[0].text)</pre>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Claude Code environment</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>export ANTHROPIC_BASE_URL="{{ gateway_base }}"
+export ANTHROPIC_AUTH_TOKEN="YOUR_API_KEY"
+export ANTHROPIC_MODEL="<span class="model-slot">{{ default_model }}</span>"
+export ANTHROPIC_SMALL_FAST_MODEL="<span class="model-slot">{{ default_model }}</span>"
+claude</pre>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>5. OpenAI Codex CLI</h2><p class="card-sub">Configure a custom OpenAI-compatible provider in <code>~/.codex/config.toml</code>.</p></div>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>~/.codex/config.toml</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>model = "<span class="model-slot">{{ default_model }}</span>"
+model_provider = "ostium"
+
+[model_providers.ostium]
+name = "Ostium"
+base_url = "{{ gateway_base }}/v1"
+env_key = "OSTIUM_API_KEY"
+wire_api = "chat"</pre>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>Environment</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>export OSTIUM_API_KEY="YOUR_API_KEY"
+codex</pre>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <div><h2>6. OpenCode</h2><p class="card-sub">Add Ostium as an OpenAI-compatible provider in your OpenCode config (<code>opencode.json</code>).</p></div>
+  </div>
+  <div class="code-block">
+    <div class="code-head"><span>opencode.json</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
+    <pre>{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "ostium": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ostium",
+      "options": {
+        "baseURL": "{{ gateway_base }}/v1",
+        "apiKey": "YOUR_API_KEY"
+      },
+      "models": {
+        "<span class="model-slot">{{ default_model }}</span>": {
+          "name": "<span class="model-slot">{{ default_model }}</span>"
+        }
+      }
+    }
+  }
+}</pre>
+  </div>
+</div>
+
+<div class="card" id="notes">
+  <div class="card-head"><div><h2>7. Notes &amp; Error Codes</h2></div></div>
+  <ul class="hero-points" style="display:block; margin-top:6px">
+    <li><code>401</code> invalid/missing/revoked/expired key; <code>402</code> insufficient balance (live billing); <code>403</code> key disabled / model not allowed / spend cap.</li>
+    <li><code>404</code> unknown model slug; <code>400</code> invalid request; <code>429</code> RPM/TPM/concurrency limit (check key limits in Dashboard/Admin).</li>
+    <li><code>503</code> no healthy upstream target — admin should check Provider Health and link a target.</li>
+    <li>OpenAI routes return <code>{"error":{"message","type","code"}}</code>; Anthropic routes return <code>{"type":"error","error":{"type","message"}}</code>.</li>
+    <li>Optional sticky-cache hint header: <code>X-Ostium-Session: my-session-id</code> (multi-turn conversations stay pinned automatically too).</li>
+  </ul>
+  <div class="table-wrap" style="margin-top:12px">
+    <table class="table">
+      <thead><tr><th>Available public model</th><th>Input / 1M</th><th>Output / 1M</th><th>Cached / 1M</th></tr></thead>
+      <tbody>
+        {% for m in models %}
+          <tr>
+            <td><code>{{ m.slug }}</code><div class="stat-sub">{{ m.display_name }}</div></td>
+            <td class="num">${{ m.pricing_per_million.prompt }}</td>
+            <td class="num">${{ m.pricing_per_million.completion }}</td>
+            <td class="num">${{ m.pricing_per_million.input_cache_read }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="empty">No public models yet — an admin can add one in /admin.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function updateSnippets() {
+  const select = document.getElementById('modelSelect');
+  if (!select) return;
+  const value = select.value;
+  document.querySelectorAll('.model-slot').forEach((el) => { el.textContent = value; });
+}
+async function copyBlock(btn) {
+  const pre = btn.closest('.code-block').querySelector('pre');
+  if (!pre) return;
+  const text = pre.textContent;
+  if (await copyText(text)) {
+    const old = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  }
+}
+</script>
+{% endblock %}

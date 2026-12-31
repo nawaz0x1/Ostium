@@ -1,4 +1,27 @@
-"""FastAPI application: parity JSON API + polished Jinja2 UI for `ostium-web`."""
+"""FastAPI application: parity JSON API + polished Jinja2 UI for ``ostium-web``.
+
+Route/section map (all routes are sync ``def`` handlers so blocking SQLite/crypto/HTTP/requests
+work runs in FastAPI's threadpool and never blocks the event loop):
+
+- Pages: ``GET /`` landing/catalog, ``GET /app`` user dashboard, ``GET /docs`` connect/setup guide
+  (alias ``/connect``), ``GET /admin`` staff control room, ``GET /health``.
+- Auth: ``POST /auth/signup`` (respects ``signup_enabled``, grants optional trial promo credit,
+  creates dev-log verification token), ``POST /auth/login``, ``POST /auth/logout`` (CSRF),
+  ``GET /auth/verify``.
+- User self-service (session cookie): ``GET /api/me``, ``GET/POST /api/keys``,
+  ``DELETE /api/keys/{id}``, ``GET /api/usage``.
+- Admin JSON API: overview, providers (CRUD/test/sync/sync-all), provider models, public models
+  (partial update/auto-markup/manual price/targets/visibility/affinity), users (credits/set
+  balance/role/status/email/notes), global API keys (create/update limits/revoke), settings,
+  config export/import, audit log.
+
+Cross-cutting rules:
+- ``require_user/require_staff/require_admin`` enforce session + CSRF before mutations; all errors
+  are normalized to ``{"error": "..."}`` JSON with Rust-compatible status mapping.
+- Security middleware adds CSP/nosniff/DENY/referrer policy/HSTS/cache-control and enforces the
+  2 MB JSON body cap. All money/markup inputs are validated via ``money.parse_*`` and capped.
+- State is held in ``app.state.store`` (SQLite repository) and ``app.state.rate_limiter``.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +29,7 @@ import json
 import logging
 import math
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -73,6 +97,7 @@ def _json_error(status_code: int, message: str) -> JSONResponse:
 
 
 def _mapping(payload: Any, allow_empty: bool = False) -> dict[str, Any]:
+    """Validates request JSON is an object (or returns {} when the endpoint accepts empty bodies)."""
     if payload is None:
         if allow_empty:
             return {}
@@ -113,6 +138,7 @@ def _opt_bool(payload: dict[str, Any], key: str, default: bool) -> bool:
 
 
 def _resolve_markup_bps(payload: dict[str, Any]) -> int | None:
+    """Resolves a model/global markup from ``markup_bps`` or decimal ``markup_percent`` (0-100000000 bps)."""
     if payload.get("markup_bps") is not None:
         try:
             bps = int(payload["markup_bps"])
@@ -135,6 +161,7 @@ def _resolve_markup_bps(payload: dict[str, Any]) -> int | None:
 
 
 def _resolve_fixed_bucket(direct_nano: Any, per_million_str: Any) -> int | None:
+    """Resolves a fixed-point add-on from nano-USD or USD-per-1M string; blank inherits defaults."""
     if direct_nano is not None:
         try:
             nano = int(direct_nano)
@@ -191,7 +218,12 @@ def _parse_rates_per_million(
 
 
 def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
+    """Adds human-friendly derived settings (percent, fixed $/1M, trial USD) to raw settings map."""
     out: dict[str, Any] = dict(raw)
+    out.setdefault("auto_price_sync_mode", "interval")
+    out.setdefault("auto_price_sync_time", "03:00")
+    out.setdefault("percentage_markup_enabled", "true")
+    out.setdefault("fixed_markup_enabled", "true")
     try:
         out["default_markup_percent"] = format_bps_as_percent(
             int(raw.get("default_markup_bps", "5000"))
@@ -213,6 +245,21 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     except (ValueError, TypeError):
         pass
     return out
+
+
+def _public_gateway_base(request: Request) -> str:
+    """Public gateway base URL shown in the docs page (override with OSTIUM_PUBLIC_GATEWAY_URL)."""
+    override = os.environ.get("OSTIUM_PUBLIC_GATEWAY_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    host = request.headers.get("host", "").split(":")[0].strip().lower()
+    if host in ("", "localhost", "127.0.0.1", "::1", "testserver"):
+        return "http://127.0.0.1:3000"
+    root = host
+    for prefix in ("app.", "www."):
+        if root.startswith(prefix):
+            root = root[len(prefix) :]
+    return f"{request.url.scheme}://api.{root}"
 
 
 def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -241,6 +288,7 @@ def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def create_app(config: Config | None = None) -> FastAPI:
+    """Builds the FastAPI app: migrates DB, seeds admin, mounts templates/static, middleware, routes."""
     cfg = config or load_config()
     logging.basicConfig(
         level=logging.DEBUG
@@ -372,6 +420,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise WebError(429, "too many authentication attempts; try again later")
 
     # ── Pages & health ────────────────────────────────────────────────────
+    # Public landing/catalog, user dashboard, connect docs, admin control room, health checks.
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -394,6 +443,30 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "csrf_token": None,
             },
         )
+
+    @app.get("/docs", response_class=HTMLResponse)
+    def docs_page(request: Request) -> HTMLResponse:
+        current_user = current_user_from_request(request)
+        try:
+            models = _landing_model_view(store.list_enabled_public_models_for_landing())
+        except StoreError:
+            models = []
+        default_model = models[0]["slug"] if models else "your-model-slug"
+        return templates.TemplateResponse(
+            request,
+            "docs.html",
+            {
+                "page_title": "Docs & Client Setup — Ostium",
+                "current_user": current_user,
+                "models": models,
+                "default_model": default_model,
+                "gateway_base": _public_gateway_base(request),
+            },
+        )
+
+    @app.get("/connect")
+    def connect_redirect() -> Response:
+        return RedirectResponse(url="/docs", status_code=307)
 
     @app.post("/auth/signup")
     def signup(request: Request, payload: Any = Body(...)) -> JSONResponse:
@@ -479,6 +552,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         return RedirectResponse(url="/app", status_code=303)
 
     # ── User dashboard & self-service API ─────────────────────────────────
+    # Session-authenticated user routes; no-staff required. Mutations verify X-CSRF-Token via
+    # ``require_user(..., True)`` and return key secrets exactly once.
 
     @app.get("/app", response_class=HTMLResponse)
     def user_app(request: Request) -> Response:
@@ -554,6 +629,9 @@ def create_app(config: Config | None = None) -> FastAPI:
         return {"data": store.list_usage_events_for_user(auth["user"]["id"], 100)}
 
     # ── Admin control room page & APIs ────────────────────────────────────
+    # Staff endpoints: reads use require_staff(..., False); mutations use require_staff(..., True).
+    # Admin-only: role changes, global settings mutations, config import, provider-secret export.
+    # Store methods enforce last-admin guard, admin-target protection, ledger invariants and audit.
 
     @app.get("/admin", response_class=HTMLResponse)
     def admin_page(request: Request) -> Response:
@@ -575,7 +653,18 @@ def create_app(config: Config | None = None) -> FastAPI:
         raw_settings = store.get_all_settings()
         audit_logs = store.list_audit_logs(100)
         api_keys = store.list_all_api_keys()
-        targets_by_model = {m["id"]: store.list_model_targets(m["id"]) for m in models}
+        targets_by_model: dict[int, list[dict[str, Any]]] = {}
+        for m in models:
+            tlist = store.list_model_targets(m["id"])
+            active_weight = sum(t["weight"] for t in tlist if t["enabled"] and t["weight"] > 0)
+            for t in tlist:
+                t["share_pct"] = (
+                    round(t["weight"] * 100.0 / active_weight, 1)
+                    if t["enabled"] and t["weight"] > 0 and active_weight > 0
+                    else 0.0
+                )
+            targets_by_model[m["id"]] = tlist
+        affinity_summary = store.get_affinity_summary()
         notes_by_user = {u["id"]: store.list_user_notes(u["id"]) for u in users_base}
         users = []
         for u in users_base:
@@ -590,10 +679,14 @@ def create_app(config: Config | None = None) -> FastAPI:
                 }
             users.append({**u, **w})
         settings_view = _settings_display(raw_settings)
+        breakdowns = store.get_profit_breakdowns()
         admin_data = {
             "staff": staff,
             "is_admin": staff["role"] == "admin",
             "overview": overview,
+            "profit_by_model": breakdowns["by_model"],
+            "profit_by_provider": breakdowns["by_provider"],
+            "affinity_summary": affinity_summary,
             "providers": providers,
             "models": models,
             "provider_models": provider_models,
@@ -613,6 +706,9 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "current_user": staff,
                 "staff": staff,
                 "overview": overview,
+                "profit_by_model": breakdowns["by_model"],
+                "profit_by_provider": breakdowns["by_provider"],
+                "affinity_summary": affinity_summary,
                 "providers": providers,
                 "models": models,
                 "provider_models": provider_models,
@@ -631,9 +727,12 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.get("/admin/api/overview")
     def admin_overview(request: Request) -> dict[str, Any]:
         require_staff(request, store, False)
+        breakdowns = store.get_profit_breakdowns()
         return {
             "stats": store.get_admin_overview_stats(),
             "recent_usage": store.list_recent_usage_events_admin(50),
+            "profit_by_model": breakdowns["by_model"],
+            "profit_by_provider": breakdowns["by_provider"],
         }
 
     @app.get("/admin/api/providers")
@@ -832,6 +931,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             basis_raw,
             _opt_bool(body, "enabled", True),
             _opt_int(body, "sort_order", 0) or 0,
+            _opt_bool(body, "percentage_markup_enabled", True),
+            _opt_bool(body, "fixed_markup_enabled", True),
         )
         return JSONResponse(status_code=201, content={"id": model_id})
 
@@ -848,6 +949,16 @@ def create_app(config: Config | None = None) -> FastAPI:
         basis_raw = body.get("auto_price_basis") or "max"
         if basis_raw not in ("max", "weighted"):
             raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        pct_toggle = (
+            _opt_bool(body, "percentage_markup_enabled", True)
+            if "percentage_markup_enabled" in body
+            else None
+        )
+        fixed_toggle = (
+            _opt_bool(body, "fixed_markup_enabled", True)
+            if "fixed_markup_enabled" in body
+            else None
+        )
         report = store.configure_model_auto_markup(
             staff["user"]["id"],
             model_id,
@@ -855,6 +966,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             markup_bps,
             fixed,
             basis_raw,
+            pct_toggle,
+            fixed_toggle,
         )
         return {"ok": True, "reprice": report}
 
@@ -932,6 +1045,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             updates["enabled"] = _opt_bool(body, "enabled", True)
         if "sort_order" in body:
             updates["sort_order"] = _opt_int(body, "sort_order", 0) or 0
+        if "percentage_markup_enabled" in body:
+            updates["percentage_markup_enabled"] = _opt_bool(
+                body, "percentage_markup_enabled", True
+            )
+        if "fixed_markup_enabled" in body:
+            updates["fixed_markup_enabled"] = _opt_bool(body, "fixed_markup_enabled", True)
         if "auto_markup_enabled" in body:
             updates["auto_markup_enabled"] = _opt_bool(body, "auto_markup_enabled", False)
         if "markup_percent" in body or "markup_bps" in body:
@@ -1209,9 +1328,13 @@ def create_app(config: Config | None = None) -> FastAPI:
             "shadow_billing_enabled",
             "affinity_enabled",
             "auto_price_sync_enabled",
+            "percentage_markup_enabled",
+            "fixed_markup_enabled",
         ):
             if key in body and body[key] is not None:
                 pairs.append((key, "true" if _opt_bool(body, key, False) else "false"))
+                if key in ("percentage_markup_enabled", "fixed_markup_enabled"):
+                    changed_default_markup = True
         if body.get("affinity_ttl_sec") is not None:
             pairs.append(("affinity_ttl_sec", str(max(_opt_int(body, "affinity_ttl_sec") or 60, 60))))
         if body.get("auto_price_sync_interval_sec") is not None:
@@ -1221,6 +1344,16 @@ def create_app(config: Config | None = None) -> FastAPI:
                     str(max(_opt_int(body, "auto_price_sync_interval_sec") or 60, 60)),
                 )
             )
+        if body.get("auto_price_sync_mode") is not None:
+            mode = str(body["auto_price_sync_mode"]).strip().lower()
+            if mode not in ("interval", "daily"):
+                raise WebError(400, "auto_price_sync_mode must be 'interval' or 'daily'")
+            pairs.append(("auto_price_sync_mode", mode))
+        if body.get("auto_price_sync_time") is not None:
+            time_raw = str(body["auto_price_sync_time"]).strip()
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_raw):
+                raise WebError(400, "auto_price_sync_time must be HH:MM (24h UTC)")
+            pairs.append(("auto_price_sync_time", time_raw))
         if body.get("min_output_floor") is not None:
             pairs.append(("min_output_floor", str(max(_opt_int(body, "min_output_floor") or 1, 1))))
         if body.get("trial_credit_nano") is not None:
@@ -1291,6 +1424,11 @@ def create_app(config: Config | None = None) -> FastAPI:
             "settings": store.get_all_settings(),
             "reprice": reprice,
         }
+
+    @app.get("/admin/api/routing/affinity")
+    def admin_routing_affinity(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return store.get_affinity_summary()
 
     @app.get("/admin/api/audit-log")
     def admin_audit_log(request: Request) -> dict[str, Any]:

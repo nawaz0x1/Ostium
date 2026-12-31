@@ -1,5 +1,13 @@
-/* Ostium control-plane helpers. Vanilla JS only — no external dependencies. */
+/* Ostium control-plane helpers. Vanilla JS only — no external dependencies/CDNs.
+ *
+ * Exports: getCookie(name) -> reads readable cookies (ostium_csrf);
+ *          apiPost(url, payload, method='POST') -> JSON fetch with X-CSRF-Token, alerts on error,
+ *            returns parsed response object or null; used by landing/dashboard/auth forms;
+ *          logout() -> POST /auth/logout (with CSRF) then redirects to /;
+ *          copyText(text) -> clipboard copy with legacy execCommand fallback.
+ */
 
+/** Reads a cookie value by name (used for the JS-readable `ostium_csrf` token). */
 function getCookie(name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const match = document.cookie.match(new RegExp('(?:^|;\\s*)' + escaped + '=([^;]*)'));
@@ -54,11 +62,13 @@ async function apiPost(url, payload, method = 'POST') {
   return data;
 }
 
+/** Clears the session via CSRF-protected POST /auth/logout and returns to landing. */
 async function logout() {
   await apiPost('/auth/logout', {});
   window.location.href = '/';
 }
 
+/** Copies text to the clipboard (secure-context API with textarea fallback). */
 async function copyText(text) {
   const value = text === undefined || text === null ? '' : String(text);
   if (!value) return false;

@@ -34,7 +34,7 @@ web-install:
 
 web-test:
 	$(CARGO) build -p ostium-gateway
-	$(PYTHONPATH_WEBAPP) $(WEB_PYTHON) -m pytest -q webapp/tests
+	PYTHONPATH="webapp$${PYTHONPATH:+:$$PYTHONPATH}" $(WEB_PYTHON) -m pytest -q webapp/tests
 
 check:
 	$(CARGO) fmt --all -- --check

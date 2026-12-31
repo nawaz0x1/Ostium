@@ -981,6 +981,7 @@ class Store:
                 "SELECT id FROM provider_models WHERE provider_id = ? AND upstream_model_id = ?",
                 (provider_id, clean_id),
             ).fetchone()["id"]
+            self._auto_link_matching_targets_tx(conn, now)
             self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
             self._bump_catalog_version_tx(conn, now)
         return pm_id
@@ -1036,6 +1037,43 @@ class Store:
             out[key] = val
         return out
 
+    @staticmethod
+    def _auto_link_matching_targets_tx(
+        conn: sqlite3.Connection, now: int, only_model_id: int | None = None
+    ) -> int:
+        """Auto-links public models without any target to enabled upstream models with the same ID.
+
+        Public model slug ``deepseek-ai/DeepSeek-V4.1-Flash-1214`` automatically attaches to the
+        synced provider model ``deepseek-ai/DeepSeek-V4.1-Flash-1214`` at weight 100 when no target
+        exists yet. This keeps the common "create model with upstream ID" flow priced and live on
+        ``/v1/models`` immediately; admins can still edit/remove targets afterward.
+        """
+        if only_model_id is not None:
+            models = conn.execute(
+                "SELECT id, slug FROM models WHERE id = ?", (only_model_id,)
+            ).fetchall()
+        else:
+            models = conn.execute(
+                "SELECT m.id, m.slug FROM models m WHERE m.enabled = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM model_targets mt WHERE mt.model_id = m.id)"
+            ).fetchall()
+        linked = 0
+        for m in models:
+            pms = conn.execute(
+                "SELECT pm.id FROM provider_models pm JOIN providers p ON p.id = pm.provider_id "
+                "WHERE pm.enabled = 1 AND p.enabled = 1 "
+                "AND lower(pm.upstream_model_id) = lower(?)",
+                (m["slug"],),
+            ).fetchall()
+            for pm in pms:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO model_targets (model_id, provider_model_id, weight, priority, "
+                    "enabled, created_at) VALUES (?, ?, 100, 0, 1, ?)",
+                    (m["id"], pm["id"], now),
+                )
+                linked += cur.rowcount
+        return linked
+
     def create_public_model(
         self,
         actor_staff_id: int,
@@ -1052,6 +1090,8 @@ class Store:
         auto_price_basis: str,
         enabled: bool,
         sort_order: int,
+        percentage_markup_enabled: bool = True,
+        fixed_markup_enabled: bool = True,
     ) -> int:
         clean_slug = slug.strip()
         clean_name = display_name.strip()
@@ -1094,6 +1134,12 @@ class Store:
                 ),
             )
             model_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO model_markup_toggles (model_id, percentage_enabled, fixed_enabled) "
+                "VALUES (?, ?, ?) ON CONFLICT(model_id) DO UPDATE SET "
+                "percentage_enabled = excluded.percentage_enabled, fixed_enabled = excluded.fixed_enabled",
+                (model_id, 1 if percentage_markup_enabled else 0, 1 if fixed_markup_enabled else 0),
+            )
             if initial_sell_rates is not None:
                 sell = normalise_rates(initial_sell_rates)
                 conn.execute(
@@ -1111,6 +1157,9 @@ class Store:
                         now,
                     ),
                 )
+            self._auto_link_matching_targets_tx(conn, now, model_id)
+            if auto_markup_enabled and initial_sell_rates is None:
+                self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
             self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
@@ -1140,6 +1189,8 @@ class Store:
         markup_bps: int | None,
         fixed_markup: dict[str, Any] | None,
         basis: str,
+        percentage_markup_enabled: bool | None = None,
+        fixed_markup_enabled: bool | None = None,
     ) -> dict[str, Any]:
         if markup_bps is not None and int(markup_bps) < 0:
             raise validation("markup_bps cannot be negative")
@@ -1167,6 +1218,21 @@ class Store:
             )
             if cur.rowcount == 0:
                 raise not_found(f"model {model_id} not found")
+            if percentage_markup_enabled is not None or fixed_markup_enabled is not None:
+                existing_t = conn.execute(
+                    "SELECT percentage_enabled, fixed_enabled FROM model_markup_toggles WHERE model_id = ?",
+                    (model_id,),
+                ).fetchone()
+                cur_pct = bool(existing_t["percentage_enabled"]) if existing_t else True
+                cur_fixed = bool(existing_t["fixed_enabled"]) if existing_t else True
+                new_pct = percentage_markup_enabled if percentage_markup_enabled is not None else cur_pct
+                new_fixed = fixed_markup_enabled if fixed_markup_enabled is not None else cur_fixed
+                conn.execute(
+                    "INSERT INTO model_markup_toggles (model_id, percentage_enabled, fixed_enabled) "
+                    "VALUES (?, ?, ?) ON CONFLICT(model_id) DO UPDATE SET "
+                    "percentage_enabled = excluded.percentage_enabled, fixed_enabled = excluded.fixed_enabled",
+                    (model_id, 1 if new_pct else 0, 1 if new_fixed else 0),
+                )
             if auto_markup_enabled:
                 report = self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
             else:
@@ -1301,10 +1367,14 @@ class Store:
         now = unix_now()
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT id, slug, display_name, description, context_length, max_output_tokens, "
-                "capabilities, auto_markup_enabled, markup_bps, fixed_markup_input_nano, "
-                "fixed_markup_output_nano, fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, "
-                "auto_price_basis, enabled, sort_order, created_at FROM models ORDER BY sort_order ASC, id ASC"
+                "SELECT m.id, m.slug, m.display_name, m.description, m.context_length, m.max_output_tokens, "
+                "m.capabilities, m.auto_markup_enabled, m.markup_bps, m.fixed_markup_input_nano, "
+                "m.fixed_markup_output_nano, m.fixed_markup_cached_input_nano, m.fixed_markup_cache_write_nano, "
+                "m.auto_price_basis, m.enabled, m.sort_order, m.created_at, "
+                "COALESCE(t.percentage_enabled, 1) AS percentage_enabled, "
+                "COALESCE(t.fixed_enabled, 1) AS fixed_enabled "
+                "FROM models m LEFT JOIN model_markup_toggles t ON t.model_id = m.id "
+                "ORDER BY m.sort_order ASC, m.id ASC"
             ).fetchall()
             out = []
             for r in rows:
@@ -1380,6 +1450,8 @@ class Store:
                         "applied_fixed_nano": applied_fixed,
                         "has_margin_warning": has_warning,
                         "created_at": r["created_at"],
+                        "percentage_markup_enabled": bool(r["percentage_enabled"]),
+                        "fixed_markup_enabled": bool(r["fixed_enabled"]),
                     }
                 )
         return out
@@ -1498,6 +1570,7 @@ class Store:
                             "max_output_tokens = COALESCE(?, max_output_tokens) WHERE id = ?",
                             (ctx, max_out, pm_id),
                         )
+            self._auto_link_matching_targets_tx(conn, now)
             reprice = self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
             if any_changed or reprice["models_repriced"] > 0:
                 self._bump_catalog_version_tx(conn, now)
@@ -1547,6 +1620,8 @@ class Store:
             "default_fixed_output_nano",
             "default_fixed_cached_input_nano",
             "default_fixed_cache_write_nano",
+            "percentage_markup_enabled",
+            "fixed_markup_enabled",
         )
         rows = conn.execute(
             f"SELECT key, value FROM settings WHERE key IN ({','.join('?' for _ in keys)})", keys
@@ -1559,6 +1634,12 @@ class Store:
             except (ValueError, TypeError):
                 return default
 
+        def s_bool(k: str, default: bool) -> bool:
+            raw = str(smap.get(k, "true" if default else "false")).strip().lower()
+            return raw in ("true", "1", "yes", "on")
+
+        global_pct_enabled = s_bool("percentage_markup_enabled", True)
+        global_fixed_enabled = s_bool("fixed_markup_enabled", True)
         default_bps = s_i64("default_markup_bps", 5000)
         default_fixed = {
             "input_nano": s_i64("default_fixed_input_nano", 0),
@@ -1567,9 +1648,12 @@ class Store:
             "cache_write_nano": s_i64("default_fixed_cache_write_nano", 0),
         }
         models = conn.execute(
-            "SELECT id, slug, markup_bps, fixed_markup_input_nano, fixed_markup_output_nano, "
-            "fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, auto_price_basis "
-            "FROM models WHERE auto_markup_enabled = 1 ORDER BY id ASC"
+            "SELECT m.id, m.slug, m.markup_bps, m.fixed_markup_input_nano, m.fixed_markup_output_nano, "
+            "m.fixed_markup_cached_input_nano, m.fixed_markup_cache_write_nano, m.auto_price_basis, "
+            "COALESCE(t.percentage_enabled, 1) AS percentage_enabled, "
+            "COALESCE(t.fixed_enabled, 1) AS fixed_enabled "
+            "FROM models m LEFT JOIN model_markup_toggles t ON t.model_id = m.id "
+            "WHERE m.auto_markup_enabled = 1 ORDER BY m.id ASC"
         ).fetchall()
         report: dict[str, Any] = {
             "models_checked": len(models),
@@ -1581,12 +1665,22 @@ class Store:
             model_id = m["id"]
             slug = m["slug"]
             override_bps = m["markup_bps"]
-            effective_bps = max(override_bps if override_bps is not None else default_bps, 0)
+            model_pct_enabled = bool(m["percentage_enabled"])
+            model_fixed_enabled = bool(m["fixed_enabled"])
+            effective_bps = (
+                max(override_bps if override_bps is not None else default_bps, 0)
+                if (global_pct_enabled and model_pct_enabled)
+                else 0
+            )
             fixed = {}
             for key in ("input_nano", "output_nano", "cached_input_nano", "cache_write_nano"):
                 col = f"fixed_markup_{key}"
                 val = m[col]
-                fixed[key] = max(val if val is not None else default_fixed[key], 0)
+                fixed[key] = (
+                    max(val if val is not None else default_fixed[key], 0)
+                    if (global_fixed_enabled and model_fixed_enabled)
+                    else 0
+                )
             basis = m["auto_price_basis"] if m["auto_price_basis"] in ("max", "weighted") else "max"
             target_rows = conn.execute(
                 "SELECT mt.weight, pm.cost_input_nano, pm.cost_output_nano, "
@@ -1734,6 +1828,108 @@ class Store:
             "total_margin_nano": row["margin"],
         }
 
+    def get_affinity_summary(self) -> dict[str, Any]:
+        """Returns persisted sticky-session (cache-affinity) binding counts grouped by model/target.
+
+        The gateway keeps the hot binding map in memory and persists explicit/protocol session
+        hints to ``routing_affinities``; this summary lets admins see how many conversations are
+        pinned per model/provider and clear them per model. ``active`` counts rows whose sliding
+        TTL has not expired yet (``expires_at > now``).
+        """
+        now = unix_now()
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT a.model_id, COALESCE(m.slug, 'model #' || a.model_id) AS model_slug, "
+                "a.provider_model_id, COALESCE(p.name, 'Provider #' || p.id) AS provider_name, "
+                "COALESCE(pm.upstream_model_id, '?') AS upstream_model_id, "
+                "COUNT(*) AS total_bindings, "
+                "SUM(CASE WHEN a.expires_at > ? THEN 1 ELSE 0 END) AS active_bindings "
+                "FROM routing_affinities a "
+                "LEFT JOIN models m ON m.id = a.model_id "
+                "LEFT JOIN provider_models pm ON pm.id = a.provider_model_id "
+                "LEFT JOIN providers p ON p.id = pm.provider_id "
+                "GROUP BY a.model_id, a.provider_model_id ORDER BY active_bindings DESC, total_bindings DESC",
+                (now,),
+            ).fetchall()
+        out = [
+            {
+                "model_id": r["model_id"],
+                "model_slug": r["model_slug"],
+                "provider_model_id": r["provider_model_id"],
+                "provider_name": r["provider_name"],
+                "upstream_model_id": r["upstream_model_id"],
+                "total_bindings": r["total_bindings"],
+                "active_bindings": r["active_bindings"],
+            }
+            for r in rows
+        ]
+        return {"total_active": sum(x["active_bindings"] for x in out), "rows": out}
+
+    def get_profit_breakdowns(self) -> dict[str, Any]:
+        """Per-model and per-provider financial breakdown from `usage_events` snapshots.
+
+        Shows for each model/provider: provider cost (what upstream charged us), revenue/charge
+        (what the customer paid per public selling price), profit/margin, and margin as exact
+        integer basis points of revenue (`margin_bps = profit * 10000 // revenue`). Admin-only
+        data; values are snapshot rates captured at request time.
+        """
+        with self.db.connect() as conn:
+            by_model_rows = conn.execute(
+                "SELECT ue.model_id, COALESCE(m.slug, ue.model_slug) AS model_slug, "
+                "COALESCE(m.display_name, ue.model_slug) AS display_name, COUNT(*) AS requests, "
+                "COALESCE(SUM(ue.total_tokens), 0) AS tokens, "
+                "COALESCE(SUM(ue.charge_nano), 0) AS revenue_nano, "
+                "COALESCE(SUM(ue.cost_nano), 0) AS provider_cost_nano, "
+                "COALESCE(SUM(ue.margin_nano), 0) AS profit_nano "
+                "FROM usage_events ue LEFT JOIN models m ON m.id = ue.model_id "
+                "GROUP BY ue.model_id, COALESCE(m.slug, ue.model_slug) "
+                "ORDER BY profit_nano DESC, requests DESC"
+            ).fetchall()
+            by_provider_rows = conn.execute(
+                "SELECT ue.provider_id, COALESCE(p.name, 'Provider #' || ue.provider_id) AS provider_name, "
+                "COALESCE(p.slug, '') AS provider_slug, COUNT(*) AS requests, "
+                "COALESCE(SUM(ue.total_tokens), 0) AS tokens, "
+                "COALESCE(SUM(ue.charge_nano), 0) AS revenue_nano, "
+                "COALESCE(SUM(ue.cost_nano), 0) AS provider_cost_nano, "
+                "COALESCE(SUM(ue.margin_nano), 0) AS profit_nano "
+                "FROM usage_events ue LEFT JOIN providers p ON p.id = ue.provider_id "
+                "GROUP BY ue.provider_id ORDER BY profit_nano DESC, requests DESC"
+            ).fetchall()
+
+        def row_dict(r: sqlite3.Row, extra_keys: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+            revenue = int(r["revenue_nano"])
+            profit = int(r["profit_nano"])
+            margin_bps = (profit * 10_000) // revenue if revenue > 0 else None
+            out: dict[str, Any] = {
+                "requests": r["requests"],
+                "tokens": r["tokens"],
+                "revenue_nano": revenue,
+                "provider_cost_nano": int(r["provider_cost_nano"]),
+                "profit_nano": profit,
+                "margin_bps": margin_bps,
+            }
+            for key, col in extra_keys:
+                out[key] = r[col]
+            return out
+
+        return {
+            "by_model": [
+                row_dict(r, (("model_id", "model_id"), ("model_slug", "model_slug"), ("display_name", "display_name")))
+                for r in by_model_rows
+            ],
+            "by_provider": [
+                row_dict(
+                    r,
+                    (
+                        ("provider_id", "provider_id"),
+                        ("provider_name", "provider_name"),
+                        ("provider_slug", "provider_slug"),
+                    ),
+                )
+                for r in by_provider_rows
+            ],
+        }
+
     def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
         with self.db.connect() as conn:
@@ -1759,6 +1955,10 @@ class Store:
         ]
 
     # ── Rich admin operations ───────────────────────────────────────────────
+    # Provider health persistence, provider/provider-model/model edits, target deletion, affinity
+    # clearing, global key management, user status/email/notes, and atomic balance setting.
+    # Every mutation writes an admin_audit_log row (with actor/target/details) in its transaction
+    # and bumps settings.catalog_version when the gateway-visible catalog changed.
 
     def record_provider_health(
         self,
@@ -2049,6 +2249,32 @@ class Store:
                     model_id,
                 ),
             )
+            if (
+                "percentage_markup_enabled" in updates
+                or "fixed_markup_enabled" in updates
+            ):
+                existing_t = conn.execute(
+                    "SELECT percentage_enabled, fixed_enabled FROM model_markup_toggles WHERE model_id = ?",
+                    (model_id,),
+                ).fetchone()
+                cur_pct = bool(existing_t["percentage_enabled"]) if existing_t else True
+                cur_fixed = bool(existing_t["fixed_enabled"]) if existing_t else True
+                new_pct = (
+                    bool(updates["percentage_markup_enabled"])
+                    if "percentage_markup_enabled" in updates
+                    else cur_pct
+                )
+                new_fixed = (
+                    bool(updates["fixed_markup_enabled"])
+                    if "fixed_markup_enabled" in updates
+                    else cur_fixed
+                )
+                conn.execute(
+                    "INSERT INTO model_markup_toggles (model_id, percentage_enabled, fixed_enabled) "
+                    "VALUES (?, ?, ?) ON CONFLICT(model_id) DO UPDATE SET "
+                    "percentage_enabled = excluded.percentage_enabled, fixed_enabled = excluded.fixed_enabled",
+                    (model_id, 1 if new_pct else 0, 1 if new_fixed else 0),
+                )
             report = (
                 self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
                 if auto_enabled
@@ -2458,6 +2684,12 @@ class Store:
         }
 
     # ── Config export / import ──────────────────────────────────────────────
+    # Bundle format ``ostium.config.v1`` (settings + providers + provider_models + models +
+    # model_prices + model_targets). Secrecy rule: provider ``api_key`` and ``extra_headers`` are
+    # included ONLY when ``include_secrets=True`` (admin-only at the route layer). Imports run in
+    # one BEGIN IMMEDIATE transaction; ``dry_run`` executes then rolls back, leaving state intact.
+    # All numeric fields are validated/capped before writing to avoid SQLite overflow or negative
+    # prices; boolean settings are normalized to lowercase "true"/"false".
 
     def export_config_bundle(self, include_secrets: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -2512,10 +2744,13 @@ class Store:
                 for r in pm_rows
             ]
             m_rows = conn.execute(
-                "SELECT slug, display_name, description, context_length, max_output_tokens, capabilities, "
-                "deprecation_date, auto_markup_enabled, markup_bps, fixed_markup_input_nano, "
-                "fixed_markup_output_nano, fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, "
-                "auto_price_basis, enabled, sort_order FROM models ORDER BY id ASC"
+                "SELECT m.slug, m.display_name, m.description, m.context_length, m.max_output_tokens, "
+                "m.capabilities, m.deprecation_date, m.auto_markup_enabled, m.markup_bps, "
+                "m.fixed_markup_input_nano, m.fixed_markup_output_nano, m.fixed_markup_cached_input_nano, "
+                "m.fixed_markup_cache_write_nano, m.auto_price_basis, m.enabled, m.sort_order, "
+                "COALESCE(t.percentage_enabled, 1) AS percentage_enabled, "
+                "COALESCE(t.fixed_enabled, 1) AS fixed_enabled "
+                "FROM models m LEFT JOIN model_markup_toggles t ON t.model_id = m.id ORDER BY m.id ASC"
             ).fetchall()
             models = [
                 {
@@ -2537,6 +2772,8 @@ class Store:
                     "auto_price_basis": r["auto_price_basis"],
                     "enabled": bool(r["enabled"]),
                     "sort_order": r["sort_order"],
+                    "percentage_markup_enabled": bool(r["percentage_enabled"]),
+                    "fixed_markup_enabled": bool(r["fixed_enabled"]),
                 }
                 for r in m_rows
             ]
@@ -2900,6 +3137,17 @@ class Store:
                             (*fields, existing["id"]),
                         )
                         summary["models_updated"] += 1
+                    conn.execute(
+                        "INSERT INTO model_markup_toggles (model_id, percentage_enabled, fixed_enabled) "
+                        "VALUES (?, ?, ?) ON CONFLICT(model_id) DO UPDATE SET "
+                        "percentage_enabled = excluded.percentage_enabled, "
+                        "fixed_enabled = excluded.fixed_enabled",
+                        (
+                            model_ids[slug],
+                            1 if bool(m.get("percentage_markup_enabled", True)) else 0,
+                            1 if bool(m.get("fixed_markup_enabled", True)) else 0,
+                        ),
+                    )
                 if mode == "replace_config":
                     for slug, row in existing_models.items():
                         if slug not in imported_model_slugs and row["enabled"]:

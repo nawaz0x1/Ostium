@@ -4,6 +4,8 @@
 - Argon2id password hashing in PHC string format
 - ``sk-ost-`` API key, token, and request-id generation
 - SHA-256 hex hashing and secret masking
+
+Compatibility note: Python outputs must be byte-verifiable by Rust (`crates/store/src/crypto.rs`) and vice versa — see `webapp/tests/test_core_units.py` and the manual cross-compat check in `docs/WEBAPP_TRANSITION.md`. Do not change salt/nonce/blob formats without updating both implementations and tests.
 """
 
 from __future__ import annotations

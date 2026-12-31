@@ -19,6 +19,15 @@ log = logging.getLogger("ostium_web.db")
 
 
 class Database:
+    """Factory for SQLite connections with consistent pragmas and transaction semantics.
+
+    Each operation opens a short-lived connection (``sqlite3`` is fast locally) and closes it
+    immediately; write methods wrap their SQL in ``transaction(conn)`` (``BEGIN IMMEDIATE``) so
+    the Rust gateway and Python webapp serialize cleanly on the shared WAL database. ``:memory:``
+    is backed by a shared-cache URI and a keeper connection so per-operation connections see the
+    same in-memory schema (used by tests).
+    """
+
     def __init__(self, db_path: str, migrations_dir: str | None = None) -> None:
         self.db_path = db_path
         self.migrations_dir = migrations_dir
@@ -60,6 +69,10 @@ class Database:
             conn.close()
 
     def initialize(self) -> None:
+        """Creates parent dirs, enables WAL for file DBs and applies every ``migrations/*.sql``
+        file in sorted order. Migrations use ``IF NOT EXISTS``/``INSERT OR IGNORE`` so both Rust
+        ``sqlx::migrate!`` and Python can initialize the same DB independently and repeatedly.
+        """
         """Applies WAL mode and all shared SQL migrations idempotently (sorted by filename)."""
         migrations_dir = find_migrations_dir(self.migrations_dir)
         migration_files = sorted(migrations_dir.glob("*.sql"))
@@ -78,7 +91,13 @@ class Database:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Short `BEGIN IMMEDIATE` write transaction shared with the Rust gateway."""
+    """Short ``BEGIN IMMEDIATE`` write transaction shared with the Rust gateway.
+
+    ``BEGIN IMMEDIATE`` acquires SQLite's write lock up front, preventing mid-transaction upgrade
+    failures under concurrent gateway writes. All wallet/ledger/audit mutations must run inside
+    one of these transactions to preserve the invariant
+    ``available_nano + reserved_nano == SUM(ledger_entries.amount_nano)``.
+    """
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn

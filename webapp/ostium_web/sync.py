@@ -188,6 +188,8 @@ def test_provider_connectivity(store: Store, provider_id: int) -> dict[str, Any]
 def sync_all_enabled_providers(
     store: Store, actor_staff_id: int | None = None
 ) -> list[tuple[dict[str, Any] | None, str | None]]:
+    """Syncs every enabled provider sequentially; returns `(report, error)` per provider so one
+    unreachable upstream never blocks healthy ones (mirrors gateway `sync_all_enabled_providers`)."""
     results: list[tuple[dict[str, Any] | None, str | None]] = []
     try:
         providers = store.list_providers()

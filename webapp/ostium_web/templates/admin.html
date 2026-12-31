@@ -1,3 +1,4 @@
+<!-- Admin control room: tabbed panels (Overview/Providers/Upstream Models/Public Models/Users/API Keys/Settings/Import-Export/Audit) + shared form/secret modal dialogs. -->
 {% extends "base.html" %}
 {% block title %}Admin Console — Ostium{% endblock %}
 {% block content %}
@@ -28,6 +29,7 @@
     <button type="button" class="admin-tab" data-tab="providers">Providers</button>
     <button type="button" class="admin-tab" data-tab="upstream-models">Upstream Models</button>
     <button type="button" class="admin-tab" data-tab="public-models">Public Models</button>
+    <button type="button" class="admin-tab" data-tab="load-balancing">Load Balancing</button>
     <button type="button" class="admin-tab" data-tab="users">Users</button>
     <button type="button" class="admin-tab" data-tab="api-keys">API Keys</button>
     <button type="button" class="admin-tab" data-tab="settings">Settings &amp; Pricing</button>
@@ -46,6 +48,52 @@
         <div class="card stat-card"><div class="stat-label">Tokens</div><div class="stat-value">{{ overview.total_tokens }}</div><div class="stat-sub">Cached: {{ overview.cached_input_tokens }}</div></div>
         <div class="card stat-card"><div class="stat-label">Providers</div><div class="stat-value">{{ providers|length }}</div><div class="stat-sub">{{ models|length }} public · {{ provider_models|length }} upstream models</div></div>
       </div>
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Profit Breakdown by Model</h2><p class="card-sub">What you pay the upstream provider vs what customers paid you (selling price) vs your profit, from snapshotted usage events.</p></div>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Model</th><th>Requests</th><th>Provider Cost (You Pay)</th><th>Your Revenue (Customer Paid)</th><th>Your Profit</th><th>Margin</th></tr></thead>
+          <tbody>
+          {% for r in profit_by_model %}
+            <tr>
+              <td><strong>{{ r.display_name }}</strong><div class="stat-sub"><code>{{ r.model_slug }}</code></div></td>
+              <td class="num">{{ r.requests }}</td>
+              <td class="num">${{ r.provider_cost_nano|usd }}</td>
+              <td class="num">${{ r.revenue_nano|usd }}</td>
+              <td class="num"><strong>${{ r.profit_nano|usd }}</strong></td>
+              <td class="num">{% if r.margin_bps is not none %}{{ r.margin_bps|bps_pct }}%{% else %}—{% endif %}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6" class="empty">No usage events yet — profit breakdown appears after requests are metered.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Profit Breakdown by Provider</h2><p class="card-sub">Which upstream provider is serving traffic and how much margin each route produces.</p></div>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Provider</th><th>Requests</th><th>Provider Cost (You Pay)</th><th>Your Revenue</th><th>Your Profit</th><th>Margin</th></tr></thead>
+          <tbody>
+          {% for r in profit_by_provider %}
+            <tr>
+              <td><strong>{{ r.provider_name }}</strong><div class="stat-sub"><code>{{ r.provider_slug }}</code></div></td>
+              <td class="num">{{ r.requests }}</td>
+              <td class="num">${{ r.provider_cost_nano|usd }}</td>
+              <td class="num">${{ r.revenue_nano|usd }}</td>
+              <td class="num"><strong>${{ r.profit_nano|usd }}</strong></td>
+              <td class="num">{% if r.margin_bps is not none %}{{ r.margin_bps|bps_pct }}%{% else %}—{% endif %}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6" class="empty">No provider usage events yet.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <div><h2>Provider Health</h2><p class="card-sub">Live connectivity status from the last test call to each upstream <code>/models</code> endpoint.</p></div>
@@ -174,6 +222,10 @@
                     {% endif %}
                   {% else %}<span class="badge badge-manual">MANUAL</span>{% endif %}
                   {% if m.has_margin_warning %}<span class="badge badge-warn">SELL &lt; COST</span>{% endif %}
+                  {% if not targets_by_model[m.id] %}<span class="badge badge-warn">NO TARGET — LINK UPSTREAM</span>{% endif %}
+                  {% if m.percentage_markup_enabled is defined and not m.percentage_markup_enabled %}<span class="badge badge-muted">PCT OFF</span>{% endif %}
+                  {% if m.fixed_markup_enabled is defined and not m.fixed_markup_enabled %}<span class="badge badge-muted">FIXED OFF</span>{% endif %}
+                  {% if m.current_sell.input_nano == 0 and m.current_sell.output_nano == 0 %}<span class="badge badge-warn">NO PRICE YET</span>{% endif %}
                 </div>
               </td>
               <td class="num">${{ m.current_sell.input_nano|rate }} / ${{ m.current_sell.output_nano|rate }} / ${{ m.current_sell.cached_input_nano|rate }}</td>
@@ -208,6 +260,94 @@
             </tr>
           {% else %}
             <tr><td colspan="6" class="empty">No public models yet. Add one and link an upstream model target.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- LOAD BALANCING / ROUTING -->
+    <section id="panel-load-balancing" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Load Balancing &amp; Sticky Session Routing</h2>
+            <p class="card-sub">
+              Select one or more upstream providers per public model and assign weights (0–100).
+              Traffic is distributed proportionally to weights with deterministic weighted rendezvous
+              hashing; <strong>sticky cache-affinity keeps each conversation/session pinned to the same
+              provider</strong> so upstream prompt caches stay warm. Priority (higher = preferred) and
+              enabled flags control failover ordering; failed targets are retried before first byte and
+              affinity re-binds to the surviving fallback.
+            </p>
+          </div>
+        </div>
+        {% for m in models %}
+          <div class="card" style="box-shadow:none; margin-bottom:16px">
+            <div class="card-head">
+              <div>
+                <h3>{{ m.display_name }}</h3>
+                <p class="card-sub"><code>{{ m.slug }}</code> · {{ 'Public' if m.enabled else 'Hidden' }} · {{ targets_by_model[m.id]|length }} target(s) · pricing basis {{ m.auto_price_basis|upper }}</p>
+              </div>
+              <div class="row-actions">
+                <button class="btn btn-sm" type="button" onclick="linkTarget({{ m.id }})">+ Select Provider / Add Target</button>
+                <button class="btn btn-sm btn-ghost" type="button" onclick="clearAffinity({{ m.id }})">Clear Session Bindings</button>
+              </div>
+            </div>
+            <div class="table-wrap"><table class="table">
+              <thead><tr><th>Target ID</th><th>Provider</th><th>Upstream Model</th><th>Weight</th><th>Effective Load Share</th><th>Priority</th><th>Enabled</th><th>Cost In/Out/1M</th><th>Actions</th></tr></thead>
+              <tbody>
+              {% for t in targets_by_model[m.id] %}
+                <tr>
+                  <td class="num">{{ t.id }}</td>
+                  <td><strong>{{ t.provider_name }}</strong></td>
+                  <td><code>{{ t.upstream_model_id }}</code></td>
+                  <td class="num">{{ t.weight }}</td>
+                  <td class="num"><strong>{{ t.share_pct }}%</strong></td>
+                  <td class="num">{{ t.priority }}</td>
+                  <td>{% if t.enabled %}<span class="badge badge-ok">On</span>{% else %}<span class="badge badge-muted">Off</span>{% endif %}</td>
+                  <td class="num">${{ t.cost.input_nano|rate }} / ${{ t.cost.output_nano|rate }}</td>
+                  <td><div class="row-actions">
+                    <button class="btn btn-sm btn-ghost" type="button" onclick="editTarget({{ m.id }}, {{ t.id }})">Edit Weight/Priority</button>
+                    <button class="btn btn-sm btn-danger" type="button" onclick="deleteTarget({{ m.id }}, {{ t.id }})">Remove</button>
+                  </div></td>
+                </tr>
+              {% else %}
+                <tr><td colspan="9" class="empty">No providers selected for this model yet. Click <strong>Select Provider / Add Target</strong> to link an upstream model.</td></tr>
+              {% endfor %}
+              </tbody>
+            </table></div>
+          </div>
+        {% else %}
+          <div class="notice">No public models exist yet — create one in <strong>Public Models</strong> first.</div>
+        {% endfor %}
+        <p class="hint">
+          Sticky affinity key = SHA-256(api_key, model, session fingerprint). Explicit <code>X-Ostium-Session</code>
+          / <code>X-Session-Id</code> or protocol hints (<code>prompt_cache_key</code>, <code>user</code>,
+          <code>metadata.user_id</code>) or content prefix fingerprint are used automatically. Sliding TTL is
+          {{ settings.affinity_ttl_sec or '3600' }} seconds (configurable in Settings); affinity enabled:
+          <strong>{{ 'ON' if settings.affinity_enabled == 'true' else 'OFF' }}</strong>.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Persisted Session Bindings</h2><p class="card-sub">Active sticky-session bindings stored in <code>routing_affinities</code> ({{ affinity_summary.total_active }} active). Hot in-memory bindings also exist in the gateway and are renewed on each hit.</p></div>
+          <a class="btn btn-sm" href="/docs#notes" target="_blank" rel="noopener">Client Sticky-Session Docs</a>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Model</th><th>Provider</th><th>Upstream Model</th><th>Active Bindings</th><th>Total Stored</th></tr></thead>
+          <tbody>
+          {% for a in affinity_summary.rows %}
+            <tr>
+              <td><code>{{ a.model_slug }}</code></td>
+              <td>{{ a.provider_name }}</td>
+              <td><code>{{ a.upstream_model_id }}</code></td>
+              <td class="num"><strong>{{ a.active_bindings }}</strong></td>
+              <td class="num">{{ a.total_bindings }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5" class="empty">No persisted affinity bindings yet (content-prefix bindings may stay memory-only).</td></tr>
           {% endfor %}
           </tbody>
         </table></div>
@@ -300,7 +440,16 @@
         </div>
         <div class="form-grid">
           <div class="field"><label for="setAutoSync">Auto price sync</label><label class="check-field"><input id="setAutoSync" type="checkbox" {% if settings.auto_price_sync_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Periodic upstream /models sync</label></div>
-          <div class="field"><label for="setInterval">Sync interval (sec, min 60)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setSyncMode">Auto-sync schedule mode</label>
+            <select id="setSyncMode" {% if not is_admin %}disabled{% endif %}>
+              <option value="interval" {% if settings.auto_price_sync_mode != 'daily' %}selected{% endif %}>Interval (every N seconds)</option>
+              <option value="daily" {% if settings.auto_price_sync_mode == 'daily' %}selected{% endif %}>Daily at a chosen time (UTC)</option>
+            </select>
+          </div>
+          <div class="field"><label for="setSyncTime">Daily sync time (UTC, HH:MM)</label><input id="setSyncTime" type="time" value="{{ settings.auto_price_sync_time or '03:00' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setInterval">Sync interval (sec, min 60; used in interval mode)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setPctEnabled">Percentage markup</label><label class="check-field"><input id="setPctEnabled" type="checkbox" {% if settings.percentage_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply percentage markup to all models</label></div>
+          <div class="field"><label for="setFixedEnabled">Fixed-point markup</label><label class="check-field"><input id="setFixedEnabled" type="checkbox" {% if settings.fixed_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply fixed add-ons to all models</label></div>
           <div class="field"><label for="setMarkupPct">Default markup (%)</label><input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}></div>
           <div class="field"><label for="setFixIn">Default fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
           <div class="field"><label for="setFixOut">Default fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
@@ -713,6 +862,8 @@ function openAddModelModal() {
       { name: 'context_length', label: 'Context length', type: 'number', min: 1 },
       { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1 },
       { name: 'auto_markup_enabled', label: 'Automatic markup (percentage + fixed)', type: 'checkbox', value: true },
+      { name: 'percentage_markup_enabled', label: 'Use percentage markup', type: 'checkbox', value: true },
+      { name: 'fixed_markup_enabled', label: 'Use fixed-point markup', type: 'checkbox', value: true },
       { name: 'markup_percent', label: 'Markup (%)', value: s.default_markup_percent || '50' },
       { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: s.default_fixed_input_per_million || '0' },
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: s.default_fixed_output_per_million || '0' },
@@ -737,6 +888,8 @@ function editModel(id) {
       { name: 'context_length', label: 'Context length', type: 'number', min: 1, value: m.context_length },
       { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1, value: m.max_output_tokens },
       { name: 'auto_markup_enabled', label: 'Automatic markup enabled', type: 'checkbox', value: m.auto_markup_enabled },
+      { name: 'percentage_markup_enabled', label: 'Use percentage markup on this model', type: 'checkbox', value: m.percentage_markup_enabled !== false },
+      { name: 'fixed_markup_enabled', label: 'Use fixed-point markup on this model', type: 'checkbox', value: m.fixed_markup_enabled !== false },
       { name: 'markup_percent', label: 'Markup (%) override (blank = global default)', value: m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : '' },
       { name: 'fixed_input_per_million', label: 'Fixed input override ($/1M, blank = global)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '' },
       { name: 'fixed_output_per_million', label: 'Fixed output override ($/1M, blank = global)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '' },
@@ -760,6 +913,8 @@ function editMarkup(id) {
     submitText: 'Save & Reprice',
     fields: [
       { name: 'auto_markup_enabled', label: 'Enable automatic markup', type: 'checkbox', value: m.auto_markup_enabled },
+      { name: 'percentage_markup_enabled', label: 'Apply percentage markup on this model', type: 'checkbox', value: m.percentage_markup_enabled !== false },
+      { name: 'fixed_markup_enabled', label: 'Apply fixed-point markup on this model', type: 'checkbox', value: m.fixed_markup_enabled !== false },
       { name: 'markup_percent', label: 'Percentage markup (%)', value: pct, placeholder: 'blank = global ' + (s.default_markup_percent || '50') + '%', hint: 'Applies to input, output, cached and cache-write buckets.' },
       { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_input_per_million || '0') },
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_output_per_million || '0') },
@@ -798,6 +953,30 @@ async function clearAffinity(id) {
   if (!confirm('Clear all sticky cache-affinity bindings for this model?')) return;
   try { const r = await apiCall('/admin/api/models/' + id + '/clear-affinity', {}, 'POST'); alert('Cleared ' + (r.deleted || 0) + ' binding(s).'); window.location.reload(); }
   catch (err) { alert(err.message); }
+}
+function findTarget(modelId, targetId) {
+  const map = ADMIN.targets_by_model || {};
+  const list = map[String(modelId)] || map[modelId] || [];
+  return list.find((t) => Number(t.id) === Number(targetId));
+}
+function editTarget(modelId, targetId) {
+  const t = findTarget(modelId, targetId);
+  if (!t) { alert('Target not found — reload the page.'); return; }
+  openFormModal({
+    title: 'Edit Target #' + targetId + ' — ' + t.provider_name + ' / ' + t.upstream_model_id,
+    fields: [
+      { name: 'target_info', label: 'Upstream model', value: t.provider_name + ' / ' + t.upstream_model_id, disabled: true, wide: true },
+      { name: 'weight', label: 'Load-balancing weight (0–100)', type: 'number', min: 0, max: 100, value: t.weight },
+      { name: 'priority', label: 'Priority (higher = preferred)', type: 'number', value: t.priority },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: t.enabled },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models/' + modelId + '/targets', {
+      provider_model_id: t.provider_model_id,
+      weight: p.weight,
+      priority: p.priority,
+      enabled: p.enabled
+    }, 'POST'),
+  });
 }
 function linkTarget(modelId) {
   const model = findModel(modelId);
@@ -972,7 +1151,11 @@ async function revokeKey(keyId) {
 async function saveAllSettings() {
   const payload = {
     auto_price_sync_enabled: document.getElementById('setAutoSync').checked,
+    auto_price_sync_mode: document.getElementById('setSyncMode').value,
+    auto_price_sync_time: document.getElementById('setSyncTime').value || '03:00',
     auto_price_sync_interval_sec: parseInt(document.getElementById('setInterval').value || '3600', 10),
+    percentage_markup_enabled: document.getElementById('setPctEnabled').checked,
+    fixed_markup_enabled: document.getElementById('setFixedEnabled').checked,
     default_markup_percent: document.getElementById('setMarkupPct').value.trim(),
     default_fixed_input_per_million: document.getElementById('setFixIn').value.trim() || '0',
     default_fixed_output_per_million: document.getElementById('setFixOut').value.trim() || '0',
