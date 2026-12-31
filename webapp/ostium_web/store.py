@@ -812,6 +812,38 @@ class Store:
             if cur.rowcount == 0:
                 raise not_found("API key not found")
 
+    def pause_api_key(self, user_id: int, key_id: int) -> None:
+        """Temporarily disables one of the user's API keys (resumable; sets enabled=0, not revoked)."""
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE api_keys SET enabled = 0 WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                (key_id, user_id),
+            )
+            if cur.rowcount == 0:
+                row = conn.execute(
+                    "SELECT revoked_at FROM api_keys WHERE id = ? AND user_id = ?",
+                    (key_id, user_id),
+                ).fetchone()
+                if row is None:
+                    raise not_found("API key not found")
+                raise forbidden("Revoked API keys cannot be paused; create a new key")
+
+    def resume_api_key(self, user_id: int, key_id: int) -> None:
+        """Re-enables a paused API key owned by the user (revoked keys cannot be resumed)."""
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE api_keys SET enabled = 1 WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                (key_id, user_id),
+            )
+            if cur.rowcount == 0:
+                row = conn.execute(
+                    "SELECT revoked_at FROM api_keys WHERE id = ? AND user_id = ?",
+                    (key_id, user_id),
+                ).fetchone()
+                if row is None:
+                    raise not_found("API key not found")
+                raise forbidden("Revoked API keys cannot be resumed; create a new key")
+
     def reveal_api_key(self, user_id: int, key_id: int) -> str:
         """Returns the raw secret of an API key owned by `user_id` (decrypted from encrypted storage).
 

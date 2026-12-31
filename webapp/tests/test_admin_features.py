@@ -568,6 +568,21 @@ class AdminFeaturesTest(unittest.TestCase):
             f"/api/keys/{key_id}/delete", json={}, headers={"X-CSRF-Token": o_csrf}
         )
         self.assertEqual(r.status_code, 404)
+        # Pause is temporary/resumable; paused keys keep their row and encrypted secret.
+        r = user.post(
+            f"/api/keys/{key_id}/pause", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        krow = [k for k in user.get("/api/keys").json()["data"] if k["id"] == key_id][0]
+        self.assertFalse(krow["enabled"])
+        self.assertIsNone(krow["revoked_at"])
+        r = user.post(
+            f"/api/keys/{key_id}/resume", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        krow = [k for k in user.get("/api/keys").json()["data"] if k["id"] == key_id][0]
+        self.assertTrue(krow["enabled"])
+        self.assertIsNone(krow["revoked_at"])
         # Revoke hides reveal, then permanent delete removes it.
         r = user.delete(f"/api/keys/{key_id}", headers={"X-CSRF-Token": u_csrf})
         self.assertEqual(r.status_code, 200)

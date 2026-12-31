@@ -624,6 +624,20 @@ def create_app(config: Config | None = None) -> FastAPI:
         store.revoke_api_key(auth["user"]["id"], key_id)
         return {"ok": True}
 
+    @app.post("/api/keys/{key_id}/pause")
+    def api_pause_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Temporarily pauses a key (resumable); paused keys are rejected by the gateway."""
+        auth = require_user(request, store, True)
+        store.pause_api_key(auth["user"]["id"], key_id)
+        return {"ok": True}
+
+    @app.post("/api/keys/{key_id}/resume")
+    def api_resume_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Resumes a paused key so it works again immediately."""
+        auth = require_user(request, store, True)
+        store.resume_api_key(auth["user"]["id"], key_id)
+        return {"ok": True}
+
     @app.post("/api/keys/{key_id}/delete")
     def api_delete_key(key_id: int, request: Request) -> dict[str, Any]:
         """Permanently deletes one of the current user's API keys."""

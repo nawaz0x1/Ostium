@@ -861,10 +861,13 @@ impl OstiumStore {
         if revoked_at.is_some() {
             return Err(StoreError::Unauthorized("API key has been revoked".into()));
         }
-        if enabled == 0 || user_status != "active" {
+        if enabled == 0 {
             return Err(StoreError::Forbidden(
-                "API key or account is disabled".into(),
+                "API key is paused or disabled".into(),
             ));
+        }
+        if user_status != "active" {
+            return Err(StoreError::Forbidden("account is disabled".into()));
         }
         if let Some(exp) = expires_at
             && exp <= now

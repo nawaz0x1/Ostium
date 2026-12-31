@@ -407,7 +407,7 @@
               <td>
                 {% if k.revoked_at %}<span class="badge badge-warn">Revoked</span>
                 {% elif k.enabled %}<span class="badge badge-ok">Enabled</span>
-                {% else %}<span class="badge badge-muted">Disabled</span>{% endif %}
+                {% else %}<span class="badge badge-warn">Paused / Disabled</span>{% endif %}
                 {% if k.expires_at %}<div class="stat-sub">expires {{ k.expires_at|ts }}</div>{% endif %}
               </td>
               <td class="stat-sub">

@@ -129,7 +129,9 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `GET /api/keys` | `{"data": [ApiKeyMeta...]}` (prefix/metadata only; never secret) |
 | `POST /api/keys` | `{name?, rpm_limit?, spend_limit_usd?, allowed_models?}` → `201 {"key": meta, "secret": "sk-ost-..."}`; secret is also stored encrypted so the owner can copy it later |
 | `POST /api/keys/{id}/reveal` | CSRF-protected owner-only reveal/copy of the decrypted key secret (legacy keys without encrypted storage return 404; revoked keys 403) |
-| `DELETE /api/keys/{id}` | soft-revoke own key (keeps row/history; requests rejected immediately) |
+| `POST /api/keys/{id}/pause` | temporarily pause own key (`enabled=0`, resumable; gateway rejects requests with 403 `key_disabled`) |
+| `POST /api/keys/{id}/resume` | resume a paused own key (`enabled=1`) |
+| `DELETE /api/keys/{id}` | soft-revoke own key permanently (legacy API; dashboard uses Pause/Delete) |
 | `POST /api/keys/{id}/delete` | permanently delete own key (removes row + encrypted secret) |
 | `GET /api/usage?limit` | own recent `usage_events` metadata (tokens, charge, cost, margin, latency, affinity) |
 
