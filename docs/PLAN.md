@@ -4,6 +4,9 @@
 > Scope: complete plan for rebuilding Ostium as a commercial, multi-tenant LLM gateway in Rust.
 > All decisions in [§14](#14-decisions--signed-off-2026-12-29) are confirmed with the recommended options.
 
+
+> **Implementation status update (2026-12-31):** The control plane (`ostium-web`, `:3001`) is now implemented as a Python **FastAPI + Jinja2 + vanilla JS** webapp under `webapp/` (instead of a Rust crate) while the data-plane gateway (`ostium-gateway`, `:3000`) remains Rust. The Rust gateway now also implements Anthropic `/v1/messages` + `/v1/messages/count_tokens` compatibility, per-key RPM/TPM/max-concurrency limits, provider health checks, config export/import, and a full-featured admin console. See [`ARCHITECTURE.md`](ARCHITECTURE.md), [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md), [`API_REFERENCE.md`](API_REFERENCE.md), [`OPERATIONS.md`](OPERATIONS.md), [`TESTING.md`](TESTING.md), [`WEBAPP_TRANSITION.md`](WEBAPP_TRANSITION.md), and [`SETUP.md`](SETUP.md) for current implementation/docs; this file remains the product/milestone specification.
+
 ---
 
 ## 1. What we are building
@@ -89,7 +92,8 @@ ostium/                       # Cargo workspace (replaces the C prototype on mai
                               # OpenAI↔Anthropic translation, provider traits
     store/                    # SQLite pool, migrations, repositories, writer actor, ledger
     gateway/                  # binary: api.<domain> — Axum server, auth, holds, streaming proxy
-    web/                      # binary: <domain>/app.<domain> — Axum server, auth, dashboard, admin
+    crates/gateway/           # binary: api.<domain> — Rust Axum data plane (OpenAI + Anthropic Messages)
+    webapp/                   # Python FastAPI + Jinja2 control plane: <domain>/app.<domain> (auth, dashboard, docs, admin)
     worker/                   # optional later: price sync, hold expiry, aggregates, emails, payment watcher
   templates/                  # Askama templates + static assets for the brutalist UI
   migrations/                 # SQLx migrations (SQLite first, Postgres-compatible SQL)
@@ -990,7 +994,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 ## 16. Relationship to the existing C prototype
 
 - The C code (tag `v0.1.0-alpha`) validated the gateway core: HTTP server, libcurl upstream, weighted routing/failover, Anthropic↔OpenAI translation, tests. It has been **replaced** on `main` by the Rust workspace at M1, and the legacy C sources were **removed from `main`** (`src/`, `web/`, `tools/`, `tests/smoke_test.py`, `bench/`) to avoid confusion; history and the `v0.1.0-alpha` tag remain as reference.
-- Rust behavioral-spec coverage lives in `crates/*` unit tests and `crates/web/tests/e2e_system.rs` (gateway + web + auto-markup end-to-end mock-upstream tests).
+- Behavioral-spec coverage lives in Rust `crates/*` unit tests, `crates/gateway/tests/e2e_gateway.rs` (gateway + auto-markup end-to-end), and Python `webapp/tests/` (control plane, security, gateway limits, Anthropic compatibility, docs).
 - **Removed from the product:** gateway-side response cache, raw upstream provider headers to users, admin-only single-tier auth, the existing `sk-gw-` keys and admin token (new user/API-key system replaces them).
 - README, CHANGELOG, SECURITY, setup guide (`docs/SETUP.md`), CI, release workflow and Makefile are Rust-native; `docs/banner` keeps the Ostium branding.
 

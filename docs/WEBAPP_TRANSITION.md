@@ -1,6 +1,6 @@
 # Ostium Web App Transition: Rust → Python (FastAPI)
 
-> **Status:** Approved architecture change. `ostium-web` (control plane, `:3001`) moves from Rust (`crates/web`) to a Python **FastAPI + Jinja2 + small vanilla JS** application. `ostium-gateway` (data plane, `:3000`) **stays in Rust** (`crates/gateway`). Both services continue to share one SQLite WAL database, the same migrations, and the same table schema.
+> **Status:** **Implemented.** `ostium-web` (control plane, `:3001`) replaced Rust `crates/web` with a Python **FastAPI + Jinja2 + small vanilla JS** application under `webapp/ostium_web`. `ostium-gateway` (data plane, `:3000`) **stays in Rust** (`crates/gateway`). Both services continue to share one SQLite WAL database, the same migrations, and the same table schema. For current runtime architecture see [`ARCHITECTURE.md`](ARCHITECTURE.md); for admin features see [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md).
 
 ---
 

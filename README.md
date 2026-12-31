@@ -17,6 +17,11 @@
 
 > **Architecture, setup & contributor docs:**
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).
+> - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — **How everything works now** (design choices, request lifecycle, routing/affinity, billing, Python webapp layers, security, code map).
+> - [`docs/ADMIN_GUIDE.md`](docs/ADMIN_GUIDE.md) — **Every admin control explained** (users, credits, API keys/limits, providers/providers health, models/markup/targets, settings, export/import, audit).
+> - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — **OpenAI + Anthropic gateway endpoints and full control-plane JSON API** with curl examples.
+> - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Day-2 runbook, monitoring, backups/restore, live billing cutover, troubleshooting, incident checklist.
+> - [`docs/TESTING.md`](docs/TESTING.md) — Test commands, matrix and guidance for adding tests.
 > - [`docs/WEBAPP_TRANSITION.md`](docs/WEBAPP_TRANSITION.md) — **Why the control plane moved to Python (FastAPI + Jinja2) while the gateway stays Rust**, compatibility/security contract, deployment and rollback.
 > - [`AGENTS.md`](AGENTS.md) — **Developer & AI-Agent Architecture Guide** (crate boundaries, integer money invariants, auto-markup pipeline, cache-affinity routing, and M2–M5 extension points).
 > - [`docs/PLAN.md`](docs/PLAN.md) — Full product, database, billing, and milestone specification (M1–M5).
@@ -28,6 +33,10 @@
 ## Highlights (Rust M1)
 
 - **Rust data plane + Python control plane, one SQLite WAL store** — `ostium-gateway` stays Rust (Axum/Tokio, `:3000`) for hyper-fast SSE/JSON proxying, routing, metering and background price sync; `ostium-web` is a Python **FastAPI + Jinja2** app (`:3001`) for rapid, feature-rich UI iteration (accounts, dashboard, full-featured admin console with users, credits, API-key request limits, per-model pricing/markup, provider health, config export/import, and audit log). Deploying or restarting the web app never drops active SSE streams.
+- **Dual API compatibility in the Rust gateway** — OpenAI `POST /v1/chat/completions` (JSON + SSE) **and** Anthropic `POST /v1/messages` (JSON + Anthropic SSE event stream with `message_start`/`content_block_delta`/`message_delta`/`message_stop`, tools, images, `tool_use`/`tool_result`, `x-api-key` auth) plus free `POST /v1/messages/count_tokens`. Both share auth, limits, affinity routing, failover and metering.
+- **Built-in `/docs` connect page** — user-facing setup guide in the webapp with copyable snippets for curl, OpenAI Python/Node SDK, Anthropic SDK, Claude Code, OpenAI Codex CLI and OpenCode, plus a dynamic model picker.
+- **Profit analytics, independent markup toggles & scheduled sync** — admin Overview shows profit breakdown per model and per provider (**Provider Cost (You Pay)** vs **Your Revenue** vs **Your Profit** + margin %). Percentage and fixed-point markup are independently toggleable globally and per model. Auto price sync can run every N seconds or **daily at a chosen UTC time**.
+- **Per-model load balancing & sticky sessions** — dedicated Load Balancing tab to select providers per model, set weights/priority/enabled, see effective traffic share %, edit/remove targets and clear session bindings; weighted rendezvous hashing distributes new sessions and sticky cache-affinity pins each session to one provider with failover re-binding.
 - **Complete admin console** — manage every user (credits add/subtract/set-balance, role, suspend/activate, change email, internal notes), all API keys across users (RPM/TPM/concurrency limits, spend caps, model allowlists, expiry, revoke), providers (alive health tests, edit/delete/sync), upstream model costs (manual or synced), public models (metadata, automatic percentage + fixed-point in/out/cached markup, manual prices, target weights/priorities, visibility, clear cache affinity), global settings, JSON config export/import (with preview dry-run, merge, replace), and the full audit log.
 - **Automatic provider price check + 50% & fixed-point (`in`/`out`/`cached`) markup** — polls upstream `GET {provider.base_url}/models`, parses RedPill / OpenRouter / Relace / LiteLLM pricing schemas into integer nano-USD, preserves manual cost overrides (`cost_source = 'manual'`), and automatically updates public selling prices using:
   ```text
@@ -186,18 +195,25 @@ migrations/
   0002_control_plane.sql    # Additive provider_health + user_notes tables (Python admin)
 crates/
   core/                     # ostium-core: nano-USD money, hybrid auto-markup, usage & SSE parser,
-                            #              cache-affinity rendezvous hashing, RedPill catalog builder
+                            #              cache-affinity rendezvous hashing, RedPill catalog builder,
+                            #              Anthropic Messages request/response/SSE translation
   store/                    # ostium-store: SQLite pool, AES-256-GCM & Argon2id, RBAC, price sync & ledger
-  gateway/                  # ostium-gateway (:3000, Rust): /v1/models, /v1/chat/completions, price sync
+  gateway/                  # ostium-gateway (:3000, Rust): /v1/models, /v1/chat/completions,
+                            #              /v1/messages, /v1/messages/count_tokens, price sync
 webapp/
   ostium_web/               # ostium-web (:3001, Python FastAPI): routes, SQLite store, crypto/money/pricing parity
-    templates/              #   Jinja2 pages: landing, dashboard, full admin control room
+    templates/              #   Jinja2 pages: landing, dashboard, /docs connect guide, full admin control room
     static/                 #   Brutalist CSS + vanilla JS (no CDN assets)
   tests/                    #   pytest: crypto/money/pricing units + admin API + full gateway e2e
   requirements.txt          #   runtime Python dependencies; requirements-dev.txt adds pytest/httpx
   pyproject.toml            #   installable `ostium-web` console script
 docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
+  ARCHITECTURE.md           # Design choices, request lifecycle, routing, billing, security, code map
+  ADMIN_GUIDE.md            # Every admin console feature + admin API cheat-sheet
+  API_REFERENCE.md          # OpenAI + Anthropic gateway API and control-plane JSON API
+  OPERATIONS.md             # Monitoring, backups/restore, live billing, troubleshooting, incidents
+  TESTING.md                # Test commands/matrix and guidance
   WEBAPP_TRANSITION.md      # Rust gateway -> Python webapp rationale, compat contract, deployment/rollback
   PLAN.md                   # Complete M0–M5 product & engineering specification
 .github/workflows/
@@ -219,6 +235,7 @@ docs/
 | `OSTIUM_ADMIN_PASSWORD` | `ostium-web` | — | Password for initial seeded `admin` account |
 | `OSTIUM_SECURE_COOKIES` | `ostium-web` | `false` | Adds `; Secure` to session cookies when behind HTTPS reverse proxy |
 | `OSTIUM_AUTH_RATE_LIMIT_PER_MIN` | `ostium-web` | `60` | Per-IP login/signup rate limit per minute |
+| `OSTIUM_PUBLIC_GATEWAY_URL` | `ostium-web` | auto-derived | Override base URL shown on `/docs` (default local `http://127.0.0.1:3000`, proxy `https://api.<domain>`) |
 | `OSTIUM_MIGRATIONS_DIR` | `ostium-web` | auto-detected | Override path to shared `migrations/*.sql` directory |
 | `RUST_LOG` | both | `info` | Log verbosity (`debug` enables verbose mode) |
 

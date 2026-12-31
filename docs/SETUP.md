@@ -2,7 +2,7 @@
 
 This guide walks you step-by-step through setting up **Ostium** locally for development/testing and deploying it in production on a Linux VPS with **systemd**, **Caddy** (automatic HTTPS + SSE streaming support), and **Litestream** (continuous SQLite backups).
 
-> **Architecture note:** the data-plane gateway (`ostium-gateway`, `:3000`) is Rust for hyper-fast SSE/JSON proxying, while the control-plane web app (`ostium-web`, `:3001`) is Python (FastAPI + Jinja2) for a feature-rich, easy-to-iterate UI. Both share the same SQLite WAL DB, migrations, encryption key and security contract. See [`WEBAPP_TRANSITION.md`](WEBAPP_TRANSITION.md) for the full rationale and compatibility contract.
+> **Architecture note:** the data-plane gateway (`ostium-gateway`, `:3000`, Rust) supports both **OpenAI-compatible** (`/v1/chat/completions`) and **Anthropic Messages-compatible** (`/v1/messages`, `/v1/messages/count_tokens`) APIs. The control-plane web app (`ostium-web`, `:3001`, Python FastAPI + Jinja2) provides the user dashboard, `/docs` connect guide, and full-featured admin console. Both share one SQLite WAL DB, migrations, encryption key and security contract. See [`ARCHITECTURE.md`](ARCHITECTURE.md), [`WEBAPP_TRANSITION.md`](WEBAPP_TRANSITION.md), [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md), [`API_REFERENCE.md`](API_REFERENCE.md), [`OPERATIONS.md`](OPERATIONS.md), [`TESTING.md`](TESTING.md).
 >
 > **Repository note:** the legacy single-binary C prototype was removed from `main` to avoid confusion and remains available only in the `v0.1.0-alpha` git tag.
 
@@ -356,6 +356,46 @@ What you should see:
 
 ## 5. Connecting Client SDKs & Coding Agents
 
+> **User-facing page:** signed-in users (and anyone visiting) can open **`http://127.0.0.1:3001/docs`** (or `https://app.<domain>/docs`) for copyable snippets for **curl, OpenAI Python/Node SDK, Anthropic SDK, Claude Code, OpenAI Codex CLI, and OpenCode**, with a dynamic model selector and current prices. Set `OSTIUM_PUBLIC_GATEWAY_URL=https://api.<domain>` in production so the page shows the public gateway base URL (local default `http://127.0.0.1:3000`).
+
+### Anthropic SDK & Claude Code
+
+- Anthropic SDK: `base_url="http://127.0.0.1:3000"` (no `/v1` suffix in `base_url`), `api_key="sk-ost-..."`; endpoints `POST /v1/messages` + `POST /v1/messages/count_tokens`.
+- Claude Code:
+  ```bash
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:3000"
+  export ANTHROPIC_AUTH_TOKEN="sk-ost-..."
+  export ANTHROPIC_MODEL="deepseek-v4.1-flash-1214"
+  export ANTHROPIC_SMALL_FAST_MODEL="deepseek-v4.1-flash-1214"
+  claude
+  ```
+- OpenAI Codex CLI (`~/.codex/config.toml`):
+  ```toml
+  model = "deepseek-v4.1-flash-1214"
+  model_provider = "ostium"
+
+  [model_providers.ostium]
+  name = "Ostium"
+  base_url = "http://127.0.0.1:3000/v1"
+  env_key = "OSTIUM_API_KEY"
+  wire_api = "chat"
+  ```
+  then `export OSTIUM_API_KEY="sk-ost-..." && codex`.
+- OpenCode (`opencode.json`):
+  ```json
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "provider": {
+      "ostium": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Ostium",
+        "options": { "baseURL": "http://127.0.0.1:3000/v1", "apiKey": "sk-ost-..." },
+        "models": { "deepseek-v4.1-flash-1214": { "name": "deepseek-v4.1-flash-1214" } }
+      }
+    }
+  }
+  ```
+
 ### OpenAI Python SDK
 
 ```python
@@ -645,6 +685,7 @@ dbs:
 | `OSTIUM_SECURE_COOKIES` | `ostium-web` | Yes (HTTPS) | `false` | Set `true` behind HTTPS reverse proxy so session cookies carry `; Secure`. |
 | `OSTIUM_AUTH_RATE_LIMIT_PER_MIN` | `ostium-web` | No | `60` | Per-IP sliding-window limit for login/signup attempts per minute. |
 | `OSTIUM_MIGRATIONS_DIR` | `ostium-web` | No | auto-detected | Override path to shared `migrations/*.sql` directory. |
+| `OSTIUM_PUBLIC_GATEWAY_URL` | `ostium-web` | No | derived (`https://api.<root>` / local `:3000`) | Public gateway base URL shown on `/docs`. |
 | `RUST_LOG` | both | No | `info` | Log verbosity (`debug` enables verbose mode in both processes). |
 
 ---
