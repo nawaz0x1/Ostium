@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.png" alt="Ostium — Multi-tenant LLM API Gateway written in Rust" width="100%">
+  <img src="docs/banner.png" alt="Ostium — Rust gateway + Python control plane · OpenAI + Anthropic compatible" width="100%">
 </p>
 
 <p align="center">
@@ -47,6 +47,36 @@
 - **Conversation-scoped cache-affinity sticky routing** — keeps multi-turn coding/agent sessions pinned to the same upstream provider (`X-Ostium-Session` → `prompt_cache_key` / `user` / `metadata.user_id` → canonical SHA-256 of `(system, first user message, tool names)`) via **Weighted Rendezvous Hashing** so upstream prompt caches stay warm (up to 50× input token savings), and automatically re-binds to the surviving fallback provider on failover.
 - **Exact integer nano-USD accounting** — `1 USD = 1_000_000_000 nano-USD` (`i64` in SQLite, `i128` intermediates, zero floating-point drift), separate billing buckets for uncached input, cached input, cache writes, and output/reasoning tokens, append-only `ledger_entries` + `model_prices` history, and shadow-to-live billing cutover (`shadow_billing_enabled`).
 - **Role-based staff security** — `user`, `maintainer` (day-to-day ops: providers, price sync, catalog, auto-markup, credit adjustments), and `admin` (staff promotions/demotions with **last-active-admin guard** + global system settings), `HttpOnly` cookie sessions + `X-CSRF-Token` verification, Argon2id password hashing, SHA-256 hashed API keys, and append-only `admin_audit_log`.
+
+---
+
+## Screenshots
+
+**Landing & priced catalog (`/`)**
+
+![Ostium landing and public catalog](docs/screenshots/landing.png)
+
+**User dashboard (`/app`)** — balances, API keys (copy/pause/resume/delete), recent requests and cache hits
+
+![Ostium user dashboard](docs/screenshots/dashboard.png)
+
+**Connect & setup guide (`/docs`)** — copyable snippets for curl, OpenAI/Anthropic SDKs, Claude Code, Codex, OpenCode
+
+![Ostium docs and client setup guide](docs/screenshots/docs.png)
+
+**Admin control room (`/admin`)** — overview, profit breakdown, provider health, load balancing, users, keys, settings, import/export, audit
+
+| Overview & profit breakdown | Public models & pricing |
+|---|---|
+| ![Admin overview](docs/screenshots/admin-overview.png) | ![Admin public models](docs/screenshots/admin-models.png) |
+
+| Load balancing & sticky sessions | API keys & request limits |
+|---|---|
+| ![Admin load balancing](docs/screenshots/admin-load-balancing.png) | ![Admin API keys](docs/screenshots/admin-api-keys.png) |
+
+| Users, credits & roles | Settings & scheduled sync |
+|---|---|
+| ![Admin users](docs/screenshots/admin-users.png) | ![Admin settings](docs/screenshots/admin-settings.png) |
 
 ---
 
