@@ -1,8 +1,8 @@
 <!-- User dashboard: wallet/usage stats, API keys (create/copy-later/pause/resume/delete), recent requests, Docs link. -->
-{% extends "base.html" %}
+{% extends "layout_app.html" %}
 {% block title %}Dashboard — Ostium{% endblock %}
 
-{% block content %}
+{% block app_content %}
 {% set totals = namespace(tokens=0, cached=0) %}
 {% for row in usage %}
   {% set totals.tokens = totals.tokens + (row.input_tokens or 0) + (row.output_tokens or 0) %}
@@ -18,22 +18,10 @@
     </p>
   </div>
   <div class="row-actions">
-    <a class="btn" href="/billing">Add Credits / Billing</a>
-    <a class="btn btn-ghost" href="/account">Account &amp; Security</a>
-    <a class="btn btn-ghost" href="/">View Catalog</a>
-    {% if user.role in ['admin', 'maintainer'] %}
-      <a class="btn btn-dark" href="/admin">Admin Console</a>
-    {% endif %}
+    <a class="btn" href="/billing">+ Add Credits</a>
+    <a class="btn btn-ghost" href="/docs">Connect a Client</a>
   </div>
 </div>
-
-<nav class="section-links" aria-label="Dashboard sections">
-  <a href="#usage-chart">Usage &amp; Spend</a>
-  <a href="#api-keys">API Keys</a>
-  <a href="#recent-requests">Recent Requests</a>
-  <a href="/billing">Billing</a>
-  <a href="/account">Account</a>
-</nav>
 
 <div class="grid stats">
   <div class="card stat-card">
@@ -116,40 +104,43 @@
     <p class="secret-note">You can copy this key again later from the table using the Copy button.</p>
   </div>
 
-  <div class="form-grid">
+  <div class="key-create-row">
     <div class="field">
       <label for="keyName">Key name</label>
       <input id="keyName" type="text" placeholder="e.g. Claude Code" autocomplete="off">
     </div>
-    <div class="field">
-      <label for="keyRpm">RPM limit (optional)</label>
-      <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-    </div>
-    <div class="field">
-      <label for="keyTpm">TPM limit (optional)</label>
-      <input id="keyTpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-    </div>
-    <div class="field">
-      <label for="keyConcurrency">Max concurrent (optional)</label>
-      <input id="keyConcurrency" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
-    </div>
-    <div class="field">
-      <label for="keySpendLimit">Spend limit USD (optional)</label>
-      <input id="keySpendLimit" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
-    </div>
-    <div class="field wide">
-      <label for="keyModels">Model allowlist (optional, comma-separated)</label>
-      <input id="keyModels" type="text" placeholder="model-slug-1, model-slug-2" autocomplete="off">
-    </div>
-  </div>
-  <div class="row-actions">
     <button class="btn" type="button" onclick="createKey()">+ Create API Key</button>
   </div>
+  <details class="advanced-options">
+    <summary>Advanced limits &amp; model allowlist (optional)</summary>
+    <div class="form-grid" style="margin-top:12px">
+      <div class="field">
+        <label for="keyRpm">Requests / minute limit</label>
+        <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keyTpm">Tokens / minute limit</label>
+        <input id="keyTpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keyConcurrency">Max concurrent streams</label>
+        <input id="keyConcurrency" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="keySpendLimit">Lifetime spend cap (USD)</label>
+        <input id="keySpendLimit" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
+      </div>
+      <div class="field wide">
+        <label for="keyModels">Model allowlist (comma-separated slugs)</label>
+        <input id="keyModels" type="text" placeholder="model-slug-1, model-slug-2" autocomplete="off">
+      </div>
+    </div>
+  </details>
   <p class="hint">
-    Leave optional fields blank for no limit. Keys are encrypted at rest with <code>OSTIUM_ENCRYPTION_KEY</code>;
-    click <strong>Copy</strong> on any active key to reveal/copy it later. <strong>Pause</strong> temporarily disables a key
-    (requests get 403) and <strong>Resume</strong> re-enables it instantly; <strong>Delete</strong> removes it permanently.
-    Legacy keys created before encrypted storage cannot be revealed — create a new key for copy-later support.
+    Leave advanced fields blank for no limit. Keys are encrypted at rest so you can <strong>Copy</strong> them later.
+    <strong>Pause</strong> temporarily disables a key (requests get 403) and <strong>Resume</strong> re-enables it instantly;
+    <strong>Delete</strong> removes it permanently. Legacy hash-only keys can use <strong>Link Existing Secret</strong> or
+    <strong>Replace with Copyable Key</strong>.
   </p>
 
   <div class="table-wrap" style="margin-top:14px">

@@ -1,0 +1,38 @@
+<!-- Authenticated app shell: sticky sidebar navigation + main workspace content. -->
+{% extends "base.html" %}
+{% block nav_links %}{% endblock %}
+{% block content %}
+<div class="app-shell">
+  <aside class="app-sidebar" aria-label="Workspace navigation">
+    <div class="sidebar-user">
+      <span class="sidebar-avatar" aria-hidden="true">{{ (current_user.email or '?')[0]|upper }}</span>
+      <div class="sidebar-user-meta">
+        <div class="sidebar-user-email" title="{{ current_user.email }}">{{ current_user.email }}</div>
+        <span class="badge badge-role">{{ current_user.role }}</span>
+      </div>
+    </div>
+    {% block sidebar_nav %}
+      <div class="sidebar-section">Usage</div>
+      <a class="sidebar-link {% if request.url.path == '/app' and not request.url.fragment %}active{% endif %}" href="/app">Dashboard</a>
+      <a class="sidebar-link" href="/app#usage-chart">Usage &amp; Spend</a>
+      <a class="sidebar-link" href="/app#api-keys">API Keys</a>
+      <a class="sidebar-link" href="/app#recent-requests">Recent Requests</a>
+      <div class="sidebar-section">Account</div>
+      <a class="sidebar-link {% if request.url.path == '/billing' %}active{% endif %}" href="/billing">Billing &amp; Credits</a>
+      <a class="sidebar-link {% if request.url.path == '/account' %}active{% endif %}" href="/account">Account &amp; Security</a>
+      <a class="sidebar-link" href="/docs">Connect Docs</a>
+      <div class="sidebar-section">Explore</div>
+      <a class="sidebar-link" href="/">Public Catalog</a>
+      {% if current_user.role in ['admin', 'maintainer'] %}
+        <div class="sidebar-section">Staff</div>
+        <a class="sidebar-link {% if request.url.path == '/admin' %}active{% endif %}" href="/admin">Admin Console</a>
+      {% endif %}
+    {% endblock %}
+    <div class="sidebar-divider"></div>
+    <button class="sidebar-link sidebar-signout" type="button" onclick="logout()">Sign Out</button>
+  </aside>
+  <div class="app-main">
+    {% block app_content %}{% endblock %}
+  </div>
+</div>
+{% endblock %}

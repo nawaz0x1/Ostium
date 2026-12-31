@@ -8,7 +8,7 @@
 
 Open **`http://127.0.0.1:3001/admin`** (or `https://app.<domain>/admin`) and sign in as an `admin` or `maintainer`. The control room has left-hand tabs:
 
-`Overview · Providers · Upstream Models · Public Models · Load Balancing · Users · API Keys · Settings & Pricing · Payments · Import / Export · Audit Log`
+Sidebar sections: **Overview**, **Catalog & Pricing** (`Providers · Upstream Models · Public Models · Load Balancing`), **Access & Billing** (`Users · API Keys · Payments`), **System** (`Settings · Import / Export · Audit Log`). The active section is reflected in the URL hash (e.g. `/admin#payments`, `/admin#settings`) and survives refresh/back; Overview includes Quick Actions for common tasks.
 
 Every mutation is CSRF-protected, role-checked server-side, and recorded in `admin_audit_log`.
 

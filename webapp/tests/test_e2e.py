@@ -551,7 +551,7 @@ class E2ESystemTest(unittest.TestCase):
         self.assertIn("Ostium", self.client.get("/").text)
         self.assertIn("API Keys", self.client.get("/app").text)
         admin_html = self.client.get("/admin").text
-        self.assertIn("Ostium Control Room", admin_html)
+        self.assertIn("Admin Console", admin_html)
         self.assertIn("deepseek-v4.1-flash-1214", admin_html)
         self.assertIn("All API Keys", admin_html)
         self.assertIn("Export &amp; Import Configuration", admin_html)

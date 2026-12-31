@@ -23,7 +23,7 @@ database (seeded with a demo user, providers, models, markup, API keys and sampl
 
 ![Ostium user dashboard](screenshots/dashboard.png)
 
-- Balance and ledger summary, quick section links, and an interactive **Usage & Spend** bar chart
+- Unified **sidebar workspace** (Dashboard, Usage & Spend, API Keys, Recent Requests, Billing, Account, Docs, Admin), balance and ledger summary, and an interactive **Usage & Spend** bar chart
   with **Spend / Tokens** toggle and ranges (Today, Yesterday, Week, Month, Year, Last 6 months).
 - Own API keys with **Copy** (encrypted copy-later), **Pause**/**Resume** (resumable disable) and
   **Delete**, optional RPM / TPM / max-concurrent / spend cap / model allowlist, plus legacy-key
@@ -112,6 +112,7 @@ database (seeded with a demo user, providers, models, markup, API keys and sampl
 
 ![Admin settings and scheduled sync](screenshots/admin-settings.png)
 
+- Unified admin **sidebar navigation** grouped by workflow (Overview, Catalog & Pricing, Access & Billing, System), with URL-hash persistence so refreshing or sharing `#settings` / `#payments` keeps the same section.
 - Intuitive grouped settings cards: **Pricing & Markup**, **Automatic Price Sync**, **Rate Limiting**
   (master switch + default RPM/TPM/max-concurrent), and **Accounts & Gateway Behavior**.
 - Global percentage/fixed markup toggles and defaults, auto price sync enable/disable, interval or
