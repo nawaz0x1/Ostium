@@ -487,21 +487,21 @@
         <div class="settings-grid">
           <label class="toggle-card" for="setPctEnabled">
             <input id="setPctEnabled" type="checkbox" {% if settings.percentage_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
-            <span><strong>Percentage markup</strong><small>Multiply provider cost by (1 + markup %).</small></span>
+            <span><strong>Percentage markup <span class="help-tip" tabindex="0" data-tip="Global switch for the percentage component. When ON, each automatic-markup model uses its own markup override if set, otherwise the Default markup (%) below. Formula: cost × (1 + markup%). Turning this OFF globally disables percentage markup for every model (per-model percentage toggles cannot enable it while global is off).">?</span></strong><small>Multiply provider cost by (1 + markup %).</small></span>
           </label>
           <label class="toggle-card" for="setFixedEnabled">
             <input id="setFixedEnabled" type="checkbox" {% if settings.fixed_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
-            <span><strong>Fixed-point add-ons</strong><small>Add fixed USD/1M amounts on top of cost + percentage.</small></span>
+            <span><strong>Fixed-point add-ons <span class="help-tip" tabindex="0" data-tip="Global switch for flat USD-per-1M add-ons on each token bucket. When ON, each model uses per-model fixed overrides if set, otherwise the global fixed values below. Formula per bucket: round_half_up(cost × (1 + markup%)) + fixed_addon. Turning this OFF globally disables every fixed add-on. There is a missing-cost safety guard: if active targets report $0 input and output, auto-markup is skipped rather than selling at $0.">?</span></strong><small>Add fixed USD/1M amounts on top of cost + percentage.</small></span>
           </label>
           <div class="field">
-            <label for="setMarkupPct">Default markup (%)</label>
+            <label for="setMarkupPct">Default markup (%) <span class="help-tip" tabindex="0" data-tip="Global percentage markup applied to automatic-markup models whose own markup override is blank. This increases the upstream cost: sell = round_half_up(cost × (1 + markup%)) + fixed add-on. Example: $0.10 per 1M cost at 30% = $0.13 per 1M (markup is 30% of cost, which is a 23.1% profit margin on the $0.13 selling price). Enter 20 or 0.2 for +20%, or 0.2% for +0.20%. Saving reprices all affected models immediately.">?</span></label>
             <input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}>
             <div id="setMarkupPreview" class="stat-sub"></div>
           </div>
-          <div class="field"><label for="setFixIn">Fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixOut">Fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixCache">Fixed cached input ($/1M)</label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixWrite">Fixed cache-write ($/1M)</label><input id="setFixWrite" type="text" value="{{ settings.default_fixed_cache_write_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixIn">Fixed input ($/1M) <span class="help-tip" tabindex="0" data-tip="Flat USD add-on applied to every 1M uncached input tokens, added AFTER percentage markup. Example: cost $0.10/1M input with 30% markup + $0.05 fixed = $0.10 × 1.30 + $0.05 = $0.18 per 1M input. $0 means no fixed add-on. Requires global Fixed-point add-ons and the model fixed toggle to be ON.">?</span></label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixOut">Fixed output ($/1M) <span class="help-tip" tabindex="0" data-tip="Flat USD add-on applied to every 1M output (completion) tokens, added AFTER percentage markup. Example: $0.40/1M output cost with 30% markup + $0.20 fixed = $0.40 × 1.30 + $0.20 = $0.72 per 1M output. Only the output token bucket uses this value.">?</span></label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixCache">Fixed cached input ($/1M) <span class="help-tip" tabindex="0" data-tip="Flat USD add-on applied to every 1M cached input (cache-read / prompt-cache hit) tokens, added AFTER percentage markup. Example: $0.002/1M cached cost with 30% markup + $0.01 fixed = $0.002 × 1.30 + $0.01 = $0.0126 per 1M cached tokens.">?</span></label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixWrite">Fixed cache-write ($/1M) <span class="help-tip" tabindex="0" data-tip="Flat USD add-on applied to every 1M cache-write tokens (tokens written into an upstream prompt cache, e.g. Anthropic cache creation). Added AFTER percentage markup. Keep 0 if your provider does not charge separately for cache writes.">?</span></label><input id="setFixWrite" type="text" value="{{ settings.default_fixed_cache_write_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
         </div>
         <p class="hint">Markup box accepts <code>20</code> or <code>0.2</code> for +20%; write <code>0.2%</code> for +0.20%. Saving repriced auto-markup models immediately.</p>
       </div>
@@ -513,7 +513,7 @@
         <div class="settings-grid">
           <label class="toggle-card" for="setAutoSync">
             <input id="setAutoSync" type="checkbox" {% if settings.auto_price_sync_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
-            <span><strong>Auto price sync</strong><small>Background worker fetches each enabled provider's model list.</small></span>
+            <span><strong>Auto price sync <span class="help-tip" tabindex="0" data-tip="Background worker in the Rust gateway that periodically calls each enabled provider's GET /models, imports upstream costs (preserving manual cost overrides), recalculates auto-markup selling prices and bumps the catalog version.">?</span></strong><small>Background worker fetches each enabled provider's model list.</small></span>
           </label>
           <div class="field"><label for="setSyncMode">Schedule mode</label>
             <select id="setSyncMode" {% if not is_admin %}disabled{% endif %}>
@@ -534,11 +534,11 @@
         <div class="settings-grid">
           <label class="toggle-card" for="setRateLimitsEnabled">
             <input id="setRateLimitsEnabled" type="checkbox" {% if settings.rate_limits_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
-            <span><strong>Enforce rate limits</strong><small>Master switch for RPM, TPM and max-concurrent checks in the gateway. Spend caps and model access still apply when off.</small></span>
+            <span><strong>Enforce rate limits <span class="help-tip" tabindex="0" data-tip="Global kill switch for gateway RPM, TPM and max-concurrent enforcement. ON: per-key override → global default → unlimited. OFF: all three limits are disabled for every key; lifetime spend caps and model access rules still apply.">?</span><small>Master switch for RPM, TPM and max-concurrent checks in the gateway. Spend caps and model access still apply when off.</small></span>
           </label>
-          <div class="field"><label for="setDefaultRpm">Default RPM per key</label><input id="setDefaultRpm" type="number" min="0" value="{{ settings.default_rpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
-          <div class="field"><label for="setDefaultTpm">Default TPM per key</label><input id="setDefaultTpm" type="number" min="0" value="{{ settings.default_tpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">Estimated prompt tokens/minute; 0 = unlimited.</div></div>
-          <div class="field"><label for="setDefaultConcurrency">Default max concurrent</label><input id="setDefaultConcurrency" type="number" min="0" value="{{ settings.default_max_concurrent or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
+          <div class="field"><label for="setDefaultRpm">Default RPM per key <span class="help-tip" tabindex="0" data-tip="Default requests-per-minute limit for API keys without their own rpm_limit. 0 = unlimited. A per-key RPM value in Admin → API Keys always overrides this. Exceeding returns HTTP 429 rate_limit_exceeded.">?</span></label><input id="setDefaultRpm" type="number" min="0" value="{{ settings.default_rpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
+          <div class="field"><label for="setDefaultTpm">Default TPM per key <span class="help-tip" tabindex="0" data-tip="Default tokens-per-minute limit for keys without a per-key tpm_limit. Uses estimated prompt tokens before the upstream call. 0 = unlimited; per-key overrides win. Exceeding returns HTTP 429 rate_limit_exceeded.">?</span></label><input id="setDefaultTpm" type="number" min="0" value="{{ settings.default_tpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">Estimated prompt tokens/minute; 0 = unlimited.</div></div>
+          <div class="field"><label for="setDefaultConcurrency">Default max concurrent <span class="help-tip" tabindex="0" data-tip="Default maximum number of in-flight streaming/non-streaming requests per API key when the key has no max_concurrent override. 0 = unlimited; per-key overrides win. Exceeding returns HTTP 429 rate_limit_exceeded.">?</span></label><input id="setDefaultConcurrency" type="number" min="0" value="{{ settings.default_max_concurrent or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
         </div>
         <p class="hint">Need stricter limits for a specific key? Use <strong>API Keys → Edit Limits</strong> to set RPM, TPM, concurrency, spend cap, expiry or model allowlist per key.</p>
       </div>
@@ -549,7 +549,7 @@
         </div>
         <div class="settings-grid">
           <div class="field">
-            <label for="setSiteName">Site name</label>
+            <label for="setSiteName">Site name <span class="help-tip" tabindex="0" data-tip="Brand name shown in the top navigation, footer and page titles. Defaults to Ostium. Max 60 characters.">?</span></label>
             <input id="setSiteName" type="text" value="{{ settings.site_name or 'Ostium' }}" placeholder="Ostium" maxlength="60" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Shown in the top bar, footer and page titles.</div>
           </div>
@@ -567,7 +567,7 @@
             <div class="stat-sub">Visitors can still override per browser with the header toggle.</div>
           </div>
           <div class="field">
-            <label for="setAccentColor">Accent color (hex)</label>
+            <label for="setAccentColor">Accent color (hex) <span class="help-tip" tabindex="0" data-tip="Primary highlight color used for links, active states, focus rings, chart bars, button border/text tint and badges. Enter a 3- or 6-digit hex color such as #f5a623. It is applied through CSS variables for both dark and light themes.">?</span></label>
             <input id="setAccentColor" type="text" value="{{ settings.accent_color or '#f5a623' }}" placeholder="#f5a623" maxlength="7" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Used for links, highlights, chart bars, active states and button border/text. Example: <code>#f5a623</code>.</div>
           </div>
@@ -603,7 +603,7 @@
             <input id="setContactTitle" type="text" value="{{ settings.contact_title or 'Contact Us' }}" maxlength="80" {% if not is_admin %}disabled{% endif %}>
           </div>
           <div class="field">
-            <label for="setContactEmail">Support email</label>
+            <label for="setContactEmail">Support email <span class="help-tip" tabindex="0" data-tip="Email address shown as a mailto button on the public /contact page. Leave blank to hide the Email Support card.">?</span></label>
             <input id="setContactEmail" type="email" value="{{ settings.contact_email or '' }}" placeholder="support@example.com" {% if not is_admin %}disabled{% endif %}>
           </div>
           <div class="field">
@@ -649,7 +649,7 @@
             <div class="stat-sub">Canonical web/control-plane URL used for links and fallback crypto callbacks.</div>
           </div>
           <div class="field">
-            <label for="setPublicGatewayUrl">Public gateway URL / API host</label>
+            <label for="setPublicGatewayUrl">Public gateway URL / API host <span class="help-tip" tabindex="0" data-tip="Exact API host shown in docs, homepage terminal, landing API host, the API host after key creation and all copy-ready snippets. Enter a full URL including protocol, e.g. https://api.example.com or http://203.0.113.10:3000. If blank, it is derived from Site domain or the request host.">?</span></label>
             <input id="setPublicGatewayUrl" type="text" value="{{ settings.public_gateway_url or '' }}" placeholder="https://api.example.com" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Exact API host shown in docs and after creating a key (e.g. <code>https://api.example.com</code> or <code>http://203.0.113.10:3000</code>).</div>
           </div>
