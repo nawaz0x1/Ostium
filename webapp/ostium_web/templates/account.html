@@ -1,0 +1,159 @@
+<!-- Account & security: profile details, active browser sessions, change password form. -->
+{% extends "base.html" %}
+{% block title %}Account &amp; Security — Ostium{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Account</h1>
+    <p class="card-sub">Manage your profile, password and active browser sessions.</p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/app">Dashboard</a>
+    <a class="btn" href="/billing">Billing &amp; Credits</a>
+  </div>
+</div>
+
+<div class="app-nav-cards">
+  <a class="app-nav-card" href="/app"><strong>Usage &amp; API Keys</strong><span>View charts, keys, recent requests</span></a>
+  <a class="app-nav-card" href="/billing"><strong>Billing</strong><span>Balance, crypto top-ups, invoices</span></a>
+  <a class="app-nav-card" href="/docs"><strong>Connect Docs</strong><span>Copy SDK and agent snippets</span></a>
+</div>
+
+<div class="two-col">
+  <div>
+    <section class="card" aria-labelledby="profile-heading">
+      <div class="card-head">
+        <div>
+          <h2 id="profile-heading">Profile Details</h2>
+          <p class="card-sub">Your account identity and role on Ostium.</p>
+        </div>
+        <span class="badge badge-role">{{ user.role }}</span>
+      </div>
+      <div class="kv-grid">
+        <dl class="kv"><dt>Email</dt><dd>{{ user.email }}</dd></dl>
+        <dl class="kv"><dt>Role</dt><dd>{{ user.role }}</dd></dl>
+        <dl class="kv"><dt>Status</dt><dd>{{ user.status }}</dd></dl>
+        <dl class="kv"><dt>Member Since</dt><dd>{{ user.created_at|ts }}</dd></dl>
+        <dl class="kv"><dt>Email Verified</dt><dd>{{ user.email_verified_at|ts if user.email_verified_at else 'Not verified' }}</dd></dl>
+        <dl class="kv"><dt>Available Balance</dt><dd>${{ wallet.available_nano|usd }}</dd></dl>
+        <dl class="kv"><dt>API Keys</dt><dd>{{ keys|length }}</dd></dl>
+        <dl class="kv"><dt>Lifetime Spend</dt><dd>${{ wallet.lifetime_spent_nano|usd }}</dd></dl>
+      </div>
+      <p class="hint">Need to change your email or account status? Contact an administrator from your deployment's admin console.</p>
+    </section>
+
+    <section class="card" aria-labelledby="sessions-heading">
+      <div class="card-head">
+        <div>
+          <h2 id="sessions-heading">Active Devices</h2>
+          <p class="card-sub">Browser sessions currently signed in to your account. Changing your password signs out every other session.</p>
+        </div>
+        <button class="btn btn-sm btn-ghost" type="button" onclick="revokeOtherSessions()">Sign Out Other Devices</button>
+      </div>
+      <div class="session-list">
+        {% for s in sessions %}
+          <div class="session-item {% if s.current %}current{% endif %}">
+            <div>
+              <strong>{{ 'This device' if s.current else 'Active session' }}</strong>
+              {% if s.current %}<span class="badge badge-ok">Current</span>{% endif %}
+              <div class="stat-sub">{{ s.user_agent or 'Unknown browser' }}</div>
+              <div class="stat-sub">{{ s.ip or 'unknown IP' }}</div>
+            </div>
+            <div class="stat-sub" style="text-align:right">
+              <div>Last seen {{ s.last_seen_at|ts }}</div>
+              <div>Signed in {{ s.created_at|ts }}</div>
+              <div>Expires {{ s.expires_at|ts }}</div>
+            </div>
+          </div>
+        {% else %}
+          <div class="empty">No active sessions found.</div>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+
+  <div>
+    <section class="card" aria-labelledby="security-heading">
+      <div class="card-head">
+        <div>
+          <h2 id="security-heading">Security — Change Password</h2>
+          <p class="card-sub">Use at least 8 characters. Your current browser session stays signed in; other sessions are revoked.</p>
+        </div>
+      </div>
+      <form id="passwordForm" onsubmit="changePassword(event)" style="display:flex;flex-direction:column;gap:12px">
+        <div class="field">
+          <label for="currentPassword">Current password</label>
+          <input id="currentPassword" name="current_password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="field">
+          <label for="newPassword">New password</label>
+          <input id="newPassword" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
+        </div>
+        <div class="field">
+          <label for="confirmPassword">Confirm new password</label>
+          <input id="confirmPassword" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
+        </div>
+        <div class="row-actions">
+          <button class="btn" type="submit" id="passwordSubmitBtn">Update Password</button>
+        </div>
+      </form>
+      <div id="passwordResult" class="notice" hidden></div>
+      <p class="hint">Ostium stores only Argon2id password hashes. No administrator can see your current password.</p>
+    </section>
+
+    <section class="card" aria-labelledby="quick-heading">
+      <div class="card-head">
+        <div>
+          <h2 id="quick-heading">Quick Links</h2>
+        </div>
+      </div>
+      <div class="row-actions" style="margin-top:0">
+        <a class="btn btn-ghost" href="/app#api-keys">Manage API Keys</a>
+        <a class="btn btn-ghost" href="/billing">Billing &amp; Invoices</a>
+        <a class="btn btn-ghost" href="/docs">Connect a Client</a>
+      </div>
+    </section>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function changePassword(ev) {
+  ev.preventDefault();
+  const cur = document.getElementById('currentPassword').value;
+  const next = document.getElementById('newPassword').value;
+  const confirm = document.getElementById('confirmPassword').value;
+  const box = document.getElementById('passwordResult');
+  box.hidden = true;
+  if (next !== confirm) {
+    alert('New password and confirmation do not match.');
+    return;
+  }
+  if (next.length < 8) {
+    alert('New password must be at least 8 characters.');
+    return;
+  }
+  const btn = document.getElementById('passwordSubmitBtn');
+  btn.disabled = true;
+  try {
+    const data = await apiPost('/api/account/password', { current_password: cur, new_password: next });
+    if (!data) return;
+    box.hidden = false;
+    box.textContent = 'Password updated successfully. Other sessions were signed out.';
+    document.getElementById('passwordForm').reset();
+  } finally {
+    btn.disabled = false;
+  }
+}
+async function revokeOtherSessions() {
+  if (!confirm('Sign out all other browser sessions? This device stays signed in.')) return;
+  const data = await apiPost('/api/account/sessions/revoke-others', {});
+  if (data) {
+    alert('Signed out ' + (data.revoked || 0) + ' other session(s).');
+    window.location.reload();
+  }
+}
+</script>
+{% endblock %}

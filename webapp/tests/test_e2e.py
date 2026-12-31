@@ -560,5 +560,181 @@ class E2ESystemTest(unittest.TestCase):
         self.assertEqual(anon.post("/admin/api/settings", json={}).status_code, 401)
 
 
+    def test_restricted_model_access_and_global_rate_limit_enforcement(self) -> None:
+        # Provider + upstream model + public model restricted to one user.
+        r = self.client.post(
+            "/admin/api/providers",
+            json={
+                "name": "Restricted Mock",
+                "slug": "restricted-mock",
+                "base_url": f"{self.upstream_url}/v1",
+                "api_key": "sk-restricted-mock",
+                "timeout_ms": 15000,
+            },
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        prov_id = r.json()["id"]
+        r = self.client.post(
+            f"/admin/api/providers/{prov_id}/sync",
+            json={},
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        pm_id = self.client.get("/admin/api/provider-models").json()["data"][0]["id"]
+
+        allowed = TestClient(self.app)
+        r = allowed.post(
+            "/auth/signup",
+            json={"email": "allowed-model@ostium.test", "password": "allowedpass123"},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        allowed_id = r.json()["user"]["id"]
+        allowed_csrf = r.json()["csrf_token"]
+        r = allowed.post(
+            "/api/keys",
+            json={"name": "allowed-key"},
+            headers={"X-CSRF-Token": allowed_csrf},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        allowed_key = r.json()["secret"]
+
+        denied = TestClient(self.app)
+        r = denied.post(
+            "/auth/signup",
+            json={"email": "denied-model@ostium.test", "password": "deniedpass123"},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        denied_csrf = r.json()["csrf_token"]
+        r = denied.post(
+            "/api/keys",
+            json={"name": "denied-key"},
+            headers={"X-CSRF-Token": denied_csrf},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        denied_key = r.json()["secret"]
+
+        r = self.client.post(
+            "/admin/api/models",
+            json={
+                "slug": "secret-restricted-model",
+                "display_name": "Secret Restricted Model",
+                "auto_markup_enabled": True,
+                "markup_percent": "50",
+                "enabled": True,
+                "visibility": "restricted",
+                "allowed_user_ids": [allowed_id],
+            },
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        mid = r.json()["id"]
+        r = self.client.post(
+            f"/admin/api/models/{mid}/targets",
+            json={"provider_model_id": pm_id, "weight": 100},
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+        _proc, gw = self._spawn_gateway()
+        # Anonymous + denied never see restricted model; allowed key lists it.
+        self.assertEqual(requests.get(f"{gw}/v1/models", timeout=5).json()["data"], [])
+        denied_list = requests.get(
+            f"{gw}/v1/models",
+            headers={"Authorization": f"Bearer {denied_key}"},
+            timeout=5,
+        )
+        self.assertEqual(denied_list.status_code, 200)
+        self.assertEqual(denied_list.json()["data"], [])
+        allowed_list = requests.get(
+            f"{gw}/v1/models",
+            headers={"Authorization": f"Bearer {allowed_key}"},
+            timeout=5,
+        )
+        self.assertEqual(allowed_list.status_code, 200)
+        self.assertEqual([m["id"] for m in allowed_list.json()["data"]], ["secret-restricted-model"])
+        self.assertIn("private", allowed_list.headers.get("cache-control", ""))
+        # Retrieve endpoint hides restricted model from anon/denied (404), shows to allowed.
+        self.assertEqual(
+            requests.get(f"{gw}/v1/models/secret-restricted-model", timeout=5).status_code, 404
+        )
+        self.assertEqual(
+            requests.get(
+                f"{gw}/v1/models/secret-restricted-model",
+                headers={"Authorization": f"Bearer {denied_key}"},
+                timeout=5,
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            requests.get(
+                f"{gw}/v1/models/secret-restricted-model",
+                headers={"Authorization": f"Bearer {allowed_key}"},
+                timeout=5,
+            ).status_code,
+            200,
+        )
+        chat_body = {
+            "model": "secret-restricted-model",
+            "messages": [{"role": "user", "content": "hello restricted"}],
+            "stream": False,
+        }
+        r = requests.post(
+            f"{gw}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {denied_key}"},
+            json=chat_body,
+            timeout=5,
+        )
+        self.assertEqual(r.status_code, 404, r.text)
+        r = requests.post(
+            f"{gw}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {allowed_key}"},
+            json=chat_body,
+            timeout=5,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+        # Global default RPM limit applies to keys without a per-key override.
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"rate_limits_enabled": True, "default_rpm_limit": 1},
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        first = requests.post(
+            f"{gw}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {allowed_key}"},
+            json=chat_body,
+            timeout=5,
+        )
+        second = requests.post(
+            f"{gw}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {allowed_key}"},
+            json=chat_body,
+            timeout=5,
+        )
+        # Either the earlier allowed call or this first explicit call consumed the 1 RPM slot;
+        # in both cases at least one of the two calls is rejected with 429 rate_limit_exceeded.
+        codes = [first.status_code, second.status_code]
+        self.assertIn(429, codes, codes)
+        self.assertEqual(codes[-1], 429)
+        self.assertIn("rate_limit_exceeded", second.text)
+        # Disabling the master switch removes limits again.
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"rate_limits_enabled": False},
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        after = requests.post(
+            f"{gw}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {allowed_key}"},
+            json=chat_body,
+            timeout=5,
+        )
+        self.assertEqual(after.status_code, 200, after.text)
+
+
+
 if __name__ == "__main__":
     unittest.main()

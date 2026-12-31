@@ -1,0 +1,226 @@
+"""Crypto payment gateway integration (hosted NOWPayments + manual wallet flow).
+
+Design goals:
+- Integer nano-USD amounts stored on every invoice; crypto amounts/strings are display metadata only.
+- Crediting only happens inside `Store.mark_crypto_invoice_paid`, which is idempotent via a unique
+  ledger idempotency key (`crypto_invoice:<ref>`), so duplicate webhooks can never double-credit.
+- NOWPayments hosted invoices: create via `POST {api_base_url}/invoice` with `x-api-key`; webhook
+  authenticity verified with HMAC-SHA512 using the configured IPN secret.
+- Manual provider: shows the admin-configured payout address, lets the user submit a transaction
+  hash, and an admin confirms payment (mark paid) after verifying the chain.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from typing import Any
+from urllib.parse import urlsplit
+
+import requests
+
+from .money import format_nano_usd
+
+
+class PaymentError(Exception):
+    """User-facing crypto payment configuration/API error."""
+
+
+def _validate_gateway_url(url: str) -> None:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise PaymentError("payment gateway URL must be a valid http:// or https:// URL")
+
+
+def _new_invoice_ref() -> str:
+    return "ost_" + os.urandom(10).hex()
+
+
+def _canonical_json(payload: Any) -> list[str]:
+    """Returns candidate canonical JSON strings used by NOWPayments IPN signature schemes."""
+    obj = payload
+    return [
+        json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        json.dumps(obj, sort_keys=True, ensure_ascii=False),
+    ]
+
+
+def create_crypto_invoice(
+    store: Any,
+    user_id: int,
+    amount_nano: int,
+    crypto_currency: str,
+    fallback_public_base: str = "",
+) -> dict[str, Any]:
+    cfg = store.get_crypto_settings(include_secrets=True)
+    if not cfg["enabled"]:
+        raise PaymentError("crypto payments are currently disabled")
+    if amount_nano < int(cfg["min_topup_nano"]) or amount_nano > int(cfg["max_topup_nano"]):
+        raise PaymentError(
+            "top-up amount is outside the allowed range ($"
+            + format_nano_usd(int(cfg["min_topup_nano"]))
+            + " – $"
+            + format_nano_usd(int(cfg["max_topup_nano"]))
+            + ")"
+        )
+    currency = str(crypto_currency or "").strip().upper()
+    accepted = [
+        c.strip().upper() for c in str(cfg["accepted_currencies"]).split(",") if c.strip()
+    ]
+    if currency not in accepted:
+        raise PaymentError("unsupported crypto currency; accepted: " + ", ".join(accepted))
+    provider = cfg["provider"]
+    now = int(__import__("time").time())
+    expires_at = now + int(cfg["invoice_ttl_min"]) * 60
+    ref = _new_invoice_ref()
+    public_base = (cfg.get("public_base_url") or fallback_public_base or "").strip().rstrip("/")
+
+    if provider == "manual":
+        address = str(cfg.get("payout_address") or "").strip()
+        if not address:
+            raise PaymentError("manual crypto payouts are not configured (payout address missing)")
+        return store.create_crypto_invoice(
+            user_id=user_id,
+            invoice_ref=ref,
+            amount_nano=amount_nano,
+            crypto_currency=currency,
+            provider="manual",
+            payment_address=address,
+            expires_at=expires_at,
+            metadata={"network": currency, "instructions": "Send the exact USD-equivalent crypto amount, then submit your transaction hash."},
+        )
+
+    if provider == "nowpayments":
+        api_key = str(cfg.get("api_key") or "").strip()
+        if not api_key:
+            raise PaymentError("NOWPayments API key is not configured")
+        base = str(cfg.get("api_base_url") or "https://api.nowpayments.io/v1").strip().rstrip("/")
+        url = f"{base}/invoice"
+        _validate_gateway_url(url)
+        headers = {"x-api-key": api_key, "Content-Type": "application/json", "Accept": "application/json"}
+        body: dict[str, Any] = {
+            "price_amount": format_nano_usd(amount_nano),
+            "price_currency": "usd",
+            "pay_currency": currency.lower(),
+            "order_id": ref,
+            "order_description": "Ostium API credits",
+        }
+        if public_base:
+            body["ipn_callback_url"] = f"{public_base}/webhooks/crypto/nowpayments"
+            body["success_url"] = f"{public_base}/billing?invoice={ref}"
+            body["cancel_url"] = f"{public_base}/billing?invoice={ref}"
+        try:
+            resp = requests.post(url, headers=headers, json=body, timeout=20, allow_redirects=False)
+        except requests.RequestException as exc:
+            raise PaymentError(f"crypto gateway request failed: {exc}") from exc
+        if not (200 <= resp.status_code < 300):
+            raise PaymentError(f"crypto gateway returned HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise PaymentError("crypto gateway returned invalid JSON") from exc
+        provider_id = data.get("id") or data.get("payment_id")
+        invoice_url = data.get("invoice_url") or data.get("payment_url")
+        pay_address = data.get("pay_address") or data.get("pay_addresses")
+        if isinstance(pay_address, list):
+            pay_address = pay_address[0].get("address") if pay_address and isinstance(pay_address[0], dict) else None
+        if not provider_id or not invoice_url:
+            raise PaymentError("crypto gateway response missing invoice id/url")
+        payment_address = str(pay_address) if pay_address else None
+        return store.create_crypto_invoice(
+            user_id=user_id,
+            invoice_ref=ref,
+            amount_nano=amount_nano,
+            crypto_currency=currency,
+            provider="nowpayments",
+            provider_invoice_id=str(provider_id),
+            payment_address=payment_address,
+            checkout_url=str(invoice_url),
+            expires_at=expires_at,
+            metadata={"price_amount_usd": format_nano_usd(amount_nano)},
+        )
+
+    raise PaymentError(f"unsupported crypto provider '{provider}'")
+
+
+def _verify_nowpayments_signature(secret: str, raw_body: bytes, signature: str) -> bool:
+    if not secret or not signature:
+        return False
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    signature = signature.strip()
+    for candidate in _canonical_json(payload):
+        digest = hmac.new(secret.encode("utf-8"), candidate.encode("utf-8"), hashlib.sha512).hexdigest()
+        if hmac.compare_digest(digest, signature):
+            return True
+        digest_upper = digest.upper()
+        if hmac.compare_digest(digest_upper, signature.upper()):
+            return True
+    return False
+
+
+def handle_nowpayments_webhook(
+    store: Any, raw_body: bytes, signature: str, event_header: str | None = None
+) -> dict[str, Any]:
+    cfg = store.get_crypto_settings(include_secrets=True)
+    secret = str(cfg.get("webhook_secret") or "").strip()
+    if not _verify_nowpayments_signature(secret, raw_body, signature):
+        raise PaymentError("invalid webhook signature")
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PaymentError("invalid webhook JSON") from exc
+    if not isinstance(data, dict):
+        raise PaymentError("invalid webhook payload")
+    ref = str(data.get("order_id") or data.get("invoice_ref") or "").strip()
+    status_raw = str(data.get("payment_status") or "").strip().lower()
+    payment_id = data.get("payment_id")
+    if payment_id is None:
+        payment_id = data.get("id")
+    tx_hash = data.get("payin_hash") or data.get("outcome_hash") or data.get("tx_hash")
+    confirmations_raw = data.get("confirmations")
+    try:
+        confirmations = int(confirmations_raw) if confirmations_raw is not None else None
+    except (TypeError, ValueError):
+        confirmations = None
+    amount_crypto = data.get("actually_paid") or data.get("pay_amount")
+    store.record_crypto_webhook_event(
+        "nowpayments",
+        str(event_header or data.get("payment_id") or data.get("id") or ""),
+        ref or None,
+        raw_body.decode("utf-8", errors="replace")[:4000],
+    )
+    if not ref:
+        raise PaymentError("webhook payload missing order_id")
+    if status_raw in ("finished", "confirmed"):
+        inv = store.mark_crypto_invoice_paid(
+            ref,
+            provider_payment_id=str(payment_id) if payment_id is not None else None,
+            tx_hash=str(tx_hash) if tx_hash else None,
+            amount_crypto=str(amount_crypto) if amount_crypto is not None else None,
+            confirmations=confirmations,
+        )
+        return {"ok": True, "status": inv["status"], "invoice_ref": inv["invoice_ref"]}
+    if status_raw == "confirming":
+        try:
+            inv = store.set_crypto_invoice_status(ref, "confirming")
+        except Exception:
+            inv = {"invoice_ref": ref, "status": "confirming"}
+        return {"ok": True, "status": inv["status"], "invoice_ref": ref}
+    if status_raw in ("failed", "refunded"):
+        try:
+            inv = store.set_crypto_invoice_status(ref, "failed")
+            return {"ok": True, "status": inv["status"], "invoice_ref": ref}
+        except Exception:
+            return {"ok": True, "status": "failed", "invoice_ref": ref}
+    if status_raw == "expired":
+        try:
+            inv = store.set_crypto_invoice_status(ref, "expired")
+            return {"ok": True, "status": inv["status"], "invoice_ref": ref}
+        except Exception:
+            return {"ok": True, "status": "expired", "invoice_ref": ref}
+    return {"ok": True, "status": "pending", "invoice_ref": ref}

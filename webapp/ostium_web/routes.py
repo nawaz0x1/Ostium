@@ -67,6 +67,8 @@ from .money import (
     parse_usd_to_nano,
 )
 from .store import Store, StoreError, rates_dict, validation
+from . import payments as crypto_payments
+from .payments import PaymentError
 from .sync import (
     SyncError,
     sync_all_enabled_providers,
@@ -219,11 +221,16 @@ def _parse_rates_per_million(
 
 def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     """Adds human-friendly derived settings (percent, fixed $/1M, trial USD) to raw settings map."""
-    out: dict[str, Any] = dict(raw)
+    hidden = {"crypto_api_key_enc", "crypto_webhook_secret_enc"}
+    out: dict[str, Any] = {k: v for k, v in raw.items() if k not in hidden}
     out.setdefault("auto_price_sync_mode", "interval")
     out.setdefault("auto_price_sync_time", "03:00")
     out.setdefault("percentage_markup_enabled", "true")
     out.setdefault("fixed_markup_enabled", "true")
+    out.setdefault("rate_limits_enabled", "true")
+    out.setdefault("default_rpm_limit", "0")
+    out.setdefault("default_tpm_limit", "0")
+    out.setdefault("default_max_concurrent", "0")
     try:
         out["default_markup_percent"] = format_bps_as_percent(
             int(raw.get("default_markup_bps", "5000"))
@@ -285,6 +292,45 @@ def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return view
+
+
+def _parse_allowed_user_ids(raw: Any) -> list[int]:
+    """Parses allowed_user_ids (list or comma-separated string) into validated integer user IDs."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, list):
+        parts = raw
+    else:
+        raise WebError(400, "allowed_user_ids must be a list or comma-separated string")
+    out: list[int] = []
+    for item in parts:
+        if isinstance(item, bool):
+            raise WebError(400, "allowed_user_ids must contain integer user IDs")
+        try:
+            uid = int(item)
+        except (TypeError, ValueError) as exc:
+            raise WebError(400, "allowed_user_ids must contain integer user IDs") from exc
+        if uid <= 0:
+            raise WebError(400, "allowed_user_ids must contain positive integer user IDs")
+        if uid not in out:
+            out.append(uid)
+    return out
+
+
+def _parse_model_access_payload(body: dict[str, Any]) -> tuple[str, list[int]]:
+    visibility = str(body.get("visibility") or "public").strip().lower()
+    if visibility not in ("public", "restricted"):
+        raise WebError(400, "visibility must be 'public' or 'restricted'")
+    return visibility, _parse_allowed_user_ids(body.get("allowed_user_ids"))
+
+
+def _public_web_base(request: Request, configured: str = "") -> str:
+    base = (configured or "").strip().rstrip("/")
+    if base:
+        return base
+    return str(request.base_url).rstrip("/")
 
 
 def create_app(config: Config | None = None) -> FastAPI:
@@ -430,7 +476,9 @@ def create_app(config: Config | None = None) -> FastAPI:
     def landing(request: Request) -> HTMLResponse:
         current_user = current_user_from_request(request)
         try:
-            models = store.list_enabled_public_models_for_landing()
+            models = store.list_enabled_public_models_for_landing(
+                current_user["id"] if current_user else None
+            )
         except StoreError:
             models = []
         return templates.TemplateResponse(
@@ -448,7 +496,11 @@ def create_app(config: Config | None = None) -> FastAPI:
     def docs_page(request: Request) -> HTMLResponse:
         current_user = current_user_from_request(request)
         try:
-            models = _landing_model_view(store.list_enabled_public_models_for_landing())
+            models = _landing_model_view(
+                store.list_enabled_public_models_for_landing(
+                    current_user["id"] if current_user else None
+                )
+            )
         except StoreError:
             models = []
         default_model = models[0]["slug"] if models else "your-model-slug"
@@ -570,6 +622,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         wallet = store.get_wallet(user["id"])
         keys = store.list_user_api_keys(user["id"])
         usage = store.list_usage_events_for_user(user["id"], 50)
+        usage_totals = store.get_user_usage_totals(user["id"])
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -580,8 +633,134 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "wallet": wallet,
                 "keys": keys,
                 "usage": usage,
+                "usage_totals": usage_totals,
             },
         )
+
+    @app.get("/account", response_class=HTMLResponse)
+    def account_page(request: Request) -> Response:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            return RedirectResponse(url="/", status_code=303)
+        try:
+            auth = store.authenticate_session(token)
+        except StoreError:
+            auth = None
+        if auth is None:
+            return RedirectResponse(url="/", status_code=303)
+        user = auth["user"]
+        wallet = store.get_wallet(user["id"])
+        keys = store.list_user_api_keys(user["id"])
+        sessions = store.list_user_sessions(user["id"], token)
+        return templates.TemplateResponse(
+            request,
+            "account.html",
+            {
+                "page_title": "Account & Security — Ostium",
+                "current_user": user,
+                "user": user,
+                "wallet": wallet,
+                "keys": keys,
+                "sessions": sessions,
+            },
+        )
+
+    @app.get("/billing", response_class=HTMLResponse)
+    def billing_page(request: Request) -> Response:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            return RedirectResponse(url="/", status_code=303)
+        try:
+            auth = store.authenticate_session(token)
+        except StoreError:
+            auth = None
+        if auth is None:
+            return RedirectResponse(url="/", status_code=303)
+        user = auth["user"]
+        wallet = store.get_wallet(user["id"])
+        cfg = store.get_crypto_settings(include_secrets=False)
+        invoices = store.list_crypto_invoices_for_user(user["id"], 100)
+        transactions = store.list_user_transactions(user["id"], 100)
+        return templates.TemplateResponse(
+            request,
+            "billing.html",
+            {
+                "page_title": "Billing & Crypto Top-ups — Ostium",
+                "current_user": user,
+                "user": user,
+                "wallet": wallet,
+                "crypto_settings": cfg,
+                "invoices": invoices,
+                "transactions": transactions,
+            },
+        )
+
+    @app.post("/api/account/password")
+    def api_change_password(request: Request, payload: Any = Body(...)) -> dict[str, Any]:
+        auth = require_user(request, store, True)
+        body = _mapping(payload)
+        current = _require_str(body, "current_password")
+        new_password = _require_str(body, "new_password")
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        store.change_password(auth["user"]["id"], current, new_password, keep_session_token=token)
+        return {"ok": True}
+
+    @app.post("/api/account/sessions/revoke-others")
+    def api_revoke_other_sessions(request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, True)
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            raise WebError(401, "authentication required")
+        revoked = store.revoke_other_sessions(auth["user"]["id"], token)
+        return {"ok": True, "revoked": revoked}
+
+    @app.get("/api/billing/config")
+    def api_billing_config(request: Request) -> dict[str, Any]:
+        require_user(request, store, False)
+        return store.get_crypto_settings(include_secrets=False)
+
+    @app.get("/api/billing/invoices")
+    def api_billing_invoices(request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, False)
+        return {
+            "data": store.list_crypto_invoices_for_user(auth["user"]["id"], 100),
+            "transactions": store.list_user_transactions(auth["user"]["id"], 100),
+        }
+
+    @app.post("/api/billing/invoices")
+    def api_create_crypto_invoice(request: Request, payload: Any = Body(...)) -> JSONResponse:
+        auth = require_user(request, store, True)
+        body = _mapping(payload)
+        amount_raw = body.get("amount_usd")
+        if not isinstance(amount_raw, str) or not amount_raw.strip():
+            raise WebError(400, "amount_usd is required")
+        try:
+            amount_nano = parse_usd_to_nano(amount_raw.strip())
+        except MoneyError as exc:
+            raise WebError(400, str(exc)) from exc
+        currency = body.get("currency") if isinstance(body.get("currency"), str) else ""
+        if not currency.strip():
+            raise WebError(400, "currency is required")
+        cfg = store.get_crypto_settings(include_secrets=False)
+        base = _public_web_base(request, str(cfg.get("public_base_url") or ""))
+        try:
+            invoice = crypto_payments.create_crypto_invoice(
+                store, auth["user"]["id"], amount_nano, currency, base
+            )
+        except PaymentError as exc:
+            raise WebError(400, str(exc)) from exc
+        return JSONResponse(status_code=201, content={"invoice": invoice})
+
+    @app.post("/api/billing/invoices/{invoice_ref}/tx")
+    def api_submit_crypto_tx(
+        invoice_ref: str, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        auth = require_user(request, store, True)
+        body = _mapping(payload)
+        invoice = store.submit_crypto_tx_hash(
+            auth["user"]["id"], invoice_ref, _require_str(body, "tx_hash")
+        )
+        return {"invoice": invoice, "ok": True}
 
     @app.get("/api/me")
     def api_me(request: Request) -> dict[str, Any]:
@@ -600,6 +779,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         body = _mapping(payload, allow_empty=True)
         name = body.get("name") if isinstance(body.get("name"), str) else ""
         rpm_limit = _opt_int(body, "rpm_limit")
+        tpm_limit = _opt_int(body, "tpm_limit")
+        max_concurrent = _opt_int(body, "max_concurrent")
         spend_raw = body.get("spend_limit_usd")
         spend_limit_nano = None
         if isinstance(spend_raw, str) and spend_raw.strip():
@@ -613,7 +794,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         if allowed is not None:
             allowed = [str(x).strip() for x in allowed if str(x).strip()]
         meta, secret = store.create_api_key(
-            auth["user"]["id"], name, rpm_limit, spend_limit_nano, allowed
+            auth["user"]["id"], name, rpm_limit, spend_limit_nano, allowed,
+            tpm_limit=tpm_limit, max_concurrent=max_concurrent,
         )
         return JSONResponse(status_code=201, content={"key": meta, "secret": secret})
 
@@ -674,6 +856,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         auth = require_user(request, store, False)
         return {"data": store.list_usage_events_for_user(auth["user"]["id"], 100)}
 
+    @app.get("/api/usage/stats")
+    def api_usage_stats(request: Request, range: str = "week") -> dict[str, Any]:
+        auth = require_user(request, store, False)
+        return store.get_user_usage_stats(auth["user"]["id"], range)
+
     # ── Admin control room page & APIs ────────────────────────────────────
     # Staff endpoints: reads use require_staff(..., False); mutations use require_staff(..., True).
     # Admin-only: role changes, global settings mutations, config import, provider-secret export.
@@ -712,6 +899,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             targets_by_model[m["id"]] = tlist
         affinity_summary = store.get_affinity_summary()
         notes_by_user = {u["id"]: store.list_user_notes(u["id"]) for u in users_base}
+        crypto_settings = store.get_crypto_settings(include_secrets=False)
+        crypto_invoices = store.list_crypto_invoices_admin(200)
         users = []
         for u in users_base:
             try:
@@ -743,6 +932,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             "settings": settings_view,
             "raw_settings": raw_settings,
             "audit_logs": audit_logs,
+            "crypto_settings": crypto_settings,
+            "crypto_invoices": crypto_invoices,
         }
         return templates.TemplateResponse(
             request,
@@ -765,6 +956,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "settings": settings_view,
                 "raw_settings": raw_settings,
                 "audit_logs": audit_logs,
+                "crypto_settings": crypto_settings,
+                "crypto_invoices": crypto_invoices,
                 "is_admin": staff["role"] == "admin",
                 "admin_data": admin_data,
             },
@@ -962,6 +1155,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         basis_raw = body.get("auto_price_basis") or "max"
         if basis_raw not in ("max", "weighted"):
             raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        visibility, allowed_user_ids = _parse_model_access_payload(body)
         model_id = store.create_public_model(
             staff["user"]["id"],
             _require_str(body, "slug"),
@@ -979,6 +1173,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             _opt_int(body, "sort_order", 0) or 0,
             _opt_bool(body, "percentage_markup_enabled", True),
             _opt_bool(body, "fixed_markup_enabled", True),
+            visibility=visibility,
+            allowed_user_ids=allowed_user_ids,
         )
         return JSONResponse(status_code=201, content={"id": model_id})
 
@@ -1119,7 +1315,22 @@ def create_app(config: Config | None = None) -> FastAPI:
             updates["auto_price_basis"] = body["auto_price_basis"]
             if updates["auto_price_basis"] not in ("max", "weighted"):
                 raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        if "visibility" in body or "allowed_user_ids" in body:
+            visibility, allowed_user_ids = _parse_model_access_payload(body)
+            updates["visibility"] = visibility
+            updates["allowed_user_ids"] = allowed_user_ids
         return store.update_public_model(staff["user"]["id"], model_id, updates)
+
+    @app.post("/admin/api/models/{model_id}/access")
+    def admin_set_model_access(
+        model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        visibility, allowed_user_ids = _parse_model_access_payload(body)
+        return store.set_model_access(
+            staff["user"]["id"], model_id, visibility, allowed_user_ids, client_ip(request)
+        )
 
     @app.delete("/admin/api/models/{model_id}")
     def admin_disable_model(model_id: int, request: Request) -> dict[str, Any]:
@@ -1262,6 +1473,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         body = _mapping(payload, allow_empty=True)
         name = body.get("name") if isinstance(body.get("name"), str) else ""
         rpm_limit = _opt_int(body, "rpm_limit")
+        tpm_limit = _opt_int(body, "tpm_limit")
+        max_concurrent = _opt_int(body, "max_concurrent")
         spend_raw = body.get("spend_limit_usd")
         spend_limit_nano = None
         if isinstance(spend_raw, str) and spend_raw.strip():
@@ -1282,6 +1495,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             spend_limit_nano,
             allowed,
             client_ip(request),
+            tpm_limit=tpm_limit,
+            max_concurrent=max_concurrent,
         )
         return JSONResponse(status_code=201, content={"key": meta, "secret": secret})
 
@@ -1376,6 +1591,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             "auto_price_sync_enabled",
             "percentage_markup_enabled",
             "fixed_markup_enabled",
+            "rate_limits_enabled",
         ):
             if key in body and body[key] is not None:
                 pairs.append((key, "true" if _opt_bool(body, key, False) else "false"))
@@ -1402,6 +1618,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             pairs.append(("auto_price_sync_time", time_raw))
         if body.get("min_output_floor") is not None:
             pairs.append(("min_output_floor", str(max(_opt_int(body, "min_output_floor") or 1, 1))))
+        for limit_key in ("default_rpm_limit", "default_tpm_limit", "default_max_concurrent"):
+            if body.get(limit_key) is not None:
+                val = _opt_int(body, limit_key, 0) or 0
+                if val < 0:
+                    raise WebError(400, f"{limit_key} cannot be negative")
+                pairs.append((limit_key, str(val)))
         if body.get("trial_credit_nano") is not None:
             pairs.append(("trial_credit_nano", str(max(_opt_int(body, "trial_credit_nano") or 0, 0))))
         if isinstance(body.get("trial_credit_usd"), str) and body["trial_credit_usd"].strip():
@@ -1470,6 +1692,97 @@ def create_app(config: Config | None = None) -> FastAPI:
             "settings": store.get_all_settings(),
             "reprice": reprice,
         }
+
+    @app.get("/admin/api/crypto/settings")
+    def admin_get_crypto_settings(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return store.get_crypto_settings(include_secrets=False)
+
+    @app.post("/admin/api/crypto/settings")
+    def admin_update_crypto_settings(
+        request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        admin = require_admin(request, store, True)
+        body = _mapping(payload)
+        updates: dict[str, Any] = {}
+        for key in (
+            "enabled",
+            "provider",
+            "payout_address",
+            "accepted_currencies",
+            "api_base_url",
+            "public_base_url",
+            "invoice_ttl_min",
+            "min_topup_usd",
+            "max_topup_usd",
+            "min_topup_nano",
+            "max_topup_nano",
+            "api_key",
+            "webhook_secret",
+            "clear_api_key",
+            "clear_webhook_secret",
+        ):
+            if key in body and body[key] is not None:
+                if key == "enabled":
+                    updates[key] = _opt_bool(body, key, False)
+                elif key in ("clear_api_key", "clear_webhook_secret"):
+                    updates[key] = _opt_bool(body, key, False)
+                else:
+                    updates[key] = body[key]
+        if updates.get("min_topup_nano") is not None and updates.get("max_topup_nano") is not None:
+            pass
+        cfg = store.update_crypto_settings(admin["user"]["id"], updates, client_ip(request))
+        return {"ok": True, "settings": cfg}
+
+    @app.get("/admin/api/crypto/invoices")
+    def admin_list_crypto_invoices(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_crypto_invoices_admin(200)}
+
+    @app.post("/admin/api/crypto/invoices/{invoice_ref}/mark-paid")
+    def admin_mark_crypto_paid(invoice_ref: str, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        invoice = store.mark_crypto_invoice_paid(
+            invoice_ref, actor_admin_id=staff["user"]["id"], ip=client_ip(request)
+        )
+        return {"ok": True, "invoice": invoice}
+
+    @app.post("/admin/api/crypto/invoices/{invoice_ref}/status")
+    def admin_set_crypto_status(
+        invoice_ref: str, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        status = _require_str(body, "status").strip().lower()
+        invoice = store.set_crypto_invoice_status(
+            invoice_ref, status, actor_admin_id=staff["user"]["id"], ip=client_ip(request)
+        )
+        return {"ok": True, "invoice": invoice}
+
+    @app.post("/webhooks/crypto/{provider}")
+    async def crypto_webhook(provider: str, request: Request) -> dict[str, Any]:
+        """Receives signed provider callbacks (NOWPayments IPN); no session auth, HMAC verified."""
+        raw_body = await request.body()
+        if len(raw_body) > MAX_WEB_BODY_BYTES:
+            raise WebError(413, "request body too large")
+        provider = provider.strip().lower()
+        if provider != "nowpayments":
+            raise WebError(404, "unsupported crypto webhook provider")
+        sig = request.headers.get("x-nowpayments-sig") or request.headers.get("x-nowpayments-signature") or ""
+        try:
+            return crypto_payments.handle_nowpayments_webhook(
+                store,
+                raw_body,
+                sig,
+                request.headers.get("x-nowpayments-event-id"),
+            )
+        except PaymentError as exc:
+            raise WebError(400, str(exc)) from exc
+        except StoreError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("crypto webhook processing error: %s", exc)
+            raise WebError(500, "webhook processing failed") from exc
 
     @app.get("/admin/api/routing/affinity")
     def admin_routing_affinity(request: Request) -> dict[str, Any]:

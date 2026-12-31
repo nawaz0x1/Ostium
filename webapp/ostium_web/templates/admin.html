@@ -33,6 +33,7 @@
     <button type="button" class="admin-tab" data-tab="users">Users</button>
     <button type="button" class="admin-tab" data-tab="api-keys">API Keys</button>
     <button type="button" class="admin-tab" data-tab="settings">Settings &amp; Pricing</button>
+    <button type="button" class="admin-tab" data-tab="payments">Payments</button>
     <button type="button" class="admin-tab" data-tab="import-export">Import / Export</button>
     <button type="button" class="admin-tab" data-tab="audit">Audit Log</button>
   </nav>
@@ -229,12 +230,21 @@
                 </div>
               </td>
               <td class="num">${{ m.current_sell.input_nano|rate }} / ${{ m.current_sell.output_nano|rate }} / ${{ m.current_sell.cached_input_nano|rate }}</td>
-              <td>{% if m.enabled %}<span class="badge badge-ok">Public</span>{% else %}<span class="badge badge-muted">Hidden</span>{% endif %}<div class="stat-sub">{{ targets_by_model[m.id]|length }} target(s)</div></td>
+              <td>
+                {% if m.visibility == 'restricted' %}
+                  <span class="badge badge-info">Restricted</span>
+                  <div class="stat-sub">{{ m.allowed_user_ids|length }} allowed user(s)</div>
+                {% else %}
+                  <span class="badge badge-ok">Public access</span>
+                {% endif %}
+                <div class="stat-sub">{{ 'Enabled' if m.enabled else 'Hidden' }} · {{ targets_by_model[m.id]|length }} target(s)</div>
+              </td>
               <td>
                 <div class="row-actions">
                   <button class="btn btn-sm" type="button" onclick="editModel({{ m.id }})">Edit Model</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="editMarkup({{ m.id }})">Auto-Markup</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="editManualPrice({{ m.id }})">Manual Price</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="openModelAccess({{ m.id }})">Access</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="toggleModelVisibility({{ m.id }}, {{ 'false' if m.enabled else 'true' }})">{{ 'Hide' if m.enabled else 'Publish' }}</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="clearAffinity({{ m.id }})">Clear Affinity</button>
                 </div>
@@ -433,41 +443,199 @@
 
     <!-- SETTINGS -->
     <section id="panel-settings" class="admin-panel">
+      <div class="panel-toolbar">
+        <div>
+          <h2>Global Settings</h2>
+          <p class="card-sub">Grouped controls for sync, pricing, rate limits and gateway behavior. Changes apply together when you save.</p>
+        </div>
+        <div class="row-actions" style="margin-top:0">
+          {% if is_admin %}<button class="btn" type="button" onclick="saveAllSettings()">Save Global Settings</button>{% endif %}
+          <button class="btn btn-dark" type="button" onclick="syncAllProviders()">Sync All &amp; Reprice</button>
+          {% if not is_admin %}<span class="badge badge-muted">Read-only · admin only</span>{% endif %}
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-head">
-          <div><h2>Global Settings &amp; Default Pricing</h2><p class="card-sub">Defaults applied to auto-markup models and gateway behavior. {% if not is_admin %}Only admins can change these values.{% endif %}</p></div>
-          {% if not is_admin %}<span class="badge badge-muted">Read-only (admin only)</span>{% endif %}
+          <div><h2>Pricing &amp; Markup</h2><p class="card-sub">Default markup applied to every model with automatic markup enabled (per-model overrides still win).</p></div>
         </div>
-        <div class="form-grid">
-          <div class="field"><label for="setAutoSync">Auto price sync</label><label class="check-field"><input id="setAutoSync" type="checkbox" {% if settings.auto_price_sync_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Periodic upstream /models sync</label></div>
-          <div class="field"><label for="setSyncMode">Auto-sync schedule mode</label>
+        <div class="settings-grid">
+          <label class="toggle-card" for="setPctEnabled">
+            <input id="setPctEnabled" type="checkbox" {% if settings.percentage_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Percentage markup</strong><small>Multiply provider cost by (1 + markup %).</small></span>
+          </label>
+          <label class="toggle-card" for="setFixedEnabled">
+            <input id="setFixedEnabled" type="checkbox" {% if settings.fixed_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Fixed-point add-ons</strong><small>Add fixed USD/1M amounts on top of cost + percentage.</small></span>
+          </label>
+          <div class="field">
+            <label for="setMarkupPct">Default markup (%)</label>
+            <input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}>
+            <div id="setMarkupPreview" class="stat-sub"></div>
+          </div>
+          <div class="field"><label for="setFixIn">Fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixOut">Fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixCache">Fixed cached input ($/1M)</label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixWrite">Fixed cache-write ($/1M)</label><input id="setFixWrite" type="text" value="{{ settings.default_fixed_cache_write_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+        </div>
+        <p class="hint">Markup box accepts <code>20</code> or <code>0.2</code> for +20%; write <code>0.2%</code> for +0.20%. Saving repriced auto-markup models immediately.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Automatic Price Sync</h2><p class="card-sub">Pull provider costs from upstream <code>/models</code> on a schedule and reprice automatically.</p></div>
+        </div>
+        <div class="settings-grid">
+          <label class="toggle-card" for="setAutoSync">
+            <input id="setAutoSync" type="checkbox" {% if settings.auto_price_sync_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Auto price sync</strong><small>Background worker fetches each enabled provider's model list.</small></span>
+          </label>
+          <div class="field"><label for="setSyncMode">Schedule mode</label>
             <select id="setSyncMode" {% if not is_admin %}disabled{% endif %}>
               <option value="interval" {% if settings.auto_price_sync_mode != 'daily' %}selected{% endif %}>Interval (every N seconds)</option>
               <option value="daily" {% if settings.auto_price_sync_mode == 'daily' %}selected{% endif %}>Daily at a chosen time (UTC)</option>
             </select>
+            <div class="stat-sub">Interval uses the seconds field below; daily uses the UTC time.</div>
           </div>
-          <div class="field"><label for="setSyncTime">Daily sync time (UTC, HH:MM)</label><input id="setSyncTime" type="time" value="{{ settings.auto_price_sync_time or '03:00' }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setInterval">Sync interval (sec, min 60; used in interval mode)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setPctEnabled">Percentage markup</label><label class="check-field"><input id="setPctEnabled" type="checkbox" {% if settings.percentage_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply percentage markup to all models</label></div>
-          <div class="field"><label for="setFixedEnabled">Fixed-point markup</label><label class="check-field"><input id="setFixedEnabled" type="checkbox" {% if settings.fixed_markup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Apply fixed add-ons to all models</label></div>
-          <div class="field"><label for="setMarkupPct">Default markup (%)</label><input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}><div id="setMarkupPreview" class="stat-sub"></div></div>
-          <div class="field"><label for="setFixIn">Default fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixOut">Default fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixCache">Default fixed cached ($/1M)</label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setFixWrite">Default fixed cache-write ($/1M)</label><input id="setFixWrite" type="text" value="{{ settings.default_fixed_cache_write_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setSignup">Signups</label><label class="check-field"><input id="setSignup" type="checkbox" {% if settings.signup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Allow new signups</label></div>
-          <div class="field"><label for="setPublicModels">Public /v1/models</label><label class="check-field"><input id="setPublicModels" type="checkbox" {% if settings.public_models_endpoint == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Catalog public without key</label></div>
-          <div class="field"><label for="setShadow">Shadow billing</label><label class="check-field"><input id="setShadow" type="checkbox" {% if settings.shadow_billing_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Meter without wallet deduction</label></div>
-          <div class="field"><label for="setAffinity">Cache affinity</label><label class="check-field"><input id="setAffinity" type="checkbox" {% if settings.affinity_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Sticky conversation routing</label></div>
-          <div class="field"><label for="setAffinityTtl">Affinity TTL (sec)</label><input id="setAffinityTtl" type="number" min="60" value="{{ settings.affinity_ttl_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setMinFloor">Min output token floor</label><input id="setMinFloor" type="number" min="1" value="{{ settings.min_output_floor or '16' }}" {% if not is_admin %}disabled{% endif %}></div>
-          <div class="field"><label for="setTrialUsd">Trial credit (USD)</label><input id="setTrialUsd" type="text" value="{{ settings.trial_credit_usd or '0' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setSyncTime">Daily sync time (UTC)</label><input id="setSyncTime" type="time" value="{{ settings.auto_price_sync_time or '03:00' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setInterval">Interval seconds (min 60)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Rate Limiting</h2><p class="card-sub">Applied per API key. A key's own RPM/TPM/concurrency override always wins; these defaults fill gaps.</p></div>
+        </div>
+        <div class="settings-grid">
+          <label class="toggle-card" for="setRateLimitsEnabled">
+            <input id="setRateLimitsEnabled" type="checkbox" {% if settings.rate_limits_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Enforce rate limits</strong><small>Master switch for RPM, TPM and max-concurrent checks in the gateway. Spend caps and model access still apply when off.</small></span>
+          </label>
+          <div class="field"><label for="setDefaultRpm">Default RPM per key</label><input id="setDefaultRpm" type="number" min="0" value="{{ settings.default_rpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
+          <div class="field"><label for="setDefaultTpm">Default TPM per key</label><input id="setDefaultTpm" type="number" min="0" value="{{ settings.default_tpm_limit or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">Estimated prompt tokens/minute; 0 = unlimited.</div></div>
+          <div class="field"><label for="setDefaultConcurrency">Default max concurrent</label><input id="setDefaultConcurrency" type="number" min="0" value="{{ settings.default_max_concurrent or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
+        </div>
+        <p class="hint">Need stricter limits for a specific key? Use <strong>API Keys → Edit Limits</strong> to set RPM, TPM, concurrency, spend cap, expiry or model allowlist per key.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Accounts &amp; Gateway Behavior</h2><p class="card-sub">Signup, catalog visibility, billing mode, cache affinity and safety floors.</p></div>
+        </div>
+        <div class="settings-grid">
+          <label class="toggle-card" for="setSignup">
+            <input id="setSignup" type="checkbox" {% if settings.signup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Allow signups</strong><small>Visitors can create new user accounts.</small></span>
+          </label>
+          <label class="toggle-card" for="setPublicModels">
+            <input id="setPublicModels" type="checkbox" {% if settings.public_models_endpoint == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Public /v1/models</strong><small>Allow listing public models without an API key. Restricted models stay hidden.</small></span>
+          </label>
+          <label class="toggle-card" for="setShadow">
+            <input id="setShadow" type="checkbox" {% if settings.shadow_billing_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Shadow billing</strong><small>Meter usage and show costs without deducting wallet balances.</small></span>
+          </label>
+          <label class="toggle-card" for="setAffinity">
+            <input id="setAffinity" type="checkbox" {% if settings.affinity_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Sticky cache affinity</strong><small>Pin conversations to the same upstream provider for warm prompt caches.</small></span>
+          </label>
+          <div class="field"><label for="setAffinityTtl">Affinity TTL (seconds)</label><input id="setAffinityTtl" type="number" min="60" value="{{ settings.affinity_ttl_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}> </div>
+          <div class="field"><label for="setMinFloor">Minimum output token floor</label><input id="setMinFloor" type="number" min="1" value="{{ settings.min_output_floor or '16' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setTrialUsd">Signup trial credit (USD)</label><input id="setTrialUsd" type="text" value="{{ settings.trial_credit_usd or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = disabled.</div></div>
         </div>
         <div class="row-actions">
           {% if is_admin %}<button class="btn" type="button" onclick="saveAllSettings()">Save Global Settings</button>{% endif %}
           <button class="btn btn-dark" type="button" onclick="syncAllProviders()">Sync All Providers &amp; Reprice Now</button>
         </div>
-        <p class="hint">Changing default markup or fixed add-ons immediately recalculates every model with automatic markup enabled (models with explicit overrides keep their own values).</p>
+      </div>
+    </section>
+
+    <!-- PAYMENTS -->
+    <section id="panel-payments" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Crypto Payment Gateway</h2>
+            <p class="card-sub">Configure crypto top-ups and review every invoice. API key and webhook secret are encrypted at rest and never returned to the browser.</p>
+          </div>
+          <div class="row-actions" style="margin-top:0">
+            <span class="badge {{ 'badge-ok' if crypto_settings.enabled else 'badge-muted' }}">{{ 'Enabled' if crypto_settings.enabled else 'Disabled' }}</span>
+            <span class="badge badge-manual">{{ crypto_settings.provider }}</span>
+          </div>
+        </div>
+        {% if not is_admin %}<div class="notice">Only admins can change crypto payment gateway settings. Maintainers can review invoices below.</div>{% endif %}
+        <div class="form-grid">
+          <div class="field"><label for="cryptoEnabled">Crypto payments</label><label class="check-field"><input id="cryptoEnabled" type="checkbox" {% if crypto_settings.enabled %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Allow users to create crypto invoices</label></div>
+          <div class="field"><label for="cryptoProvider">Gateway provider</label>
+            <select id="cryptoProvider" {% if not is_admin %}disabled{% endif %}>
+              <option value="manual" {% if crypto_settings.provider == 'manual' %}selected{% endif %}>Manual wallet (payout address + admin confirmation)</option>
+              <option value="nowpayments" {% if crypto_settings.provider == 'nowpayments' %}selected{% endif %}>NOWPayments hosted checkout + IPN webhook</option>
+            </select>
+          </div>
+          <div class="field"><label for="cryptoPayoutAddress">Manual payout address</label><input id="cryptoPayoutAddress" type="text" value="{{ crypto_settings.payout_address }}" placeholder="USDT/ERC20 address or wallet memo" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoCurrencies">Accepted currencies</label><input id="cryptoCurrencies" type="text" value="{{ crypto_settings.accepted_currencies }}" placeholder="USDT,USDC,BTC,ETH" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoApiBaseUrl">Gateway API base URL</label><input id="cryptoApiBaseUrl" type="text" value="{{ crypto_settings.api_base_url }}" placeholder="https://api.nowpayments.io/v1" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoPublicBaseUrl">Public web base URL (webhooks)</label><input id="cryptoPublicBaseUrl" type="text" value="{{ crypto_settings.public_base_url }}" placeholder="https://app.yourdomain.com" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">Used for IPN callback: <code>/webhooks/crypto/nowpayments</code></div></div>
+          <div class="field"><label for="cryptoMinUsd">Minimum top-up (USD)</label><input id="cryptoMinUsd" type="text" value="{{ crypto_settings.min_topup_nano|usd }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoMaxUsd">Maximum top-up (USD)</label><input id="cryptoMaxUsd" type="text" value="{{ crypto_settings.max_topup_nano|usd }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoTtl">Invoice expiry (minutes)</label><input id="cryptoTtl" type="number" min="5" value="{{ crypto_settings.invoice_ttl_min }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoApiKey">NOWPayments API key {{ '(stored)' if crypto_settings.has_api_key else '(not set)' }}</label><input id="cryptoApiKey" type="password" autocomplete="new-password" placeholder="Leave blank to keep current" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoWebhookSecret">IPN / webhook secret {{ '(stored)' if crypto_settings.has_webhook_secret else '(not set)' }}</label><input id="cryptoWebhookSecret" type="password" autocomplete="new-password" placeholder="Leave blank to keep current" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="cryptoClearApiKey">Remove stored API key</label><label class="check-field"><input id="cryptoClearApiKey" type="checkbox" {% if not is_admin %}disabled{% endif %}> Clear API key</label></div>
+          <div class="field"><label for="cryptoClearWebhookSecret">Remove stored webhook secret</label><label class="check-field"><input id="cryptoClearWebhookSecret" type="checkbox" {% if not is_admin %}disabled{% endif %}> Clear webhook secret</label></div>
+        </div>
+        <div class="row-actions">
+          {% if is_admin %}<button class="btn" type="button" onclick="saveCryptoSettings()">Save Crypto Settings</button>{% endif %}
+        </div>
+        <p class="hint">
+          Manual wallet flow: user sends the asset to the payout address, submits a tx hash, and an admin clicks <strong>Mark Paid</strong> after verifying the chain.
+          NOWPayments flow: user is redirected to hosted checkout; signed IPN callbacks to <code>{PUBLIC_BASE}/webhooks/crypto/nowpayments</code> automatically mark invoices paid and credit balances (idempotent, no double-credit).
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>All Crypto Invoices</h2>
+            <p class="card-sub">Every invoice across users. Paid invoices credit the user's wallet through a ledger top-up with an idempotency key.</p>
+          </div>
+          <span class="badge badge-manual">{{ crypto_invoices|length }} invoice{% if crypto_invoices|length != 1 %}s{% endif %}</span>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Invoice</th><th>User</th><th>Amount / Asset</th><th>Gateway</th><th>Status</th><th>Payment Details</th><th>Created / Paid</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for inv in crypto_invoices %}
+            <tr>
+              <td><code>{{ inv.invoice_ref }}</code></td>
+              <td>{{ inv.user_email }}<div class="stat-sub">user #{{ inv.user_id }}</div></td>
+              <td class="num">${{ inv.amount_nano|usd }}<div class="stat-sub">{{ inv.crypto_currency }}{% if inv.amount_crypto %} · {{ inv.amount_crypto }}{% endif %}</div></td>
+              <td><span class="badge badge-manual">{{ inv.provider }}</span></td>
+              <td><span class="badge status-{{ inv.status }}">{{ inv.status }}</span></td>
+              <td class="stat-sub">
+                {% if inv.payment_address %}Address: <code style="white-space:normal">{{ inv.payment_address }}</code>{% endif %}
+                {% if inv.tx_hash %}<div>Tx: <code style="white-space:normal">{{ inv.tx_hash }}</code></div>{% endif %}
+                {% if inv.checkout_url %}<div>Checkout: <a href="{{ inv.checkout_url }}" target="_blank" rel="noopener">open</a></div>{% endif %}
+              </td>
+              <td class="num">{{ inv.created_at|ts }}{% if inv.paid_at %}<div class="stat-sub">Paid {{ inv.paid_at|ts }}</div>{% endif %}</td>
+              <td>
+                <div class="row-actions">
+                  {% if inv.status in ['pending', 'confirming', 'expired', 'failed'] %}
+                    <button class="btn btn-sm" type="button" onclick="markCryptoPaid('{{ inv.invoice_ref }}')">Mark Paid &amp; Credit</button>
+                  {% endif %}
+                  {% if inv.status in ['pending', 'confirming'] %}
+                    <button class="btn btn-sm btn-ghost" type="button" onclick="setCryptoStatus('{{ inv.invoice_ref }}', 'canceled')">Cancel</button>
+                  {% endif %}
+                  {% if inv.status == 'pending' %}
+                    <button class="btn btn-sm btn-ghost" type="button" onclick="setCryptoStatus('{{ inv.invoice_ref }}', 'expired')">Expire</button>
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+          {% else %}
+            <tr><td colspan="8" class="empty">No crypto invoices yet. Enable crypto payments so users can create top-up invoices from Billing.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
       </div>
     </section>
 
@@ -669,6 +837,19 @@ function makeField(f) {
     input = document.createElement('textarea');
     input.rows = f.rows || 4;
     input.value = f.value === undefined || f.value === null ? '' : String(f.value);
+  } else if (f.type === 'multi_select') {
+    input = document.createElement('select');
+    input.multiple = true;
+    const optsList = f.options || [];
+    input.size = Math.min(Math.max(3, optsList.length), 6);
+    const selectedValues = (Array.isArray(f.value) ? f.value : []).map(String);
+    optsList.forEach((opt) => {
+      const el = document.createElement('option');
+      el.value = String(opt.value);
+      el.textContent = opt.label;
+      if (selectedValues.indexOf(String(opt.value)) >= 0) el.selected = true;
+      input.appendChild(el);
+    });
   } else {
     input = document.createElement('input');
     input.type = f.type === 'number' ? 'number' : f.type === 'password' ? 'password' : 'text';
@@ -723,6 +904,7 @@ document.getElementById('modalForm').addEventListener('submit', async (ev) => {
     const name = el.id.slice(3);
     if (el.type === 'checkbox') payload[name] = el.checked;
     else if (el.type === 'number') payload[name] = el.value === '' ? null : Number(el.value);
+    else if (el.multiple) payload[name] = Array.from(el.selectedOptions).map((o) => Number.isNaN(Number(o.value)) ? o.value : Number(o.value));
     else payload[name] = el.value;
   });
   const btn = document.getElementById('modalSubmit');
@@ -915,7 +1097,9 @@ function openAddModelModal() {
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: s.default_fixed_output_per_million || '0' },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: s.default_fixed_cached_input_per_million || '0' },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
-      { name: 'enabled', label: 'Publish on /v1/models', type: 'checkbox', value: true },
+      { name: 'visibility', label: 'Model access', type: 'select', value: 'public', options: [{ value: 'public', label: 'Public — all users' }, { value: 'restricted', label: 'Restricted — selected users only' }] },
+      { name: 'allowed_user_ids', label: 'Allowed users (for restricted models)', type: 'multi_select', wide: true, value: [], options: (ADMIN.users || []).map((u) => ({ value: u.id, label: '#' + u.id + ' — ' + u.email })), hint: 'Staff can always access restricted models for testing. Hidden models are excluded from /v1/models for everyone else.' },
+      { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: true },
       { name: 'sort_order', label: 'Sort order', type: 'number', value: 0 },
     ],
     onSubmit: (p) => apiCall('/admin/api/models', p, 'POST'),
@@ -942,6 +1126,8 @@ function editModel(id) {
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached override ($/1M, blank = global)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '' },
       { name: 'fixed_cache_write_per_million', label: 'Fixed cache-write override ($/1M, blank = global)', value: fixed.cache_write_nano !== null && fixed.cache_write_nano !== undefined ? fmtRate(fixed.cache_write_nano) : '' },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+      { name: 'visibility', label: 'Model access', type: 'select', value: m.visibility || 'public', options: [{ value: 'public', label: 'Public — all users' }, { value: 'restricted', label: 'Restricted — selected users only' }] },
+      { name: 'allowed_user_ids', label: 'Allowed users (restricted models)', type: 'multi_select', wide: true, value: (m.allowed_user_ids || []).map(String), options: (ADMIN.users || []).map((u) => ({ value: u.id, label: '#' + u.id + ' — ' + u.email })), hint: 'Staff can always access restricted models. Users selected here also see them in /v1/models and can call them with any of their API keys (unless the key itself has a model allowlist).' },
       { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: m.enabled },
       { name: 'sort_order', label: 'Sort order', type: 'number', value: m.sort_order },
     ],
@@ -1000,6 +1186,22 @@ async function toggleModelVisibility(id, enabled) {
     else await apiCall('/admin/api/models/' + id, {}, 'DELETE');
     window.location.reload();
   } catch (err) { alert(err.message); }
+}
+function openModelAccess(id) {
+  const m = findModel(id);
+  if (!m) return;
+  openFormModal({
+    title: 'Model Access Control — ' + m.slug,
+    submitText: 'Save Access',
+    fields: [
+      { name: 'visibility', label: 'Model access level', type: 'select', value: m.visibility || 'public', options: [
+        { value: 'public', label: 'Public — visible to everyone' },
+        { value: 'restricted', label: 'Restricted (hidden) — only selected users + staff' }
+      ] },
+      { name: 'allowed_user_ids', label: 'Specific users allowed', type: 'multi_select', wide: true, value: (m.allowed_user_ids || []).map(String), options: (ADMIN.users || []).map((u) => ({ value: u.id, label: '#' + u.id + ' — ' + u.email + ' (' + u.role + ')' })), hint: 'When Restricted, only these users (plus maintainers/admins) see the model in /v1/models and can call it. Public ignores this list.' },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/access', p, 'POST'),
+  });
 }
 async function clearAffinity(id) {
   if (!confirm('Clear all sticky cache-affinity bindings for this model?')) return;
@@ -1161,6 +1363,8 @@ function openCreateUserKeyModal(userId) {
     fields: [
       { name: 'name', label: 'Key name', value: 'Default Key' },
       { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0 },
+      { name: 'tpm_limit', label: 'Tokens / minute limit', type: 'number', min: 0 },
+      { name: 'max_concurrent', label: 'Max concurrent streams', type: 'number', min: 0 },
       { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD, optional)' },
       { name: 'allowed_models', label: 'Allowed model slugs (comma-separated, blank = all)', wide: true },
     ],
@@ -1181,6 +1385,8 @@ function openCreateAnyKeyModal() {
       { name: 'user_id', label: 'User', type: 'select', options: opts, required: true, wide: true },
       { name: 'name', label: 'Key name', value: 'Default Key' },
       { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0 },
+      { name: 'tpm_limit', label: 'Tokens / minute limit', type: 'number', min: 0 },
+      { name: 'max_concurrent', label: 'Max concurrent streams', type: 'number', min: 0 },
       { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD, optional)' },
       { name: 'allowed_models', label: 'Allowed model slugs (comma-separated)', wide: true },
     ],
@@ -1220,8 +1426,45 @@ async function saveAllSettings() {
     affinity_ttl_sec: parseInt(document.getElementById('setAffinityTtl').value || '3600', 10),
     min_output_floor: parseInt(document.getElementById('setMinFloor').value || '16', 10),
     trial_credit_usd: document.getElementById('setTrialUsd').value.trim() || '0',
+    rate_limits_enabled: document.getElementById('setRateLimitsEnabled').checked,
+    default_rpm_limit: parseInt(document.getElementById('setDefaultRpm').value || '0', 10),
+    default_tpm_limit: parseInt(document.getElementById('setDefaultTpm').value || '0', 10),
+    default_max_concurrent: parseInt(document.getElementById('setDefaultConcurrency').value || '0', 10),
   };
   try { await apiCall('/admin/api/settings', payload, 'POST'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Crypto payments ──
+async function saveCryptoSettings() {
+  const payload = {
+    enabled: document.getElementById('cryptoEnabled').checked,
+    provider: document.getElementById('cryptoProvider').value,
+    payout_address: document.getElementById('cryptoPayoutAddress').value.trim(),
+    accepted_currencies: document.getElementById('cryptoCurrencies').value.trim(),
+    api_base_url: document.getElementById('cryptoApiBaseUrl').value.trim(),
+    public_base_url: document.getElementById('cryptoPublicBaseUrl').value.trim(),
+    min_topup_usd: document.getElementById('cryptoMinUsd').value.trim() || '0',
+    max_topup_usd: document.getElementById('cryptoMaxUsd').value.trim() || '0',
+    invoice_ttl_min: parseInt(document.getElementById('cryptoTtl').value || '60', 10),
+    clear_api_key: document.getElementById('cryptoClearApiKey').checked,
+    clear_webhook_secret: document.getElementById('cryptoClearWebhookSecret').checked,
+  };
+  const apiKey = document.getElementById('cryptoApiKey').value.trim();
+  const whSecret = document.getElementById('cryptoWebhookSecret').value.trim();
+  if (apiKey) payload.api_key = apiKey;
+  if (whSecret) payload.webhook_secret = whSecret;
+  try { await apiCall('/admin/api/crypto/settings', payload, 'POST'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+async function markCryptoPaid(ref) {
+  if (!confirm('Mark invoice ' + ref + ' as paid and credit the user wallet? This is idempotent and cannot double-credit.')) return;
+  try { await apiCall('/admin/api/crypto/invoices/' + encodeURIComponent(ref) + '/mark-paid', {}, 'POST'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+async function setCryptoStatus(ref, status) {
+  if (!confirm('Set invoice ' + ref + ' status to ' + status + '?')) return;
+  try { await apiCall('/admin/api/crypto/invoices/' + encodeURIComponent(ref) + '/status', { status: status }, 'POST'); window.location.reload(); }
   catch (err) { alert(err.message); }
 }
 

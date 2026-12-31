@@ -4,9 +4,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="dark">
   <title>{% block title %}{{ page_title or 'Ostium — LLM API Gateway' }}{% endblock %}</title>
   <link rel="stylesheet" href="/static/app.css">
+  <script>
+    /* Apply the saved theme before first paint (default: dark). */
+    (function () {
+      try {
+        var saved = localStorage.getItem('ostium-theme');
+        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+      } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+    })();
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -20,7 +29,11 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a class="nav-link" href="/">Catalog</a>
-        <a class="nav-link" href="/app">Dashboard</a>
+        {% if current_user %}
+          <a class="nav-link" href="/app">Dashboard</a>
+          <a class="nav-link" href="/billing">Billing</a>
+          <a class="nav-link" href="/account">Account</a>
+        {% endif %}
         <a class="nav-link" href="/docs">Docs</a>
         {% if current_user and current_user.role in ['admin', 'maintainer'] %}
           <a class="nav-link" href="/admin">Admin</a>
@@ -28,6 +41,7 @@
       </nav>
 
       <div class="nav-auth">
+        <button class="btn btn-sm theme-toggle" id="themeToggle" type="button" onclick="toggleTheme()" aria-label="Toggle light and dark theme" title="Switch to light mode"><span id="themeToggleLabel">☾ Dark</span></button>
         {% if current_user %}
           <span class="nav-user">
             <span class="nav-email" title="{{ current_user.email }}">{{ current_user.email }}</span>
@@ -62,6 +76,9 @@
       <span class="footer-links">
         <a href="/">Catalog</a>
         <a href="/app">Dashboard</a>
+        <a href="/billing">Billing</a>
+        <a href="/account">Account</a>
+        <a href="/docs">Docs</a>
       </span>
     </div>
   </footer>

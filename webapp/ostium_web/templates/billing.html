@@ -1,0 +1,243 @@
+<!-- Billing & crypto top-ups: balance, add credits via crypto gateway, invoices, ledger transactions. -->
+{% extends "base.html" %}
+{% block title %}Billing &amp; Crypto Top-ups — Ostium{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Billing</h1>
+    <p class="card-sub">All of your API keys draw from this shared prepaid balance. Top up with crypto or review invoices and transactions.</p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/app">Dashboard</a>
+    <a class="btn btn-ghost" href="/account">Account</a>
+  </div>
+</div>
+
+<div class="grid stats">
+  <div class="card stat-card">
+    <div class="stat-label">Prepaid Credits</div>
+    <div class="stat-value">${{ wallet.available_nano|usd }}</div>
+    <div class="stat-sub">Reserved: ${{ wallet.reserved_nano|usd }}</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Lifetime Topped Up</div>
+    <div class="stat-value">${{ wallet.lifetime_topped_up_nano|usd }}</div>
+    <div class="stat-sub">Completed top-ups</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Lifetime Spend</div>
+    <div class="stat-value">${{ wallet.lifetime_spent_nano|usd }}</div>
+    <div class="stat-sub">Settled API usage</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Billing Cycle</div>
+    <div class="stat-value">{{ now_month_label if now_month_label is defined else 'Prepaid' }}</div>
+    <div class="stat-sub">No subscription required</div>
+  </div>
+</div>
+
+<div class="two-col">
+  <section class="card" aria-labelledby="topup-heading">
+    <div class="card-head">
+      <div>
+        <h2 id="topup-heading">Add Credits with Crypto</h2>
+        <p class="card-sub">Create a crypto invoice, pay from your wallet, and your balance is credited automatically once the gateway confirms payment (or after admin confirmation for manual wallets).</p>
+      </div>
+      {% if crypto_settings.enabled %}<span class="badge badge-ok">Enabled</span>{% else %}<span class="badge badge-muted">Disabled</span>{% endif %}
+    </div>
+
+    {% if not crypto_settings.enabled %}
+      <div class="notice">
+        Crypto top-ups are currently disabled by the administrator. You can still receive credits via manual admin adjustment — contact support.
+      </div>
+    {% else %}
+      <div class="plan-grid" id="planGrid">
+        {% for preset in ['5', '10', '25', '50', '100'] %}
+          <button class="plan-btn" type="button" data-amount="{{ preset }}" onclick="selectAmount('{{ preset }}')">
+            <strong>${{ preset }}</strong><span>USD credits</span>
+          </button>
+        {% endfor %}
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="topupAmount">Amount (USD)</label>
+          <input id="topupAmount" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
+          <div class="stat-sub">Min ${{ crypto_settings.min_topup_nano|usd }} · Max ${{ crypto_settings.max_topup_nano|usd }}</div>
+        </div>
+        <div class="field">
+          <label for="topupCurrency">Crypto currency</label>
+          <select id="topupCurrency">
+            {% for cur in crypto_settings.accepted_currencies.split(',') %}
+              <option value="{{ cur|trim }}">{{ cur|trim }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button class="btn" type="button" id="createInvoiceBtn" onclick="createInvoice()">Create Crypto Invoice</button>
+        </div>
+      </div>
+      <div id="invoiceResult" class="notice" hidden></div>
+      <p class="hint">
+        Gateway: <strong>{{ 'NOWPayments hosted checkout' if crypto_settings.provider == 'nowpayments' else 'Manual wallet transfer (submit tx hash, admin confirms)' }}</strong>.
+        Invoices expire after {{ crypto_settings.invoice_ttl_min }} minutes. Credits are added in exact integer nano-USD.
+      </p>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="method-heading">
+    <div class="card-head">
+      <div>
+        <h2 id="method-heading">Payment Method</h2>
+        <p class="card-sub">Configured crypto payment gateway and payout details.</p>
+      </div>
+    </div>
+    <dl class="kv-grid">
+      <dl class="kv"><dt>Gateway</dt><dd>{{ crypto_settings.provider }}</dd></dl>
+      <dl class="kv"><dt>Accepted Assets</dt><dd>{{ crypto_settings.accepted_currencies }}</dd></dl>
+      <dl class="kv"><dt>Invoice TTL</dt><dd>{{ crypto_settings.invoice_ttl_min }} min</dd></dl>
+      <dl class="kv"><dt>Top-up Range</dt><dd>${{ crypto_settings.min_topup_nano|usd }} – ${{ crypto_settings.max_topup_nano|usd }}</dd></dl>
+    </dl>
+    {% if crypto_settings.enabled and crypto_settings.provider == 'manual' and crypto_settings.payout_address %}
+      <div class="invoice-instructions">
+        <strong>Payout address:</strong><br>
+        <code>{{ crypto_settings.payout_address }}</code>
+        <p class="hint">Send the crypto amount matching your invoice, then submit the transaction hash on the invoice below. An admin verifies and credits your balance.</p>
+      </div>
+    {% elif crypto_settings.enabled and crypto_settings.provider == 'nowpayments' %}
+      <div class="invoice-instructions">
+        Hosted checkout is handled by <strong>NOWPayments</strong>. Your invoice opens on their secure checkout page; webhooks automatically credit your Ostium balance when payment confirms.
+      </div>
+    {% endif %}
+    <p class="hint">Crypto is the only payment method on this deployment. For enterprise invoices or manual credit adjustments, contact an administrator.</p>
+  </section>
+</div>
+
+<section class="card section-anchor" id="invoices" aria-labelledby="invoices-heading">
+  <div class="card-head">
+    <div>
+      <h2 id="invoices-heading">Invoices &amp; Receipts</h2>
+      <p class="card-sub">Crypto top-up invoices and their confirmation status.</p>
+    </div>
+    <span class="badge badge-manual">{{ invoices|length }} invoice{% if invoices|length != 1 %}s{% endif %}</span>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Invoice</th>
+          <th>Created</th>
+          <th>Amount / Asset</th>
+          <th>Gateway</th>
+          <th>Status</th>
+          <th>Payment Details</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for inv in invoices %}
+          <tr>
+            <td><code>{{ inv.invoice_ref }}</code></td>
+            <td class="num">{{ inv.created_at|ts }}</td>
+            <td class="num">${{ inv.amount_nano|usd }}<div class="stat-sub">{{ inv.crypto_currency }}{% if inv.amount_crypto %} · {{ inv.amount_crypto }}{% endif %}</div></td>
+            <td><span class="badge badge-manual">{{ inv.provider }}</span></td>
+            <td><span class="badge status-{{ inv.status }}">{{ inv.status }}</span>{% if inv.paid_at %}<div class="stat-sub">Paid {{ inv.paid_at|ts }}</div>{% endif %}</td>
+            <td>
+              {% if inv.payment_address %}<div class="stat-sub">Address: <code style="white-space:normal">{{ inv.payment_address }}</code></div>{% endif %}
+              {% if inv.tx_hash %}<div class="stat-sub">Tx: <code style="white-space:normal">{{ inv.tx_hash }}</code></div>{% endif %}
+              {% if inv.expires_at and inv.status == 'pending' %}<div class="stat-sub">Expires {{ inv.expires_at|ts }}</div>{% endif %}
+            </td>
+            <td>
+              <div class="row-actions">
+                {% if inv.checkout_url and inv.status in ['pending', 'confirming'] %}
+                  <a class="btn btn-sm" href="{{ inv.checkout_url }}" target="_blank" rel="noopener">Open Checkout</a>
+                {% endif %}
+                {% if inv.provider == 'manual' and inv.status in ['pending', 'confirming'] %}
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="submitTx('{{ inv.invoice_ref }}')">Submit Tx Hash</button>
+                {% endif %}
+                {% if inv.provider == 'nowpayments' and inv.status in ['pending', 'confirming'] %}
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="refreshInvoices()">Refresh</button>
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7" class="empty">No crypto invoices yet. Create one above to top up your balance.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card section-anchor" id="transactions" aria-labelledby="transactions-heading">
+  <div class="card-head">
+    <div>
+      <h2 id="transactions-heading">Transactions</h2>
+      <p class="card-sub">Ledger entries for your wallet: top-ups, adjustments, promos, refunds and usage charges.</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>Date</th><th>Type</th><th>Description</th><th>Reference</th><th>Amount</th><th>Balance After</th></tr>
+      </thead>
+      <tbody>
+        {% for tx in transactions %}
+          <tr>
+            <td class="num">{{ tx.created_at|ts }}</td>
+            <td><span class="badge {{ 'badge-ok' if tx.kind == 'topup' else 'badge-manual' }}">{{ tx.kind }}</span></td>
+            <td>{{ tx.description or '—' }}</td>
+            <td><code>{{ tx.topup_id or '—' }}</code></td>
+            <td class="num" style="color:{{ '#7ee0b2' if tx.amount_nano >= 0 else '#ff9b86' }}">{{ '+' if tx.amount_nano >= 0 else '' }}${{ (tx.amount_nano if tx.amount_nano >= 0 else -tx.amount_nano)|usd }}</td>
+            <td class="num">${{ tx.balance_after_nano|usd }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6" class="empty">No transactions yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function selectAmount(amount) {
+  const el = document.getElementById('topupAmount');
+  if (el) el.value = amount;
+}
+async function createInvoice() {
+  const amountEl = document.getElementById('topupAmount');
+  const curEl = document.getElementById('topupCurrency');
+  const amount = (amountEl.value || '').trim();
+  if (!amount) { alert('Enter a USD top-up amount.'); return; }
+  const btn = document.getElementById('createInvoiceBtn');
+  if (btn) btn.disabled = true;
+  const box = document.getElementById('invoiceResult');
+  try {
+    const data = await apiPost('/api/billing/invoices', { amount_usd: amount, currency: curEl.value });
+    if (!data || !data.invoice) return;
+    const inv = data.invoice;
+    if (box) {
+      box.hidden = false;
+      box.textContent = 'Invoice ' + inv.invoice_ref + ' created for $' + (inv.amount_nano / 1e9) + ' in ' + inv.crypto_currency + '. ' +
+        (inv.checkout_url ? 'Continue to checkout in the new tab, or use the invoice table below.' :
+         (inv.payment_address ? 'Send payment to ' + inv.payment_address + ' then submit your transaction hash below.' : ''));
+    }
+    if (inv.checkout_url) window.open(inv.checkout_url, '_blank', 'noopener');
+    window.setTimeout(function () { window.location.reload(); }, 1200);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function submitTx(ref) {
+  const tx = prompt('Paste the blockchain transaction hash for invoice ' + ref + ':');
+  if (tx === null) return;
+  if (!tx.trim()) { alert('Transaction hash is required.'); return; }
+  const data = await apiPost('/api/billing/invoices/' + encodeURIComponent(ref) + '/tx', { tx_hash: tx.trim() });
+  if (data) { alert('Transaction hash submitted. An admin will verify and credit your balance.'); window.location.reload(); }
+}
+function refreshInvoices() { window.location.reload(); }
+</script>
+{% endblock %}

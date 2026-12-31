@@ -14,10 +14,12 @@ Critical invariants (keep in sync with `crates/store/src/lib.rs` and
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .crypto import (
@@ -29,11 +31,20 @@ from .crypto import (
     verify_password,
 )
 from .db import Database, transaction
+from .money import parse_usd_to_nano
 
 VALID_CREDIT_KINDS = {"topup", "adjustment", "refund", "promo"}
 VALID_ROLES = {"user", "maintainer", "admin"}
 I64_MAX = 9_223_372_036_854_775_807
 MAX_MARKUP_BPS = 100_000_000
+
+
+def re_currency(value: Any) -> str:
+    """Normalises a crypto currency code (letters/digits, 2-12 chars, uppercase)."""
+    code = str(value or "").strip().upper()
+    if not code or len(code) > 12 or not code.isalnum():
+        return ""
+    return code
 
 
 def check_i64(value: Any, label: str, *, allow_negative: bool = False) -> int:
@@ -454,6 +465,76 @@ class Store:
             )
             return row["user_id"]
 
+    def change_password(
+        self, user_id: int, current_password: str, new_password: str, keep_session_token: str | None = None
+    ) -> None:
+        """Changes a user's password after verifying the current one; logs out other sessions."""
+        if len(new_password) < 8:
+            raise validation("password must be at least 8 characters")
+        if len(new_password) > 512:
+            raise validation("password is too long")
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, password_hash, status FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        if row is None:
+            raise not_found("user not found")
+        if row["status"] != "active":
+            raise forbidden("account is disabled")
+        if not row["password_hash"] or not verify_password(current_password, row["password_hash"]):
+            raise validation("current password is incorrect")
+        new_hash = hash_password(new_password)
+        now = unix_now()
+        keep_hash = sha256_hex(keep_session_token.strip()) if keep_session_token else None
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (new_hash, now, user_id),
+            )
+            if keep_hash:
+                conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                    (user_id, keep_hash),
+                )
+            else:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self._insert_audit_tx(
+                conn, user_id, "user.password_change", "user", str(user_id),
+                _json_compact({"sessions_revoked": True}), None, now,
+            )
+
+    def list_user_sessions(self, user_id: int, current_token: str | None = None) -> list[dict[str, Any]]:
+        """Lists active browser sessions for the account security page (no token material)."""
+        current_hash = sha256_hex(current_token.strip()) if current_token else None
+        now = unix_now()
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT token_hash, ip, user_agent, created_at, last_seen_at, expires_at "
+                "FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC",
+                (user_id, now),
+            ).fetchall()
+        return [
+            {
+                "current": bool(current_hash and r["token_hash"] == current_hash),
+                "ip": r["ip"],
+                "user_agent": r["user_agent"],
+                "created_at": r["created_at"],
+                "last_seen_at": r["last_seen_at"],
+                "expires_at": r["expires_at"],
+            }
+            for r in rows
+        ]
+
+    def revoke_other_sessions(self, user_id: int, current_token: str) -> int:
+        """Revokes all sessions for the user except the current browser session."""
+        keep_hash = sha256_hex(current_token.strip())
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                (user_id, keep_hash),
+            )
+            return cur.rowcount
+
     def change_user_role(
         self,
         actor_admin_id: int,
@@ -722,10 +803,16 @@ class Store:
         rpm_limit: int | None = None,
         spend_limit_nano: int | None = None,
         allowed_models: list[str] | None = None,
+        tpm_limit: int | None = None,
+        max_concurrent: int | None = None,
     ) -> tuple[dict[str, Any], str]:
         clean_name = name.strip() or "Default Key"
         if rpm_limit is not None:
             rpm_limit = check_i64(rpm_limit, "rpm_limit")
+        if tpm_limit is not None:
+            tpm_limit = check_i64(tpm_limit, "tpm_limit")
+        if max_concurrent is not None:
+            max_concurrent = check_i64(max_concurrent, "max_concurrent")
         if spend_limit_nano is not None:
             spend_limit_nano = check_i64(spend_limit_nano, "spend_limit_nano")
         raw_secret, prefix, key_hash = generate_api_key()
@@ -735,9 +822,12 @@ class Store:
         with self.db.connect() as conn, transaction(conn):
             cur = conn.execute(
                 "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
-                "allowed_model_ids, rpm_limit, spend_limit_nano, created_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
-                (user_id, clean_name, prefix, key_hash, allowed_json, rpm_limit, spend_limit_nano, now),
+                "allowed_model_ids, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+                (
+                    user_id, clean_name, prefix, key_hash, allowed_json,
+                    rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, now,
+                ),
             )
             key_id = cur.lastrowid
             # Store AES-256-GCM encrypted copy for later owner copy/reveal; lookup still uses key_hash.
@@ -754,6 +844,8 @@ class Store:
             "expires_at": None,
             "allowed_models": allowed_models,
             "rpm_limit": rpm_limit,
+            "tpm_limit": tpm_limit,
+            "max_concurrent": max_concurrent,
             "spend_limit_nano": spend_limit_nano,
             "spent_nano": 0,
             "last_used_at": None,
@@ -766,7 +858,7 @@ class Store:
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT k.id, k.user_id, k.name, k.key_prefix, k.enabled, k.expires_at, "
-                "k.allowed_model_ids, k.rpm_limit, k.spend_limit_nano, k.spent_nano, "
+                "k.allowed_model_ids, k.rpm_limit, k.tpm_limit, k.max_concurrent, k.spend_limit_nano, k.spent_nano, "
                 "k.last_used_at, k.created_at, k.revoked_at, "
                 "CASE WHEN EXISTS (SELECT 1 FROM api_key_secrets s WHERE s.api_key_id = k.id) "
                 "THEN 1 ELSE 0 END AS has_secret "
@@ -791,6 +883,8 @@ class Store:
                     "expires_at": r["expires_at"],
                     "allowed_models": allowed,
                     "rpm_limit": r["rpm_limit"],
+                    "tpm_limit": r["tpm_limit"],
+                    "max_concurrent": r["max_concurrent"],
                     "spend_limit_nano": r["spend_limit_nano"],
                     "spent_nano": r["spent_nano"],
                     "last_used_at": r["last_used_at"],
@@ -879,7 +973,7 @@ class Store:
         now = unix_now()
         with self.db.connect() as conn, transaction(conn):
             old = conn.execute(
-                "SELECT id, name, rpm_limit, spend_limit_nano, allowed_model_ids, revoked_at "
+                "SELECT id, name, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, allowed_model_ids, revoked_at "
                 "FROM api_keys WHERE id = ? AND user_id = ?",
                 (key_id, user_id),
             ).fetchone()
@@ -891,8 +985,8 @@ class Store:
             encrypted_secret = self.enc_key.encrypt(raw_secret)
             cur = conn.execute(
                 "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
-                "allowed_model_ids, rpm_limit, spend_limit_nano, created_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                "allowed_model_ids, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
                 (
                     user_id,
                     old["name"],
@@ -900,6 +994,8 @@ class Store:
                     key_hash,
                     old["allowed_model_ids"],
                     old["rpm_limit"],
+                    old["tpm_limit"],
+                    old["max_concurrent"],
                     old["spend_limit_nano"],
                     now,
                 ),
@@ -929,6 +1025,8 @@ class Store:
             "expires_at": None,
             "allowed_models": allowed,
             "rpm_limit": old["rpm_limit"],
+            "tpm_limit": old["tpm_limit"],
+            "max_concurrent": old["max_concurrent"],
             "spend_limit_nano": old["spend_limit_nano"],
             "spent_nano": 0,
             "last_used_at": None,
@@ -1245,6 +1343,51 @@ class Store:
                 linked += cur.rowcount
         return linked
 
+    @staticmethod
+    def _set_model_access_tx(
+        conn: sqlite3.Connection,
+        model_id: int,
+        visibility: str,
+        allowed_user_ids: list[int] | None,
+        now: int,
+    ) -> None:
+        """Sets a model's visibility (`public`/`restricted`) and restricted-user allowlist."""
+        vis = (visibility or "public").strip().lower()
+        if vis not in ("public", "restricted"):
+            raise validation("visibility must be 'public' or 'restricted'")
+        ids: list[int] = []
+        for raw in allowed_user_ids or []:
+            try:
+                uid = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise validation("allowed_user_ids must contain integer user IDs") from exc
+            if uid <= 0:
+                raise validation("allowed_user_ids must contain integer user IDs")
+            if uid not in ids:
+                ids.append(uid)
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            found = {
+                r["id"]
+                for r in conn.execute(
+                    f"SELECT id FROM users WHERE id IN ({placeholders})", tuple(ids)
+                ).fetchall()
+            }
+            missing = [str(uid) for uid in ids if uid not in found]
+            if missing:
+                raise validation("unknown user IDs: " + ", ".join(missing))
+        conn.execute(
+            "INSERT INTO model_visibility (model_id, visibility, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(model_id) DO UPDATE SET visibility = excluded.visibility, updated_at = excluded.updated_at",
+            (model_id, vis, now),
+        )
+        conn.execute("DELETE FROM model_access WHERE model_id = ?", (model_id,))
+        for uid in ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO model_access (model_id, user_id, created_at) VALUES (?, ?, ?)",
+                (model_id, uid, now),
+            )
+
     def create_public_model(
         self,
         actor_staff_id: int,
@@ -1263,6 +1406,8 @@ class Store:
         sort_order: int,
         percentage_markup_enabled: bool = True,
         fixed_markup_enabled: bool = True,
+        visibility: str = "public",
+        allowed_user_ids: list[int] | None = None,
     ) -> int:
         clean_slug = slug.strip()
         clean_name = display_name.strip()
@@ -1328,6 +1473,7 @@ class Store:
                         now,
                     ),
                 )
+            self._set_model_access_tx(conn, model_id, visibility, allowed_user_ids, now)
             self._auto_link_matching_targets_tx(conn, now, model_id)
             if auto_markup_enabled and initial_sell_rates is None:
                 self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
@@ -1345,6 +1491,8 @@ class Store:
                         "markup_bps": markup_bps,
                         "fixed_markup": fixed,
                         "auto_price_basis": auto_price_basis,
+                        "visibility": visibility,
+                        "allowed_user_ids": allowed_user_ids or [],
                     }
                 ),
                 None,
@@ -1542,9 +1690,11 @@ class Store:
                 "m.capabilities, m.auto_markup_enabled, m.markup_bps, m.fixed_markup_input_nano, "
                 "m.fixed_markup_output_nano, m.fixed_markup_cached_input_nano, m.fixed_markup_cache_write_nano, "
                 "m.auto_price_basis, m.enabled, m.sort_order, m.created_at, "
+                "COALESCE(v.visibility, 'public') AS visibility, "
                 "COALESCE(t.percentage_enabled, 1) AS percentage_enabled, "
                 "COALESCE(t.fixed_enabled, 1) AS fixed_enabled "
                 "FROM models m LEFT JOIN model_markup_toggles t ON t.model_id = m.id "
+                "LEFT JOIN model_visibility v ON v.model_id = m.id "
                 "ORDER BY m.sort_order ASC, m.id ASC"
             ).fetchall()
             out = []
@@ -1581,6 +1731,11 @@ class Store:
                     source = "none"
                     applied_bps = None
                     applied_fixed = None
+                allowed_rows = conn.execute(
+                    "SELECT user_id FROM model_access WHERE model_id = ? ORDER BY user_id",
+                    (model_id,),
+                ).fetchall()
+                allowed_user_ids = [r["user_id"] for r in allowed_rows]
                 targets = self.list_model_targets(model_id)
                 has_warning = any(
                     t["enabled"]
@@ -1623,6 +1778,9 @@ class Store:
                         "created_at": r["created_at"],
                         "percentage_markup_enabled": bool(r["percentage_enabled"]),
                         "fixed_markup_enabled": bool(r["fixed_enabled"]),
+                        "visibility": r["visibility"] if r["visibility"] in ("public", "restricted") else "public",
+                        "allowed_user_ids": allowed_user_ids,
+                        "is_restricted": r["visibility"] == "restricted",
                     }
                 )
         return out
@@ -1966,6 +2124,156 @@ class Store:
                 (user_id, limit),
             ).fetchall()
         return [self._map_usage_row(r) for r in rows]
+
+    def get_user_usage_totals(self, user_id: int) -> dict[str, int]:
+        """All-time usage totals for a user's dashboard cards."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+                "COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, "
+                "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+                "COALESCE(SUM(total_tokens), 0) AS total_tokens, "
+                "COALESCE(SUM(charge_nano), 0) AS spend_nano "
+                "FROM usage_events WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return {
+            "requests": int(row["requests"]),
+            "input_tokens": int(row["input_tokens"]),
+            "cached_input_tokens": int(row["cached_input_tokens"]),
+            "output_tokens": int(row["output_tokens"]),
+            "total_tokens": int(row["total_tokens"]),
+            "spend_nano": int(row["spend_nano"]),
+        }
+
+    def get_user_usage_stats(self, user_id: int, range_key: str = "week") -> dict[str, Any]:
+        """Time-series spend/token stats for the dashboard bar chart.
+
+        Supported ranges: today, yesterday, week (last 7 days), month (last 30 days),
+        year (last 12 months), six_months (last 6 months). Buckets are UTC: hourly for
+        today/yesterday, daily for week/month, monthly for year/six_months. Every bucket is
+        returned zero-filled so the chart always has stable labels.
+        """
+        normalized = (range_key or "week").strip().lower()
+        aliases = {
+            "today": "today",
+            "yesterday": "yesterday",
+            "week": "week",
+            "7d": "week",
+            "last_7_days": "week",
+            "month": "month",
+            "30d": "month",
+            "year": "year",
+            "12m": "year",
+            "six_months": "six_months",
+            "6m": "six_months",
+            "last_6_months": "six_months",
+        }
+        key = aliases.get(normalized, "week")
+        now = unix_now()
+        now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+        today_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        buckets: list[tuple[int, str, str]] = []
+        group = "day"
+        if key in ("today", "yesterday"):
+            group = "hour"
+            base_day = today_dt if key == "today" else today_dt - timedelta(days=1)
+            start_dt = base_day
+            end_dt = base_day + timedelta(days=1)
+            for i in range(24):
+                dt = base_day + timedelta(hours=i)
+                buckets.append((int(dt.timestamp()), dt.strftime("%H:00"), dt.strftime("%Y-%m-%d %H")))
+            fmt = "%Y-%m-%d %H"
+        elif key in ("week", "month"):
+            days = 7 if key == "week" else 30
+            group = "day"
+            start_dt = today_dt - timedelta(days=days - 1)
+            end_dt = today_dt + timedelta(days=1)
+            for i in range(days):
+                dt = start_dt + timedelta(days=i)
+                buckets.append((int(dt.timestamp()), dt.strftime("%b %d"), dt.strftime("%Y-%m-%d")))
+            fmt = "%Y-%m-%d"
+        else:
+            group = "month"
+            months = 12 if key == "year" else 6
+
+            def month_add(d: datetime, delta: int) -> datetime:
+                total = d.year * 12 + (d.month - 1) + delta
+                return d.replace(year=total // 12, month=total % 12 + 1)
+
+            start_dt = month_add(today_dt.replace(day=1), -(months - 1))
+            end_dt = month_add(today_dt.replace(day=1), 1)
+            for i in range(months):
+                dt = month_add(start_dt, i)
+                buckets.append((int(dt.timestamp()), dt.strftime("%b %Y"), dt.strftime("%Y-%m")))
+            fmt = "%Y-%m"
+
+        start_ts = int(start_dt.timestamp())
+        end_ts = int(end_dt.timestamp())
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT strftime(?, created_at, 'unixepoch') AS bucket, COUNT(*) AS requests, "
+                "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+                "COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, "
+                "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+                "COALESCE(SUM(total_tokens), 0) AS total_tokens, "
+                "COALESCE(SUM(charge_nano), 0) AS spend_nano "
+                "FROM usage_events WHERE user_id = ? AND created_at >= ? AND created_at < ? "
+                "GROUP BY bucket",
+                (fmt, user_id, start_ts, end_ts),
+            ).fetchall()
+            by_key = {r["bucket"]: r for r in rows}
+            model_rows = conn.execute(
+                "SELECT model_slug, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS total_tokens, "
+                "COALESCE(SUM(charge_nano), 0) AS spend_nano FROM usage_events "
+                "WHERE user_id = ? AND created_at >= ? AND created_at < ? "
+                "GROUP BY model_slug ORDER BY spend_nano DESC, total_tokens DESC",
+                (user_id, start_ts, end_ts),
+            ).fetchall()
+
+        series = []
+        totals = {
+            "requests": 0,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "spend_nano": 0,
+        }
+        for ts, label, bkey in buckets:
+            r = by_key.get(bkey)
+            point = {
+                "start": ts,
+                "label": label,
+                "key": bkey,
+                "requests": int(r["requests"]) if r else 0,
+                "input_tokens": int(r["input_tokens"]) if r else 0,
+                "cached_input_tokens": int(r["cached_input_tokens"]) if r else 0,
+                "output_tokens": int(r["output_tokens"]) if r else 0,
+                "total_tokens": int(r["total_tokens"]) if r else 0,
+                "spend_nano": int(r["spend_nano"]) if r else 0,
+            }
+            series.append(point)
+            for k in totals:
+                totals[k] += int(point[k])
+        return {
+            "range": key,
+            "group": group,
+            "start": start_ts,
+            "end": end_ts,
+            "series": series,
+            "totals": totals,
+            "models": [
+                {
+                    "model_slug": r["model_slug"],
+                    "requests": int(r["requests"]),
+                    "total_tokens": int(r["total_tokens"]),
+                    "spend_nano": int(r["spend_nano"]),
+                }
+                for r in model_rows
+            ],
+        }
 
     def list_recent_usage_events_admin(self, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
@@ -2341,6 +2649,28 @@ class Store:
         if "markup_bps" in updates and updates["markup_bps"] is not None:
             if int(updates["markup_bps"]) < 0:
                 raise validation("markup_bps cannot be negative")
+        new_visibility = updates.get("visibility") if "visibility" in updates else None
+        if new_visibility is not None:
+            new_visibility = str(new_visibility).strip().lower()
+            if new_visibility not in ("public", "restricted"):
+                raise validation("visibility must be 'public' or 'restricted'")
+        new_allowed: list[int] | None = None
+        if "allowed_user_ids" in updates:
+            raw_allowed = updates.get("allowed_user_ids")
+            if raw_allowed is None:
+                raw_allowed = []
+            if not isinstance(raw_allowed, list):
+                raise validation("allowed_user_ids must be a list of user IDs")
+            new_allowed = []
+            for raw in raw_allowed:
+                if isinstance(raw, bool):
+                    raise validation("allowed_user_ids must be a list of user IDs")
+                try:
+                    uid = int(raw)
+                except (TypeError, ValueError) as exc:
+                    raise validation("allowed_user_ids must be a list of user IDs") from exc
+                if uid not in new_allowed:
+                    new_allowed.append(uid)
         basis = updates.get("auto_price_basis")
         if basis is not None and basis not in ("max", "weighted"):
             raise validation("auto_price_basis must be 'max' or 'weighted'")
@@ -2446,6 +2776,22 @@ class Store:
                     "percentage_enabled = excluded.percentage_enabled, fixed_enabled = excluded.fixed_enabled",
                     (model_id, 1 if new_pct else 0, 1 if new_fixed else 0),
                 )
+            if new_visibility is not None or new_allowed is not None:
+                existing_vis = conn.execute(
+                    "SELECT visibility FROM model_visibility WHERE model_id = ?", (model_id,)
+                ).fetchone()
+                eff_vis = new_visibility or (existing_vis["visibility"] if existing_vis else "public")
+                if new_allowed is not None:
+                    eff_allowed = new_allowed
+                else:
+                    eff_allowed = [
+                        r["user_id"]
+                        for r in conn.execute(
+                            "SELECT user_id FROM model_access WHERE model_id = ? ORDER BY user_id",
+                            (model_id,),
+                        ).fetchall()
+                    ]
+                self._set_model_access_tx(conn, model_id, eff_vis, eff_allowed, now)
             report = (
                 self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
                 if auto_enabled
@@ -2465,12 +2811,42 @@ class Store:
                         "markup_bps": markup_bps,
                         "auto_price_basis": effective_basis,
                         "enabled": enabled,
+                        "visibility": new_visibility,
+                        "allowed_user_ids": new_allowed,
                     }
                 ),
                 None,
                 now,
             )
         return {"ok": True, "reprice": report}
+
+    def set_model_access(
+        self,
+        actor_staff_id: int,
+        model_id: int,
+        visibility: str,
+        allowed_user_ids: list[int] | None,
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        """Updates model visibility/allowlist, bumps catalog version and audits the change."""
+        now = unix_now()
+        vis = (visibility or "public").strip().lower()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM models WHERE id = ?", (model_id,)).fetchone() is None:
+                raise not_found(f"model {model_id} not found")
+            self._set_model_access_tx(conn, model_id, vis, allowed_user_ids, now)
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.access",
+                "model",
+                str(model_id),
+                _json_compact({"visibility": vis, "allowed_user_ids": allowed_user_ids or []}),
+                ip,
+                now,
+            )
+        return {"ok": True, "visibility": vis, "allowed_user_ids": allowed_user_ids or []}
 
     def set_public_model_enabled(
         self, actor_staff_id: int, model_id: int, enabled: bool
@@ -2584,6 +2960,8 @@ class Store:
         spend_limit_nano: int | None,
         allowed_models: list[str] | None,
         ip: str | None = None,
+        tpm_limit: int | None = None,
+        max_concurrent: int | None = None,
     ) -> tuple[dict[str, Any], str]:
         target = self.get_user_by_id(user_id)
         if target is None:
@@ -2592,7 +2970,13 @@ class Store:
             if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
                 raise forbidden("only admins can create keys for an admin account")
         meta, secret = self.create_api_key(
-            user_id, name, rpm_limit, spend_limit_nano, allowed_models
+            user_id,
+            name,
+            rpm_limit,
+            spend_limit_nano,
+            allowed_models,
+            tpm_limit=tpm_limit,
+            max_concurrent=max_concurrent,
         )
         with self.db.connect() as conn, transaction(conn):
             self._insert_audit_tx(
@@ -3452,13 +3836,461 @@ class Store:
                 raise validation(f"import failed: {exc}") from exc
         return summary
 
-    def list_enabled_public_models_for_landing(self) -> list[dict[str, Any]]:
-        """Builds landing/catalog view from enabled public models with current prices."""
+    # ── Crypto payments / billing ───────────────────────────────────────────
+
+    @staticmethod
+    def _map_crypto_invoice_row(r: sqlite3.Row) -> dict[str, Any]:
+        keys = r.keys()
+        return {
+            "id": r["id"],
+            "invoice_ref": r["invoice_ref"],
+            "user_id": r["user_id"],
+            "amount_nano": int(r["amount_nano"]),
+            "currency": r["currency"],
+            "crypto_currency": r["crypto_currency"],
+            "provider": r["provider"],
+            "provider_invoice_id": r["provider_invoice_id"],
+            "payment_address": r["payment_address"],
+            "checkout_url": r["checkout_url"],
+            "status": r["status"],
+            "tx_hash": r["tx_hash"],
+            "confirmations": int(r["confirmations"]),
+            "amount_crypto": r["amount_crypto"],
+            "created_at": r["created_at"],
+            "expires_at": r["expires_at"],
+            "paid_at": r["paid_at"],
+            "updated_at": r["updated_at"],
+            **(
+                {"user_email": r["user_email"]}
+                if "user_email" in keys
+                else {}
+            ),
+        }
+
+    def _decrypt_setting_secret(self, raw: dict[str, str], key: str) -> str:
+        value = (raw.get(key) or "").strip()
+        if not value:
+            return ""
+        try:
+            return self.enc_key.decrypt(base64.b64decode(value.encode("ascii")))
+        except Exception:
+            return ""
+
+    def get_crypto_settings(self, include_secrets: bool = False) -> dict[str, Any]:
+        """Returns crypto payment gateway config; secrets are decrypted only when requested."""
+        raw = self.get_all_settings()
+        out: dict[str, Any] = {
+            "enabled": (raw.get("crypto_payments_enabled") or "false").strip().lower()
+            in ("true", "1", "yes", "on"),
+            "provider": raw.get("crypto_provider") or "manual",
+            "payout_address": raw.get("crypto_payout_address") or "",
+            "accepted_currencies": raw.get("crypto_accepted_currencies") or "USDT,USDC,BTC,ETH",
+            "api_base_url": raw.get("crypto_api_base_url") or "https://api.nowpayments.io/v1",
+            "public_base_url": raw.get("crypto_public_base_url") or "",
+            "invoice_ttl_min": int(raw.get("crypto_invoice_ttl_min") or "60"),
+            "min_topup_nano": int(raw.get("crypto_min_topup_nano") or "1000000000"),
+            "max_topup_nano": int(raw.get("crypto_max_topup_nano") or "100000000000000"),
+            "has_api_key": bool((raw.get("crypto_api_key_enc") or "").strip()),
+            "has_webhook_secret": bool((raw.get("crypto_webhook_secret_enc") or "").strip()),
+        }
+        if include_secrets:
+            out["api_key"] = self._decrypt_setting_secret(raw, "crypto_api_key_enc")
+            out["webhook_secret"] = self._decrypt_setting_secret(raw, "crypto_webhook_secret_enc")
+        return out
+
+    def update_crypto_settings(
+        self, actor_admin_id: int, updates: dict[str, Any], ip: str | None = None
+    ) -> dict[str, Any]:
+        """Updates crypto gateway settings (encrypting API key & webhook secret at rest)."""
+        pairs: list[tuple[str, str]] = []
+        if "enabled" in updates and updates["enabled"] is not None:
+            pairs.append(("crypto_payments_enabled", "true" if bool(updates["enabled"]) else "false"))
+        if updates.get("provider") is not None:
+            provider = str(updates["provider"]).strip().lower()
+            if provider not in ("manual", "nowpayments"):
+                raise validation("crypto provider must be 'manual' or 'nowpayments'")
+            pairs.append(("crypto_provider", provider))
+        if updates.get("payout_address") is not None:
+            addr = str(updates["payout_address"]).strip()
+            if len(addr) > 256:
+                raise validation("payout address is too long")
+            pairs.append(("crypto_payout_address", addr))
+        if updates.get("accepted_currencies") is not None:
+            raw_list = updates["accepted_currencies"]
+            if not isinstance(raw_list, str):
+                raise validation("accepted currencies must be a comma-separated string")
+            currencies = []
+            for part in raw_list.split(","):
+                code = re_currency(part)
+                if code and code not in currencies:
+                    currencies.append(code)
+            if not currencies:
+                raise validation("at least one accepted currency is required")
+            pairs.append(("crypto_accepted_currencies", ",".join(currencies)))
+        if updates.get("api_base_url") is not None:
+            url = str(updates["api_base_url"]).strip().rstrip("/")
+            if url and not (url.startswith("https://") or url.startswith("http://")):
+                raise validation("api_base_url must start with http:// or https://")
+            pairs.append(("crypto_api_base_url", url or "https://api.nowpayments.io/v1"))
+        if updates.get("public_base_url") is not None:
+            url = str(updates["public_base_url"]).strip().rstrip("/")
+            if url and not (url.startswith("https://") or url.startswith("http://")):
+                raise validation("public_base_url must start with http:// or https://")
+            pairs.append(("crypto_public_base_url", url))
+        if updates.get("invoice_ttl_min") is not None:
+            ttl = check_i64(updates["invoice_ttl_min"], "invoice_ttl_min")
+            if ttl < 5 or ttl > 10080:
+                raise validation("invoice_ttl_min must be between 5 and 10080 minutes")
+            pairs.append(("crypto_invoice_ttl_min", str(ttl)))
+        if updates.get("min_topup_nano") is not None:
+            val = check_i64(updates["min_topup_nano"], "min_topup_nano")
+            if val <= 0:
+                raise validation("min_topup_nano must be positive")
+            pairs.append(("crypto_min_topup_nano", str(val)))
+        if updates.get("max_topup_nano") is not None:
+            val = check_i64(updates["max_topup_nano"], "max_topup_nano")
+            if val <= 0:
+                raise validation("max_topup_nano must be positive")
+            pairs.append(("crypto_max_topup_nano", str(val)))
+        if updates.get("min_topup_usd") is not None:
+            try:
+                val = parse_usd_to_nano(str(updates["min_topup_usd"]))
+            except Exception as exc:
+                raise validation(str(exc)) from exc
+            if val <= 0:
+                raise validation("min top-up must be positive")
+            pairs.append(("crypto_min_topup_nano", str(val)))
+        if updates.get("max_topup_usd") is not None:
+            try:
+                val = parse_usd_to_nano(str(updates["max_topup_usd"]))
+            except Exception as exc:
+                raise validation(str(exc)) from exc
+            if val <= 0:
+                raise validation("max top-up must be positive")
+            pairs.append(("crypto_max_topup_nano", str(val)))
+        if updates.get("api_key"):
+            api_key = str(updates["api_key"]).strip()
+            if api_key:
+                if len(api_key) > 1024:
+                    raise validation("api_key is too long")
+                enc = base64.b64encode(self.enc_key.encrypt(api_key)).decode("ascii")
+                pairs.append(("crypto_api_key_enc", enc))
+        if updates.get("webhook_secret"):
+            secret = str(updates["webhook_secret"]).strip()
+            if secret:
+                if len(secret) > 1024:
+                    raise validation("webhook_secret is too long")
+                enc = base64.b64encode(self.enc_key.encrypt(secret)).decode("ascii")
+                pairs.append(("crypto_webhook_secret_enc", enc))
+        if updates.get("clear_api_key"):
+            pairs.append(("crypto_api_key_enc", ""))
+        if updates.get("clear_webhook_secret"):
+            pairs.append(("crypto_webhook_secret_enc", ""))
+        if pairs:
+            combined = self.get_all_settings()
+            for k, v in pairs:
+                combined[k] = v
+            try:
+                eff_min = int(combined.get("crypto_min_topup_nano") or "0")
+                eff_max = int(combined.get("crypto_max_topup_nano") or "0")
+            except (TypeError, ValueError):
+                eff_min, eff_max = 0, 1
+            if eff_min > eff_max:
+                raise validation("minimum top-up cannot exceed maximum top-up")
+        now = unix_now()
+        if pairs:
+            with self.db.connect() as conn, transaction(conn):
+                for k, v in pairs:
+                    conn.execute(
+                        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (k, v, now),
+                    )
+                self._bump_catalog_version_tx(conn, now)
+                safe_pairs = [(k, ("***" if k.endswith("_enc") and v else v)) for k, v in pairs]
+                self._insert_audit_tx(
+                    conn, actor_admin_id, "settings.crypto_update", "settings", None,
+                    _json_compact({"keys": [[k, v] for k, v in safe_pairs]}), ip, now,
+                )
+        return self.get_crypto_settings()
+
+    def create_crypto_invoice(
+        self,
+        user_id: int,
+        invoice_ref: str,
+        amount_nano: int,
+        crypto_currency: str,
+        provider: str,
+        provider_invoice_id: str | None = None,
+        payment_address: str | None = None,
+        checkout_url: str | None = None,
+        amount_crypto: str | None = None,
+        expires_at: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        amount_nano = check_i64(amount_nano, "amount_nano")
+        if amount_nano <= 0:
+            raise validation("invoice amount must be positive")
+        currency = re_currency(crypto_currency)
+        if not currency:
+            raise validation("invalid crypto currency")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+                raise not_found("user not found")
+            conn.execute(
+                "INSERT INTO crypto_invoices (invoice_ref, user_id, amount_nano, currency, crypto_currency, "
+                "provider, provider_invoice_id, payment_address, checkout_url, status, amount_crypto, metadata, "
+                "created_at, expires_at, updated_at) "
+                "VALUES (?, ?, ?, 'USD', ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                (
+                    invoice_ref, user_id, amount_nano, currency, provider, provider_invoice_id,
+                    payment_address, checkout_url, amount_crypto,
+                    _json_compact(metadata) if metadata is not None else None,
+                    now, expires_at if expires_at is not None else now + 3600, now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ?", (invoice_ref,)
+            ).fetchone()
+        return self._map_crypto_invoice_row(row)
+
+    def update_crypto_invoice_gateway_fields(
+        self,
+        invoice_ref: str,
+        provider_invoice_id: str | None = None,
+        payment_address: str | None = None,
+        checkout_url: str | None = None,
+        amount_crypto: str | None = None,
+    ) -> dict[str, Any]:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE crypto_invoices SET provider_invoice_id = COALESCE(?, provider_invoice_id), "
+                "payment_address = COALESCE(?, payment_address), checkout_url = COALESCE(?, checkout_url), "
+                "amount_crypto = COALESCE(?, amount_crypto), updated_at = ? WHERE invoice_ref = ?",
+                (provider_invoice_id, payment_address, checkout_url, amount_crypto, now, invoice_ref),
+            )
+            if cur.rowcount == 0:
+                raise not_found("invoice not found")
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ?", (invoice_ref,)
+            ).fetchone()
+        return self._map_crypto_invoice_row(row)
+
+    def list_crypto_invoices_for_user(self, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [self._map_crypto_invoice_row(r) for r in rows]
+
+    def get_crypto_invoice_for_user(self, user_id: int, invoice_ref: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ? AND user_id = ?",
+                (invoice_ref.strip(), user_id),
+            ).fetchone()
+        if row is None:
+            raise not_found("invoice not found")
+        return self._map_crypto_invoice_row(row)
+
+    def list_crypto_invoices_admin(self, limit: int = 200) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 1000))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT i.*, u.email AS user_email FROM crypto_invoices i "
+                "JOIN users u ON u.id = i.user_id ORDER BY i.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._map_crypto_invoice_row(r) for r in rows]
+
+    def submit_crypto_tx_hash(self, user_id: int, invoice_ref: str, tx_hash: str) -> dict[str, Any]:
+        clean = tx_hash.strip()
+        if not clean or len(clean) < 8 or len(clean) > 160 or not all(c.isalnum() or c in ":_-" for c in clean):
+            raise validation("invalid transaction hash")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ? AND user_id = ?",
+                (invoice_ref.strip(), user_id),
+            ).fetchone()
+            if row is None:
+                raise not_found("invoice not found")
+            if row["status"] in ("paid", "canceled", "expired"):
+                raise validation(f"invoice is {row['status']} and cannot accept a transaction hash")
+            conn.execute(
+                "UPDATE crypto_invoices SET tx_hash = ?, status = 'confirming', updated_at = ? "
+                "WHERE id = ?",
+                (clean, now, row["id"]),
+            )
+            row = conn.execute("SELECT * FROM crypto_invoices WHERE id = ?", (row["id"],)).fetchone()
+        return self._map_crypto_invoice_row(row)
+
+    def mark_crypto_invoice_paid(
+        self,
+        invoice_ref: str,
+        provider_payment_id: str | None = None,
+        tx_hash: str | None = None,
+        amount_crypto: str | None = None,
+        confirmations: int | None = None,
+        actor_admin_id: int | None = None,
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        """Marks an invoice paid and credits the user's wallet exactly once (ledger invariant).
+
+        Idempotent via `ledger_entries.idempotency_key = 'crypto_invoice:<ref>'`: duplicate
+        webhooks return the paid invoice without double-crediting.
+        """
+        now = unix_now()
+        ref = invoice_ref.strip()
+        with self.db.connect() as conn, transaction(conn):
+            inv = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ?", (ref,)
+            ).fetchone()
+            if inv is None:
+                raise not_found("invoice not found")
+            if inv["status"] == "canceled" and actor_admin_id is None:
+                raise validation("invoice is canceled")
+            idem = f"crypto_invoice:{ref}"
+            ledger = conn.execute(
+                "SELECT id FROM ledger_entries WHERE idempotency_key = ?", (idem,)
+            ).fetchone()
+            if ledger is None:
+                w = conn.execute(
+                    "SELECT available_nano, reserved_nano, lifetime_topped_up_nano, "
+                    "lifetime_spent_nano FROM wallets WHERE user_id = ?",
+                    (inv["user_id"],),
+                ).fetchone()
+                if w is None:
+                    raise not_found("wallet not found")
+                amount = int(inv["amount_nano"])
+                new_avail = int(w["available_nano"]) + amount
+                if new_avail > I64_MAX:
+                    raise validation("wallet overflow")
+                new_topped = int(w["lifetime_topped_up_nano"]) + amount
+                balance_after = new_avail + int(w["reserved_nano"])
+                conn.execute(
+                    "UPDATE wallets SET available_nano = ?, lifetime_topped_up_nano = ?, updated_at = ? "
+                    "WHERE user_id = ?",
+                    (new_avail, new_topped, now, inv["user_id"]),
+                )
+                cur = conn.execute(
+                    "INSERT INTO ledger_entries (user_id, kind, amount_nano, balance_after_nano, "
+                    "topup_id, idempotency_key, description, admin_id, created_at) "
+                    "VALUES (?, 'topup', ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        inv["user_id"], amount, balance_after, ref, idem,
+                        f"Crypto payment {ref} ({inv['crypto_currency']})",
+                        actor_admin_id, now,
+                    ),
+                )
+                ledger_id = cur.lastrowid
+            else:
+                ledger_id = ledger["id"]
+            conn.execute(
+                "UPDATE crypto_invoices SET status = 'paid', paid_at = COALESCE(paid_at, ?), "
+                "updated_at = ?, ledger_entry_id = ?, "
+                "provider_invoice_id = COALESCE(?, provider_invoice_id), "
+                "tx_hash = COALESCE(?, tx_hash), "
+                "amount_crypto = COALESCE(?, amount_crypto), "
+                "confirmations = CASE WHEN ? IS NOT NULL THEN MAX(confirmations, ?) ELSE confirmations END "
+                "WHERE id = ?",
+                (
+                    now, now, ledger_id, provider_payment_id, tx_hash, amount_crypto,
+                    confirmations, confirmations if confirmations is not None else 0, inv["id"],
+                ),
+            )
+            if actor_admin_id is not None:
+                self._insert_audit_tx(
+                    conn, actor_admin_id, "crypto.invoice_paid", "crypto_invoice", ref,
+                    _json_compact({"user_id": inv["user_id"], "amount_nano": inv["amount_nano"]}),
+                    ip, now,
+                )
+            row = conn.execute("SELECT * FROM crypto_invoices WHERE id = ?", (inv["id"],)).fetchone()
+        return self._map_crypto_invoice_row(row)
+
+    def set_crypto_invoice_status(
+        self,
+        invoice_ref: str,
+        status: str,
+        actor_admin_id: int | None = None,
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in ("pending", "confirming", "expired", "failed", "canceled"):
+            raise validation("invalid invoice status")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ?", (invoice_ref.strip(),)
+            ).fetchone()
+            if row is None:
+                raise not_found("invoice not found")
+            if row["status"] == "paid":
+                raise validation("paid invoices cannot change status")
+            conn.execute(
+                "UPDATE crypto_invoices SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, row["id"]),
+            )
+            if actor_admin_id is not None:
+                self._insert_audit_tx(
+                    conn, actor_admin_id, "crypto.invoice_status", "crypto_invoice",
+                    row["invoice_ref"], _json_compact({"status": status}), ip, now,
+                )
+            row = conn.execute("SELECT * FROM crypto_invoices WHERE id = ?", (row["id"],)).fetchone()
+        return self._map_crypto_invoice_row(row)
+
+    def record_crypto_webhook_event(
+        self, provider: str, event_id: str | None, invoice_ref: str | None, payload: str
+    ) -> None:
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "INSERT INTO crypto_webhook_events (provider, event_id, invoice_ref, payload, received_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (provider, event_id, invoice_ref, payload, unix_now()),
+            )
+
+    def list_user_transactions(self, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, amount_nano, balance_after_nano, description, topup_id, created_at "
+                "FROM ledger_entries WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "kind": r["kind"],
+                "amount_nano": int(r["amount_nano"]),
+                "balance_after_nano": int(r["balance_after_nano"]),
+                "description": r["description"],
+                "topup_id": r["topup_id"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def list_enabled_public_models_for_landing(
+        self, user_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Builds landing/catalog view from enabled models the viewer may see.
+
+        Anonymously only `public` models are returned. A signed-in user also sees `restricted`
+        models explicitly granted to their user ID via `model_access`.
+        """
         now = unix_now()
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT id, slug, display_name, description, context_length, max_output_tokens "
-                "FROM models WHERE enabled = 1 ORDER BY sort_order ASC, id ASC"
+                "SELECT m.id, m.slug, m.display_name, m.description, m.context_length, m.max_output_tokens "
+                "FROM models m LEFT JOIN model_visibility v ON v.model_id = m.id "
+                "WHERE m.enabled = 1 AND (COALESCE(v.visibility, 'public') = 'public' "
+                "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM model_access ma "
+                "WHERE ma.model_id = m.id AND ma.user_id = ?))) "
+                "ORDER BY m.sort_order ASC, m.id ASC",
+                (user_id, user_id),
             ).fetchall()
             out = []
             for r in rows:

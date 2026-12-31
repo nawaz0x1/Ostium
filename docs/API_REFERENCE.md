@@ -14,7 +14,9 @@ All JSON error responses use `{"error": "..."}` on control-plane routes and Open
 No auth. Returns `{"status":"ok","service":"ostium-gateway","version":"0.2.0-alpha.0","catalog_version":N,"models_enabled":N}`.
 
 ### `GET /v1/models`
-RedPill-style priced public catalog. Public by default; if `settings.public_models_endpoint=false`, requires `Authorization: Bearer sk-ost-...`. Supports `ETag`/`If-None-Match` (304) and `Cache-Control: public, max-age=60`.
+RedPill-style priced public catalog. Public by default; if `settings.public_models_endpoint=false`, requires `Authorization: Bearer sk-ost-...`. Supports `ETag`/`If-None-Match` (304). Anonymous responses use `Cache-Control: public, max-age=60`; requests with an API key are filtered to models that key/user may access (restricted models + key `allowed_model_ids`) and use `Cache-Control: private, max-age=60`.
+
+Restricted/hidden models (`visibility: "restricted"`) appear only for allowlisted users (or maintainer/admin keys) when authenticated. Anonymous callers and non-allowed users never see them; `GET /v1/models/{slug}` and chat calls return `404 model_not_found` to avoid leaking their existence.
 
 ```json
 {
@@ -46,6 +48,8 @@ Single model object same shape; 404 if unknown/disabled.
 
 ### `POST /v1/chat/completions`
 Auth: `Authorization: Bearer sk-ost-...` (or `x-api-key`). Body is OpenAI chat-completions JSON (`model`, `messages`, `stream`, tools/multimodal fields passed through).
+
+Rate limits: effective RPM/TPM/max-concurrent = per-key override → global default (`default_rpm_limit`/`default_tpm_limit`/`default_max_concurrent` from Settings) → unlimited. `settings.rate_limits_enabled=false` disables all three gateway-wide. Spend caps, key model allowlists and restricted-model access still apply. Exceeding a limit returns `429 rate_limit_exceeded`.
 
 Request headers:
 - `X-Ostium-Session` / `X-Session-Id` — optional explicit sticky-cache conversation key.
@@ -102,10 +106,12 @@ The webapp exposes a public/authenticated `/docs` page (alias `/connect`) with c
 ## 3. Control-Plane Webapp (`ostium-web`)
 
 ### Pages
-- `GET /` — public landing + priced catalog + sign in/sign up forms.
-- `GET /app` — user dashboard (redirects `/` if unauthenticated): balance/reserved/spend/tokens, API keys create/revoke, recent usage.
+- `GET /` — public landing + priced catalog + sign in/sign up forms (restricted models shown only to signed-in allowlisted users).
+- `GET /app` — user dashboard (redirects `/` if unauthenticated): balance/reserved/spend/tokens, interactive spend/token usage bar charts with ranges (today, yesterday, week, month, year, last 6 months), API keys (create with optional RPM/TPM/concurrency/spend cap/model allowlist, copy, pause/resume, delete, legacy link/replace), recent usage.
+- `GET /billing` — user billing page: prepaid balance, crypto top-up invoice creation, invoices/receipts, manual tx-hash submission and wallet transactions.
+- `GET /account` — user profile/security page: account details, active sessions, change password form (revokes other sessions) and sign-out-other-devices.
 - `GET /docs` (alias `GET /connect`) — API setup guide with copyable curl/SDK/Claude Code/Codex/OpenCode snippets and model pricing table.
-- `GET /admin` — staff control room (redirects `/` if not staff): all sections from [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md).
+- `GET /admin` — staff control room (redirects `/` if not staff): all sections from [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md), including Payments and global rate limits.
 - `GET /health` — `{"status":"ok","service":"ostium-web","version":"0.2.0-alpha.0"}`.
 - `GET /auth/verify?token=...` — consume email verification token (dev log creates token; SMTP delivery is M3); redirects `/app`.
 
@@ -127,7 +133,7 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 |---|---|
 | `GET /api/me` | `{"user": {...}, "wallet": {available_nano,reserved_nano,lifetime_topped_up_nano,lifetime_spent_nano}}` |
 | `GET /api/keys` | `{"data": [ApiKeyMeta...]}` (prefix/metadata only; never secret) |
-| `POST /api/keys` | `{name?, rpm_limit?, spend_limit_usd?, allowed_models?}` → `201 {"key": meta, "secret": "sk-ost-..."}`; secret is also stored encrypted so the owner can copy it later |
+| `POST /api/keys` | `{name?, rpm_limit?, tpm_limit?, max_concurrent?, spend_limit_usd?, allowed_models?}` → `201 {"key": meta, "secret": "sk-ost-..."}`; secret is also stored encrypted so the owner can copy it later |
 | `POST /api/keys/{id}/reveal` | CSRF-protected owner-only reveal/copy of the decrypted key secret (legacy keys without encrypted storage return 404; revoked keys 403) |
 | `POST /api/keys/{id}/attach-secret` | `{secret}` — link an existing legacy key's raw secret: verifies SHA-256 against `key_hash`, encrypts/stores it so Copy works later; mismatch → 400 |
 | `POST /api/keys/{id}/replace` | create a new copyable key with the same name/limits/allowed models, encrypt it, and pause the old legacy key; returns `{"key": meta, "secret": "sk-ost-..."}` |
@@ -136,6 +142,13 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `DELETE /api/keys/{id}` | soft-revoke own key permanently (legacy API; dashboard uses Pause/Delete) |
 | `POST /api/keys/{id}/delete` | permanently delete own key (removes row + encrypted secret) |
 | `GET /api/usage?limit` | own recent `usage_events` metadata (tokens, charge, cost, margin, latency, affinity) |
+| `GET /api/usage/stats?range=...` | time-series spend/tokens for dashboard charts. `range`: `today`, `yesterday`, `week`, `month`, `year`, `six_months` (aliases `6m`, `last_6_months`, `30d`, `7d`, `12m`). Returns `{range, group, start, end, series:[{start,label,requests,input_tokens,cached_input_tokens,output_tokens,total_tokens,spend_nano}], totals, models}` with zero-filled UTC buckets. |
+| `POST /api/account/password` | `{current_password, new_password}` (CSRF) — verifies current password, hashes new Argon2id password, revokes all other sessions; returns `{"ok":true}` |
+| `POST /api/account/sessions/revoke-others` | CSRF; signs out all other browser sessions, keeps current session; returns `{ok, revoked}` |
+| `GET /api/billing/config` | public crypto config (enabled/provider/accepted currencies/limits; no secrets) |
+| `GET /api/billing/invoices` | own crypto invoices + ledger transactions |
+| `POST /api/billing/invoices` | `{amount_usd, currency}` (CSRF) → `201 {"invoice": ...}`; validates range/currency and creates a manual or NOWPayments hosted invoice |
+| `POST /api/billing/invoices/{ref}/tx` | `{tx_hash}` (CSRF) — attaches a transaction hash for manual verification and sets invoice `confirming` |
 
 ### Admin API (staff session + CSRF; admin-only marked)
 | Method & path | Description |
@@ -153,8 +166,9 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `PUT /admin/api/provider-models/{id}` | update manual costs/limits/enabled |
 | `DELETE /admin/api/provider-models/{id}` | delete if no target references it |
 | `GET /admin/api/models` | public models admin view (auto-markup/fixed overrides/current_sell/price_source/margin warning) |
-| `POST /admin/api/models` | create `{slug, display_name, description?, context_length?, max_output_tokens?, input_per_million?..., auto_markup_enabled?, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?, enabled?, sort_order?}`; slug matching an upstream model ID auto-links target + prices immediately |
-| `PUT /admin/api/models/{id}` | partial metadata/auto-markup/visibility update |
+| `POST /admin/api/models` | create `{slug, display_name, description?, context_length?, max_output_tokens?, input_per_million?..., auto_markup_enabled?, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?, enabled?, sort_order?, visibility?: "public"|"restricted", allowed_user_ids?: [user_id...]}`; slug matching an upstream model ID auto-links target + prices immediately |
+| `PUT /admin/api/models/{id}` | partial metadata/auto-markup/visibility/access update (accepts `visibility` + `allowed_user_ids`) |
+| `POST /admin/api/models/{id}/access` | `{visibility: "public"|"restricted", allowed_user_ids: [int...]}` — restrict/hide a model to specific users; bumps catalog_version and audits. Staff can always access restricted models for testing; other users get 404. |
 | `POST /admin/api/models/{id}/auto-markup` | `{auto_markup_enabled, percentage_markup_enabled?, fixed_markup_enabled?, markup_percent?, fixed_*_per_million?, auto_price_basis?}` → immediate reprice report. API `markup_percent` is standard percent (`20` = +20%, `0.2` = +0.20%); the admin UI additionally auto-converts bare fractions `< 1` like `0.2` to 20% and shows a live preview. |
 | `POST /admin/api/models/{id}/price` | manual sell rates `{input_per_million, output_per_million, cached_input_per_million?, cache_write_per_million?, disable_auto_markup?}` |
 | `DELETE /admin/api/models/{id}` / `POST .../enable` | hide/publish model |
@@ -169,12 +183,18 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `POST /admin/api/users/{id}/status` | `{status, reason}` (maintainer cannot modify admin) |
 | `POST /admin/api/users/{id}/email` | `{email}` (marks unverified, invalidates sessions) |
 | `GET/POST /admin/api/users/{id}/notes` | list/add internal notes |
-| `POST /admin/api/users/{id}/keys` | create key for user `{name?, rpm_limit?, spend_limit_usd?, allowed_models?}` → `{"key","secret"}` |
+| `POST /admin/api/users/{id}/keys` | create key for user `{name?, rpm_limit?, tpm_limit?, max_concurrent?, spend_limit_usd?, allowed_models?}` → `{"key","secret"}` |
 | `GET /admin/api/keys` | all API keys across users + limits/spend |
 | `PUT /admin/api/keys/{id}` | update `{name?, enabled?, expires_at?, rpm_limit?, tpm_limit?, max_concurrent?, spend_limit_usd?, allowed_models?}` |
 | `DELETE /admin/api/keys/{id}` | revoke key |
 | `GET /admin/api/settings` | all settings + derived `default_markup_percent` and `default_fixed_*_per_million` |
-| `POST /admin/api/settings` **(admin)** | update settings incl. `auto_price_sync_enabled`, `auto_price_sync_mode` (`interval`/`daily`), `auto_price_sync_time` (`HH:MM` UTC), `auto_price_sync_interval_sec`, `percentage_markup_enabled`, `fixed_markup_enabled`, defaults, affinity, shadow billing, signup, min floor, trial credit; markup changes trigger reprice |
+| `POST /admin/api/settings` **(admin)** | update settings incl. `auto_price_sync_enabled`, `auto_price_sync_mode` (`interval`/`daily`), `auto_price_sync_time` (`HH:MM` UTC), `auto_price_sync_interval_sec`, `percentage_markup_enabled`, `fixed_markup_enabled`, defaults, **`rate_limits_enabled`, `default_rpm_limit`, `default_tpm_limit`, `default_max_concurrent`**, affinity, shadow billing, signup, min floor, trial credit; markup changes trigger reprice |
+| `GET /admin/api/crypto/settings` | crypto payment config (secrets masked as `has_api_key`/`has_webhook_secret`; encrypted blobs never returned) |
+| `POST /admin/api/crypto/settings` **(admin)** | update crypto config `{enabled?, provider?: manual\|nowpayments, payout_address?, accepted_currencies?, api_base_url?, public_base_url?, min_topup_usd?, max_topup_usd?, invoice_ttl_min?, api_key?, webhook_secret?, clear_api_key?, clear_webhook_secret?}`; secrets encrypted with `OSTIUM_ENCRYPTION_KEY` |
+| `GET /admin/api/crypto/invoices` | all crypto invoices with user email + payment details |
+| `POST /admin/api/crypto/invoices/{ref}/mark-paid` | idempotently mark paid and credit the user's wallet (ledger `topup`, unique idempotency key) |
+| `POST /admin/api/crypto/invoices/{ref}/status` | `{status: pending\|confirming\|expired\|failed\|canceled}` (paid invoices immutable) |
+| `POST /webhooks/crypto/{provider}` | public provider callback endpoint (no session); `nowpayments` verifies `x-nowpayments-sig` HMAC-SHA512 and marks finished/confirmed invoices paid idempotently. Unknown provider → 404, bad signature → 400. |
 | `POST /admin/api/export` | config bundle `ostium.config.v1`; `{include_secrets}` admin-only for provider keys/headers |
 | `POST /admin/api/import` **(admin)** | `{bundle, mode: dry_run|merge|replace_config}` → summary |
 | `GET /admin/api/audit-log` | latest 100 audit rows |

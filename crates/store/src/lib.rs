@@ -18,7 +18,7 @@
 pub mod crypto;
 pub mod models;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -843,7 +843,8 @@ impl OstiumStore {
         let row = sqlx::query(
             "SELECT k.id, k.user_id, k.enabled, k.revoked_at, k.expires_at,
                     k.allowed_model_ids, k.rpm_limit, k.tpm_limit, k.max_concurrent,
-                    k.spend_limit_nano, k.spent_nano, u.status AS user_status
+                    k.spend_limit_nano, k.spent_nano, u.status AS user_status,
+                    u.role AS user_role
              FROM api_keys k
              JOIN users u ON u.id = k.user_id
              WHERE k.key_hash = ?",
@@ -857,6 +858,7 @@ impl OstiumStore {
         let revoked_at: Option<i64> = row.get("revoked_at");
         let expires_at: Option<i64> = row.get("expires_at");
         let user_status: String = row.get("user_status");
+        let user_role: String = row.get("user_role");
 
         if revoked_at.is_some() {
             return Err(StoreError::Unauthorized("API key has been revoked".into()));
@@ -879,6 +881,7 @@ impl OstiumStore {
         Ok(AuthenticatedApiKey {
             key_id: row.get("id"),
             user_id: row.get("user_id"),
+            is_staff: matches!(user_role.as_str(), "maintainer" | "admin"),
             allowed_models: allowed_raw.and_then(|s| serde_json::from_str(&s).ok()),
             rpm_limit: row.get("rpm_limit"),
             tpm_limit: row.get("tpm_limit"),
@@ -2054,18 +2057,34 @@ impl OstiumStore {
                 cache_write_nano: parse_i64("default_fixed_cache_write_nano", 0).max(0),
             },
             min_output_floor: parse_i64("min_output_floor", 16).max(1) as u64,
+            rate_limits_enabled: parse_bool("rate_limits_enabled", true),
+            default_rpm_limit: {
+                let v = parse_i64("default_rpm_limit", 0);
+                (v > 0).then_some(v)
+            },
+            default_tpm_limit: {
+                let v = parse_i64("default_tpm_limit", 0);
+                (v > 0).then_some(v)
+            },
+            default_max_concurrent: {
+                let v = parse_i64("default_max_concurrent", 0);
+                (v > 0).then_some(v)
+            },
         };
 
         let now = unix_now();
         let model_rows = sqlx::query(
-            "SELECT id, slug, display_name, description, context_length, max_output_tokens,
-                    capabilities, deprecation_date, created_at
-             FROM models WHERE enabled = 1 ORDER BY sort_order ASC, id ASC",
+            "SELECT m.id, m.slug, m.display_name, m.description, m.context_length,
+                    m.max_output_tokens, m.capabilities, m.deprecation_date, m.created_at,
+                    COALESCE(v.visibility, 'public') AS visibility
+             FROM models m LEFT JOIN model_visibility v ON v.model_id = m.id
+             WHERE m.enabled = 1 ORDER BY m.sort_order ASC, m.id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
 
         let mut models_by_slug = HashMap::with_capacity(model_rows.len());
+        let mut ordered_models = Vec::with_capacity(model_rows.len());
         let mut public_objects = Vec::with_capacity(model_rows.len());
 
         for mr in model_rows {
@@ -2078,6 +2097,18 @@ impl OstiumStore {
             let caps_raw: String = mr.get("capabilities");
             let dep_ts: Option<i64> = mr.get("deprecation_date");
             let created_at: i64 = mr.get("created_at");
+            let visibility: String = mr.get("visibility");
+            let visibility = if visibility == "restricted" {
+                "restricted".to_string()
+            } else {
+                "public".to_string()
+            };
+            let access_rows = sqlx::query("SELECT user_id FROM model_access WHERE model_id = ?")
+                .bind(model_id)
+                .fetch_all(&self.pool)
+                .await?;
+            let allowed_user_ids: HashSet<i64> =
+                access_rows.into_iter().map(|r| r.get("user_id")).collect();
 
             let price_row = sqlx::query(
                 "SELECT input_nano, output_nano, cached_input_nano, cache_write_nano
@@ -2163,7 +2194,9 @@ impl OstiumStore {
                 deprecation_iso,
                 &sell_rates,
             );
-            public_objects.push(public_object.clone());
+            if visibility == "public" {
+                public_objects.push(public_object.clone());
+            }
 
             let runtime = Arc::new(CatalogModelRuntime {
                 id: model_id,
@@ -2173,7 +2206,10 @@ impl OstiumStore {
                 sell_rates,
                 public_object,
                 targets,
+                visibility,
+                allowed_user_ids,
             });
+            ordered_models.push(runtime.clone());
             models_by_slug.insert(slug, runtime);
         }
 
@@ -2186,6 +2222,7 @@ impl OstiumStore {
         Ok(Arc::new(CatalogSnapshot {
             settings,
             models_by_slug,
+            ordered_models,
             public_list,
             public_list_json,
             public_etag,

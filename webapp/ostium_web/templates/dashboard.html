@@ -18,13 +18,22 @@
     </p>
   </div>
   <div class="row-actions">
+    <a class="btn" href="/billing">Add Credits / Billing</a>
+    <a class="btn btn-ghost" href="/account">Account &amp; Security</a>
     <a class="btn btn-ghost" href="/">View Catalog</a>
     {% if user.role in ['admin', 'maintainer'] %}
       <a class="btn btn-dark" href="/admin">Admin Console</a>
     {% endif %}
-    <button class="btn btn-dark" type="button" onclick="logout()">Sign Out</button>
   </div>
 </div>
+
+<nav class="section-links" aria-label="Dashboard sections">
+  <a href="#usage-chart">Usage &amp; Spend</a>
+  <a href="#api-keys">API Keys</a>
+  <a href="#recent-requests">Recent Requests</a>
+  <a href="/billing">Billing</a>
+  <a href="/account">Account</a>
+</nav>
 
 <div class="grid stats">
   <div class="card stat-card">
@@ -44,10 +53,47 @@
   </div>
   <div class="card stat-card">
     <div class="stat-label">Total Requests / Tokens</div>
-    <div class="stat-value">{{ usage|length }}</div>
-    <div class="stat-sub">{{ totals.tokens }} tokens · {{ totals.cached }} cached input</div>
+    <div class="stat-value">{{ usage_totals.requests if usage_totals is defined else usage|length }}</div>
+    <div class="stat-sub">{{ usage_totals.total_tokens if usage_totals is defined else totals.tokens }} tokens · {{ usage_totals.cached_input_tokens if usage_totals is defined else totals.cached }} cached input</div>
   </div>
 </div>
+
+<section class="card section-anchor" id="usage-chart" aria-labelledby="usage-chart-heading">
+  <div class="card-head">
+    <div>
+      <h2 id="usage-chart-heading">Usage &amp; Spend</h2>
+      <p class="card-sub">Your request spend and token usage over time (UTC buckets). Switch between spend and tokens, and choose today, yesterday, week, month, year or last 6 months.</p>
+    </div>
+    <span class="badge badge-manual" id="chartRangeBadge">Last 7 days</span>
+  </div>
+  <div class="chart-toolbar">
+    <div class="segmented" role="group" aria-label="Chart metric">
+      <button class="seg-btn active" type="button" data-metric="spend" onclick="setChartMetric('spend')">Spend</button>
+      <button class="seg-btn" type="button" data-metric="tokens" onclick="setChartMetric('tokens')">Tokens</button>
+    </div>
+    <select id="usageRange" class="range-select" aria-label="Usage date range" onchange="loadUsageChart()">
+      <option value="today">Today</option>
+      <option value="yesterday">Yesterday</option>
+      <option value="week" selected>Week (last 7 days)</option>
+      <option value="month">Month (last 30 days)</option>
+      <option value="year">Year (last 12 months)</option>
+      <option value="six_months">Last 6 months</option>
+    </select>
+    <a class="btn btn-sm btn-ghost" href="/billing">Billing &amp; invoices →</a>
+  </div>
+  <div class="chart-card-inner">
+    <div class="chart-topline">
+      <div>
+        <div class="chart-total" id="chartTotal">—</div>
+        <div class="chart-total-label" id="chartTotalLabel">Loading usage…</div>
+      </div>
+      <div class="chart-bucket-sub" id="chartBucketSub">UTC</div>
+    </div>
+    <div class="chart-svg-wrap" id="chartWrap" aria-live="polite"></div>
+    <div class="chart-legend" id="chartLegend"></div>
+    <div class="chart-models" id="chartModels"></div>
+  </div>
+</section>
 
 <section class="card section-anchor" id="api-keys" aria-labelledby="keys-heading">
   <div class="card-head">
@@ -78,6 +124,14 @@
     <div class="field">
       <label for="keyRpm">RPM limit (optional)</label>
       <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+    </div>
+    <div class="field">
+      <label for="keyTpm">TPM limit (optional)</label>
+      <input id="keyTpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+    </div>
+    <div class="field">
+      <label for="keyConcurrency">Max concurrent (optional)</label>
+      <input id="keyConcurrency" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
     </div>
     <div class="field">
       <label for="keySpendLimit">Spend limit USD (optional)</label>
@@ -114,7 +168,16 @@
       <tbody>
         {% for k in keys %}
           <tr>
-            <td><strong>{{ k.name }}</strong></td>
+            <td><strong>{{ k.name }}</strong>
+              {% if k.rpm_limit or k.tpm_limit or k.max_concurrent or k.allowed_models %}
+                <div class="stat-sub">
+                  {% if k.rpm_limit %}RPM {{ k.rpm_limit }}{% endif %}
+                  {% if k.tpm_limit %} · TPM {{ k.tpm_limit }}{% endif %}
+                  {% if k.max_concurrent %} · concurrency {{ k.max_concurrent }}{% endif %}
+                  {% if k.allowed_models %} · models: {{ k.allowed_models|join(', ') }}{% endif %}
+                </div>
+              {% endif %}
+            </td>
             <td><code>{{ k.key_prefix }}••••</code></td>
             <td>
               {% if k.revoked_at %}
@@ -222,6 +285,166 @@
 
 {% block scripts %}
 <script>
+let usageChartData = null;
+let usageChartMetric = 'spend';
+
+function fmtUsdFromNano(nano) {
+  const n = Number(nano || 0);
+  const abs = Math.abs(n);
+  const whole = Math.floor(abs / 1e9);
+  const frac = abs % 1e9;
+  let s = String(whole);
+  if (frac !== 0) s += '.' + String(frac).padStart(9, '0').replace(/0+$/, '');
+  return (n < 0 ? '-' : '') + '$' + s;
+}
+function compactNumber(value) {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n)) return '0';
+  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2).replace(/\.0+$/, '') + 'B';
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2).replace(/\.0+$/, '') + 'M';
+  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0+$/, '') + 'K';
+  return String(Math.round(n));
+}
+function escapeSvgText(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+const RANGE_LABELS = {
+  today: 'Today (hourly)', yesterday: 'Yesterday (hourly)', week: 'Last 7 days (daily)',
+  month: 'Last 30 days (daily)', year: 'Last 12 months (monthly)', six_months: 'Last 6 months (monthly)'
+};
+function setChartMetric(metric) {
+  usageChartMetric = metric === 'tokens' ? 'tokens' : 'spend';
+  document.querySelectorAll('.seg-btn[data-metric]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.metric === usageChartMetric);
+  });
+  if (usageChartData) renderUsageChart();
+}
+async function loadUsageChart() {
+  const sel = document.getElementById('usageRange');
+  const range = sel ? sel.value : 'week';
+  const wrap = document.getElementById('chartWrap');
+  if (wrap) wrap.innerHTML = '<div class="empty">Loading usage…</div>';
+  try {
+    const res = await fetch('/api/usage/stats?range=' + encodeURIComponent(range), { credentials: 'same-origin' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    usageChartData = data;
+    renderUsageChart();
+  } catch (err) {
+    if (wrap) wrap.innerHTML = '<div class="empty">Could not load usage: ' + escapeSvgText(err.message || 'error') + '</div>';
+  }
+}
+function renderUsageChart() {
+  if (!usageChartData) return;
+  const data = usageChartData;
+  const series = data.series || [];
+  const metric = usageChartMetric;
+  const totals = data.totals || {};
+  const badge = document.getElementById('chartRangeBadge');
+  if (badge) badge.textContent = RANGE_LABELS[data.range] || data.range;
+  const totalEl = document.getElementById('chartTotal');
+  const labelEl = document.getElementById('chartTotalLabel');
+  const bucketEl = document.getElementById('chartBucketSub');
+  const legendEl = document.getElementById('chartLegend');
+  const modelsEl = document.getElementById('chartModels');
+  if (bucketEl) bucketEl.textContent = (data.group === 'hour' ? 'Hourly' : data.group === 'month' ? 'Monthly' : 'Daily') + ' · UTC · ' + (totals.requests || 0) + ' requests';
+
+  if (metric === 'spend') {
+    if (totalEl) totalEl.textContent = fmtUsdFromNano(totals.spend_nano || 0);
+    if (labelEl) labelEl.textContent = 'Total spend · ' + (totals.requests || 0) + ' requests · ' + compactNumber(totals.total_tokens || 0) + ' tokens';
+    if (legendEl) legendEl.innerHTML = '<span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>Spend <strong>' + fmtUsdFromNano(totals.spend_nano || 0) + '</strong></span>';
+  } else {
+    if (totalEl) totalEl.textContent = compactNumber(totals.total_tokens || 0);
+    if (labelEl) labelEl.textContent = 'Total tokens · ' + (totals.requests || 0) + ' requests';
+    const sum = (totals.input_tokens || 0) + (totals.cached_input_tokens || 0) + (totals.output_tokens || 0);
+    const pct = function (v) { return sum > 0 ? ' (' + Math.round((v / sum) * 100) + '%)' : ''; };
+    if (legendEl) {
+      legendEl.innerHTML =
+        '<span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>Input <strong>' + compactNumber(totals.input_tokens || 0) + pct(totals.input_tokens || 0) + '</strong></span>' +
+        '<span class="legend-item"><span class="legend-dot" style="background:#8d7b5e"></span>Cache hit <strong>' + compactNumber(totals.cached_input_tokens || 0) + pct(totals.cached_input_tokens || 0) + '</strong></span>' +
+        '<span class="legend-item"><span class="legend-dot" style="background:var(--ink)"></span>Output <strong>' + compactNumber(totals.output_tokens || 0) + pct(totals.output_tokens || 0) + '</strong></span>';
+    }
+  }
+  if (modelsEl) {
+    const models = (data.models || []).slice(0, 6);
+    modelsEl.innerHTML = models.length
+      ? '<span>By model:</span>' + models.map(function (m) {
+          return '<span><code>' + escapeSvgText(m.model_slug) + '</code> ' + fmtUsdFromNano(m.spend_nano) + ' · ' + compactNumber(m.total_tokens) + ' tok</span>';
+        }).join('')
+      : '';
+  }
+
+  const wrap = document.getElementById('chartWrap');
+  if (!wrap) return;
+  if (!series.length) { wrap.innerHTML = '<div class="empty">No usage in this range.</div>'; return; }
+
+  const W = 900, H = 270, padL = 62, padR = 14, padT = 14, padB = 32;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const values = series.map(function (p) {
+    if (metric === 'spend') return Number(p.spend_nano || 0);
+    return Number((p.input_tokens || 0) + (p.cached_input_tokens || 0) + (p.output_tokens || 0));
+  });
+  let maxVal = Math.max.apply(null, values.concat([0]));
+  if (maxVal <= 0) maxVal = 1;
+  const niceMax = maxVal;
+  const n = series.length;
+  const slot = plotW / n;
+  const barW = Math.max(2, Math.min(26, slot * 0.62));
+  let svg = '<svg class="bar-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Usage bar chart">';
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (plotH * i) / 4;
+    const val = niceMax * (4 - i) / 4;
+    svg += '<line class="gridline" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '"/>';
+    let lbl;
+    if (metric === 'spend') {
+      const usd = Number(val / 1e9);
+      if (usd <= 0) lbl = '$0';
+      else if (usd >= 1) lbl = '$' + usd.toFixed(2).replace(/\.?0+$/, '');
+      else if (usd >= 0.000001) lbl = '$' + usd.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+      else lbl = '$' + usd.toExponential(1);
+    } else {
+      lbl = compactNumber(val);
+    }
+    svg += '<text class="axis-label" x="' + (padL - 8) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end">' + escapeSvgText(lbl) + '</text>';
+  }
+  const labelStep = Math.max(1, Math.ceil(n / 8));
+  for (let i = 0; i < n; i++) {
+    const p = series[i];
+    const x = padL + slot * i + (slot - barW) / 2;
+    const totalVal = values[i];
+    const barH = Math.max(0, (totalVal / niceMax) * plotH);
+    const yTop = padT + plotH - barH;
+    const tooltip = p.label + ' UTC · $' + (Number(p.spend_nano || 0) / 1e9).toFixed(4) + ' · ' + Number(p.total_tokens || 0).toLocaleString() + ' tokens · ' + p.requests + ' req';
+    if (metric === 'spend') {
+      if (barH > 0) svg += '<g><title>' + escapeSvgText(tooltip) + '</title><rect class="bar-rect bar-spend" x="' + x.toFixed(1) + '" y="' + yTop.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + barH.toFixed(1) + '" rx="2"/></g>';
+      else svg += '<g><title>' + escapeSvgText(tooltip) + '</title><rect x="' + x.toFixed(1) + '" y="' + (padT + plotH - 1).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="1" fill="#39332b"/></g>';
+    } else {
+      const inp = Number(p.input_tokens || 0), cache = Number(p.cached_input_tokens || 0), out = Number(p.output_tokens || 0);
+      const sum = inp + cache + out;
+      let baseY = padT + plotH;
+      svg += '<g><title>' + escapeSvgText(tooltip) + '</title>';
+      const segs = [['bar-input', inp], ['bar-cache', cache], ['bar-output', out]];
+      segs.forEach(function (pair) {
+        if (sum <= 0 || pair[1] <= 0) return;
+        const h = (pair[1] / sum) * barH;
+        baseY -= h;
+        svg += '<rect class="bar-rect ' + pair[0] + '" x="' + x.toFixed(1) + '" y="' + baseY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(0.6, h).toFixed(1) + '" rx="1"/>';
+      });
+      svg += '</g>';
+    }
+    if (i % labelStep === 0 || i === n - 1) {
+      svg += '<text class="axis-label" x="' + (padL + slot * i + slot / 2).toFixed(1) + '" y="' + (H - 9) + '" text-anchor="middle">' + escapeSvgText(p.label) + '</text>';
+    }
+  }
+  if (maxVal <= 1 && values.every(function (v) { return v === 0; })) {
+    svg += '<text class="chart-empty" x="' + (padL + plotW / 2) + '" y="' + (padT + plotH / 2) + '" text-anchor="middle">No usage in this range yet</text>';
+  }
+  svg += '</svg>';
+  wrap.innerHTML = svg;
+}
+document.addEventListener('DOMContentLoaded', function () { loadUsageChart(); });
+
 let newKeySecret = '';
 
 function extractCreatedSecret(data) {
@@ -237,10 +460,14 @@ function extractCreatedSecret(data) {
 async function createKey() {
   const nameEl = document.getElementById('keyName');
   const rpmEl = document.getElementById('keyRpm');
+  const tpmEl = document.getElementById('keyTpm');
+  const concEl = document.getElementById('keyConcurrency');
   const spendEl = document.getElementById('keySpendLimit');
   const modelsEl = document.getElementById('keyModels');
   const name = (nameEl.value || '').trim() || 'Default Key';
   const rpmRaw = (rpmEl.value || '').trim();
+  const tpmRaw = (tpmEl.value || '').trim();
+  const concRaw = (concEl.value || '').trim();
   const spendRaw = (spendEl.value || '').trim();
   const allowed = (modelsEl.value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 
@@ -249,6 +476,16 @@ async function createKey() {
     const rpm = parseInt(rpmRaw, 10);
     if (isNaN(rpm) || rpm <= 0) { alert('RPM limit must be a positive whole number.'); return; }
     payload.rpm_limit = rpm;
+  }
+  if (tpmRaw) {
+    const tpm = parseInt(tpmRaw, 10);
+    if (isNaN(tpm) || tpm <= 0) { alert('TPM limit must be a positive whole number.'); return; }
+    payload.tpm_limit = tpm;
+  }
+  if (concRaw) {
+    const conc = parseInt(concRaw, 10);
+    if (isNaN(conc) || conc <= 0) { alert('Max concurrent must be a positive whole number.'); return; }
+    payload.max_concurrent = conc;
   }
   if (spendRaw) payload.spend_limit_usd = spendRaw;
   if (allowed.length) payload.allowed_models = allowed;
@@ -269,6 +506,8 @@ async function createKey() {
   box.hidden = false;
   nameEl.value = '';
   rpmEl.value = '';
+  tpmEl.value = '';
+  concEl.value = '';
   spendEl.value = '';
   modelsEl.value = '';
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });

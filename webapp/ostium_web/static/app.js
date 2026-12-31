@@ -97,3 +97,31 @@ async function copyText(text) {
   document.body.removeChild(ta);
   return ok;
 }
+
+
+/* ── Light / dark theme toggle ─────────────────────────────────────────────
+ * Default is the dark charcoal theme; "white mode" adds data-theme="light" on <html>.
+ * Preference persists in localStorage so it follows the user across pages. */
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
+function updateThemeToggle() {
+  const btn = document.getElementById('themeToggle');
+  const label = document.getElementById('themeToggleLabel');
+  const theme = currentTheme();
+  if (label) label.textContent = theme === 'light' ? '☀ Light' : '☾ Dark';
+  if (btn) {
+    btn.setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
+    btn.title = theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode';
+  }
+}
+function applyTheme(theme) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('ostium-theme', next); } catch (e) { /* storage disabled */ }
+  updateThemeToggle();
+}
+function toggleTheme() {
+  applyTheme(currentTheme() === 'light' ? 'dark' : 'light');
+}
+document.addEventListener('DOMContentLoaded', updateThemeToggle);

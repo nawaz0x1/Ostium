@@ -1,6 +1,6 @@
 //! Store domain records, catalog runtime snapshots, and price-sync reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ostium_core::catalog::{PublicModelObject, PublicModelsListResponse};
@@ -81,6 +81,8 @@ pub struct ApiKeyMeta {
 pub struct AuthenticatedApiKey {
     pub key_id: i64,
     pub user_id: i64,
+    /// True for maintainer/admin accounts; staff may access restricted models for testing.
+    pub is_staff: bool,
     pub allowed_models: Option<Vec<String>>,
     pub rpm_limit: Option<i64>,
     pub tpm_limit: Option<i64>,
@@ -246,6 +248,10 @@ pub struct CatalogModelRuntime {
     pub sell_rates: TokenRates,
     pub public_object: PublicModelObject,
     pub targets: Vec<CatalogTargetRuntime>,
+    /// `"public"` or `"restricted"` (visible only to allowlisted users / staff).
+    pub visibility: String,
+    /// User IDs explicitly allowed to call this model when restricted.
+    pub allowed_user_ids: HashSet<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,12 +270,20 @@ pub struct RuntimeSettings {
     pub default_markup_bps: i64,
     pub default_fixed_nano: TokenRates,
     pub min_output_floor: u64,
+    /// Global kill-switch for per-key/default RPM/TPM/concurrency enforcement.
+    pub rate_limits_enabled: bool,
+    /// Gateway-wide defaults applied when a key's own limit is NULL/0.
+    pub default_rpm_limit: Option<i64>,
+    pub default_tpm_limit: Option<i64>,
+    pub default_max_concurrent: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CatalogSnapshot {
     pub settings: RuntimeSettings,
     pub models_by_slug: HashMap<String, Arc<CatalogModelRuntime>>,
+    /// Models in catalog display order (public + restricted) for authenticated filtering.
+    pub ordered_models: Vec<Arc<CatalogModelRuntime>>,
     pub public_list: PublicModelsListResponse,
     pub public_list_json: String,
     pub public_etag: String,

@@ -8,7 +8,7 @@
 
 Open **`http://127.0.0.1:3001/admin`** (or `https://app.<domain>/admin`) and sign in as an `admin` or `maintainer`. The control room has left-hand tabs:
 
-`Overview · Providers · Upstream Models · Public Models · Load Balancing · Users · API Keys · Settings & Pricing · Import / Export · Audit Log`
+`Overview · Providers · Upstream Models · Public Models · Load Balancing · Users · API Keys · Settings & Pricing · Payments · Import / Export · Audit Log`
 
 Every mutation is CSRF-protected, role-checked server-side, and recorded in `admin_audit_log`.
 
@@ -81,6 +81,15 @@ Multi-target basis:
 
 `$0` missing upstream cost guard: if all active targets report zero input and output, repricing is skipped with a `missing_upstream_cost` warning.
 
+### Restricted / hidden models for specific users
+
+Each public model has an access mode controlled from **Public Models → Access** (or the Edit Model modal) and `POST /admin/api/models/{id}/access`:
+- **Public** — visible in `GET /v1/models`, anonymous landing `/`, `/docs`, and callable by all active users/keys.
+- **Restricted** — hidden from anonymous users and from non-allowed users. Only selected users in the allowlist (plus maintainers/admins for testing) can see it in `GET /v1/models` (when authenticated), in their logged-in landing/docs catalog, and call it through the gateway.
+- The allowlist is a multi-select of existing users (`visibility: "restricted"`, `allowed_user_ids: [1, 2, ...]`). Restricted models return `404 model_not_found` to other callers so their existence is not leaked.
+- A key's own `allowed_model_ids` allowlist still applies on top of user-level access: both must allow the model when the key has an allowlist configured.
+- Changing access bumps `catalog_version` so the Rust gateway hot-reloads its catalog snapshot.
+
 ## 4b. Load Balancing & Sticky Session Routing
 
 Dedicated **Load Balancing** tab shows every public model and its selected upstream providers:
@@ -88,6 +97,13 @@ Dedicated **Load Balancing** tab shows every public model and its selected upstr
 - Each target row shows **Effective Load Share %** (normalized weight among enabled targets), `Edit Weight/Priority`, and `Remove`.
 - Routing uses deterministic **Weighted Rendezvous Hashing** for new conversations; **sticky cache-affinity** then pins each session/conversation to the chosen target until sliding TTL expiry (`affinity_ttl_sec`), using `X-Ostium-Session`/`X-Session-Id`, `prompt_cache_key`/`user`/`metadata.user_id`, or content-prefix fingerprint. Failover before first byte re-binds affinity to the surviving provider. Admins can clear bindings per model (`Clear Session Bindings`).
 - **Persisted Session Bindings** table shows active/total bindings from `routing_affinities`; API: `GET /admin/api/routing/affinity` returns `{total_active, rows}`.
+
+## 4c. Users — self-service password change
+
+Users manage their own profile, active browser sessions and password at **`/account`**:
+- Change password requires the current password + new password (min 8 chars, Argon2id hash); all other browser sessions are revoked while the current session stays signed in.
+- Users can also click **Sign Out Other Devices** without changing their password.
+- Admins never see existing passwords (only Argon2id hashes are stored).
 
 ## 5. Users
 
@@ -117,12 +133,21 @@ Violations return OpenAI-shaped `429`/`403` with `code: rate_limit_exceeded`.
 ## 7. Settings & Pricing (Admin only)
 
 Fields saved via `POST /admin/api/settings`:
+- **Global rate limiting**: `rate_limits_enabled` master switch, `default_rpm_limit`, `default_tpm_limit`, `default_max_concurrent` (0 = unlimited). These defaults apply to keys without their own limit; per-key overrides in **API Keys** always win. Turning the master switch off disables RPM/TPM/concurrency enforcement (spend caps and model access still apply).
 - Auto price sync enabled + **schedule mode**: `interval` (every N seconds, min 60) or `daily` at a chosen **UTC time** (`HH:MM`, e.g. `04:30`); the gateway background worker runs the sync once per UTC day when that time is reached. Changing the time schedules a fresh run for the new time.
 - **Global markup toggles**: `percentage_markup_enabled` (apply % markup to all models) and `fixed_markup_enabled` (apply fixed add-ons to all models). Toggling triggers immediate repricing.
 - Default markup % (default 50) and default fixed add-ons $/1M for input/output/cached/cache-write
 - Signups open/closed, public `/v1/models` without key, shadow billing, cache affinity on/off + TTL, min output token floor, trial credit USD
 
 Saving markup defaults immediately recomputes all auto-markup models that inherit globals. **Sync All Providers & Reprice Now** triggers sync across enabled providers.
+
+## 7b. Payments — Crypto Payment Gateway (Admin settings; staff invoice review)
+
+The **Payments** tab configures crypto top-ups and reviews all invoices:
+- **Gateway provider**: `manual` (configured payout address; user submits a tx hash; admin clicks **Mark Paid & Credit** after verifying the chain) or `nowpayments` (hosted checkout; signed IPN webhook at `POST /webhooks/crypto/nowpayments` automatically marks invoices paid and credits wallets).
+- **Settings**: enabled toggle, accepted currencies (e.g. `USDT,USDC,BTC,ETH`), manual payout address, NOWPayments API base URL, public web base URL (used to build the IPN callback URL), min/max top-up in USD, invoice TTL minutes, API key and IPN/webhook secret. Secrets are encrypted at rest with `OSTIUM_ENCRYPTION_KEY`, never returned by API/UI, and can be cleared with explicit checkboxes.
+- **Invoices table**: every invoice across users with ref, user, amount, asset, provider, status (`pending`/`confirming`/`paid`/`expired`/`failed`/`canceled`), address/tx/checkout, timestamps and actions (mark paid, cancel, expire). Marking paid is **idempotent** via ledger `idempotency_key = crypto_invoice:<ref>` so duplicate webhooks/admin clicks never double-credit.
+- Users create invoices from **`/billing`** and see their invoices, checkout links, payout address/tx submission and wallet transaction history. Balance credits use a normal `topup` ledger entry and preserve `available + reserved == SUM(ledger)`.
 
 ## 8. Import / Export
 
@@ -168,6 +193,8 @@ All mutating requests need the session cookie (`-b cookies.txt`) and `X-CSRF-Tok
 | User credits / set balance | `POST /admin/api/users/{id}/credits` |
 | User role / status / email / notes | `POST /admin/api/users/{id}/role`, `/status`, `/email`, `/notes` |
 | Global API keys / limits | `GET /admin/api/keys`, `PUT /admin/api/keys/{id}`, `DELETE /admin/api/keys/{id}` |
+| Model access (restricted users) | `POST /admin/api/models/{id}/access` |
+| Crypto settings / invoices | `GET/POST /admin/api/crypto/settings`, `GET /admin/api/crypto/invoices`, `POST /admin/api/crypto/invoices/{ref}/mark-paid`, `POST /admin/api/crypto/invoices/{ref}/status` |
 | Settings | `GET/POST /admin/api/settings` |
 | Sticky/routing summary | `GET /admin/api/routing/affinity` |
 | Export / Import config | `POST /admin/api/export`, `POST /admin/api/import` |

@@ -31,13 +31,14 @@ use ostium_core::anthropic::{
     AnthropicSseTranslator, anthropic_to_openai, estimate_anthropic_input_tokens,
     openai_to_anthropic,
 };
+use ostium_core::catalog::{PublicModelsListResponse, compute_models_etag};
 use ostium_core::pricing::{HoldConfig, PricingError, compute_settlement, plan_hold};
 use ostium_core::usage::{
     SseUsageAccumulator, estimate_prompt_tokens_for_hold, extract_openai_response_usage,
 };
 use ostium_store::StoreError;
 use ostium_store::crypto::generate_request_id;
-use ostium_store::models::UsageEventInput;
+use ostium_store::models::{AuthenticatedApiKey, CatalogModelRuntime, UsageEventInput};
 use ostium_store::unix_now;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -204,14 +205,49 @@ async fn handle_health(State(state): State<GatewayState>) -> impl IntoResponse {
         "service": "ostium-gateway",
         "version": env!("CARGO_PKG_VERSION"),
         "catalog_version": snap.settings.catalog_version,
-        "models_enabled": snap.models_by_slug.len(),
+        "models_enabled": snap.public_list.data.len(),
     }))
+}
+
+/// True when the API key's authenticated user may call this model (visibility + staff override).
+fn user_can_access_model(model: &CatalogModelRuntime, auth: &AuthenticatedApiKey) -> bool {
+    model.visibility == "public" || auth.is_staff || model.allowed_user_ids.contains(&auth.user_id)
+}
+
+/// True when the key may see/call the model in the filtered `/v1/models` catalog.
+fn key_can_see_model(model: &CatalogModelRuntime, auth: &AuthenticatedApiKey) -> bool {
+    if let Some(allowed) = &auth.allowed_models
+        && !allowed.iter().any(|m| m == &model.slug)
+    {
+        return false;
+    }
+    user_can_access_model(model, auth)
+}
+
+/// Builds a filtered public catalog object + ETag for an authenticated API key.
+fn authenticated_catalog(
+    snap: &ostium_store::models::CatalogSnapshot,
+    auth: &AuthenticatedApiKey,
+) -> (String, String) {
+    let objects: Vec<_> = snap
+        .ordered_models
+        .iter()
+        .filter(|m| key_can_see_model(m, auth))
+        .map(|m| m.public_object.clone())
+        .collect();
+    let list = PublicModelsListResponse::new(objects);
+    let json =
+        serde_json::to_string(&list).unwrap_or_else(|_| "{\"object\":\"list\",\"data\":[]}".into());
+    let etag = compute_models_etag(snap.settings.catalog_version, json.as_bytes());
+    (json, etag)
 }
 
 /// `GET /v1/models` — RedPill-style priced public catalog (§3.1).
 ///
 /// Works without an API key by default (`settings.public_models_endpoint = true`), honors
 /// `If-None-Match` -> `304 Not Modified`, and never reveals upstream providers, costs, or margins.
+/// With an API key, filters out restricted models the user is not allowed to access and models
+/// excluded by the key's `allowed_model_ids` list.
 async fn handle_list_models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let request_id = generate_request_id();
     let snap = state
@@ -219,40 +255,55 @@ async fn handle_list_models(State(state): State<GatewayState>, headers: HeaderMa
         .await
         .unwrap_or(state.snapshot().await);
 
-    if !snap.settings.public_models_endpoint {
-        let Some(raw_key) = extract_api_key_header(&headers) else {
-            return openai_error_response(
-                StatusCode::UNAUTHORIZED,
-                "authentication_error",
-                "missing_api_key",
-                "API key required in Authorization: Bearer header",
-                Some(&request_id),
-            );
-        };
-        if let Err(e) = state.authenticate_key(raw_key).await {
-            return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id);
+    let auth_key = match extract_api_key_header(&headers) {
+        Some(raw_key) => match state.authenticate_key(raw_key).await {
+            Ok(k) => Some(k),
+            Err(e) => return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id),
+        },
+        None => {
+            if !snap.settings.public_models_endpoint {
+                return openai_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "missing_api_key",
+                    "API key required in Authorization: Bearer header",
+                    Some(&request_id),
+                );
+            }
+            None
         }
-    }
+    };
+
+    let (body, etag, private_cache) = if let Some(auth) = &auth_key {
+        let (json, etag) = authenticated_catalog(&snap, auth);
+        (json, etag, true)
+    } else {
+        (
+            snap.public_list_json.clone(),
+            snap.public_etag.clone(),
+            false,
+        )
+    };
 
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         && inm
             .split(',')
-            .any(|tag| tag.trim() == snap.public_etag || tag.trim() == "*")
+            .any(|tag| tag.trim() == etag || tag.trim() == "*")
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        insert_models_cache_headers(resp.headers_mut(), &snap.public_etag, &request_id);
+        insert_models_cache_headers(resp.headers_mut(), &etag, &request_id, private_cache);
         return resp;
     }
 
     let mut resp = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        snap.public_list_json.clone(),
+        body,
     )
         .into_response();
-    insert_models_cache_headers(resp.headers_mut(), &snap.public_etag, &request_id);
+    insert_models_cache_headers(resp.headers_mut(), &etag, &request_id, private_cache);
     resp
 }
 
@@ -269,20 +320,24 @@ async fn handle_retrieve_model(
         .await
         .unwrap_or(state.snapshot().await);
 
-    if !snap.settings.public_models_endpoint {
-        let Some(raw_key) = extract_api_key_header(&headers) else {
-            return openai_error_response(
-                StatusCode::UNAUTHORIZED,
-                "authentication_error",
-                "missing_api_key",
-                "API key required in Authorization: Bearer header",
-                Some(&request_id),
-            );
-        };
-        if let Err(e) = state.authenticate_key(raw_key).await {
-            return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id);
+    let auth_key = match extract_api_key_header(&headers) {
+        Some(raw_key) => match state.authenticate_key(raw_key).await {
+            Ok(k) => Some(k),
+            Err(e) => return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id),
+        },
+        None => {
+            if !snap.settings.public_models_endpoint {
+                return openai_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "missing_api_key",
+                    "API key required in Authorization: Bearer header",
+                    Some(&request_id),
+                );
+            }
+            None
         }
-    }
+    };
 
     let Some(model) = snap.models_by_slug.get(slug) else {
         return openai_error_response(
@@ -293,29 +348,59 @@ async fn handle_retrieve_model(
             Some(&request_id),
         );
     };
+    let allowed = match &auth_key {
+        Some(auth) => key_can_see_model(model, auth),
+        None => model.visibility == "public",
+    };
+    if !allowed {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            &format!("model '{slug}' does not exist or is disabled"),
+            Some(&request_id),
+        );
+    }
+
+    let private_cache = auth_key.is_some() || model.visibility != "public";
+    let etag = if model.visibility == "public" {
+        snap.public_etag.clone()
+    } else {
+        let bytes = serde_json::to_vec(&model.public_object).unwrap_or_default();
+        compute_models_etag(snap.settings.catalog_version, &bytes)
+    };
 
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        && inm.split(',').any(|tag| tag.trim() == snap.public_etag)
+        && inm.split(',').any(|tag| tag.trim() == etag)
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        insert_models_cache_headers(resp.headers_mut(), &snap.public_etag, &request_id);
+        insert_models_cache_headers(resp.headers_mut(), &etag, &request_id, private_cache);
         return resp;
     }
 
     let mut resp = (StatusCode::OK, axum::Json(&model.public_object)).into_response();
-    insert_models_cache_headers(resp.headers_mut(), &snap.public_etag, &request_id);
+    insert_models_cache_headers(resp.headers_mut(), &etag, &request_id, private_cache);
     resp
 }
 
-fn insert_models_cache_headers(headers: &mut HeaderMap, etag: &str, request_id: &str) {
+fn insert_models_cache_headers(
+    headers: &mut HeaderMap,
+    etag: &str,
+    request_id: &str,
+    private_cache: bool,
+) {
     if let Ok(v) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, v);
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=60"),
+        HeaderValue::from_static(if private_cache {
+            "private, max-age=60"
+        } else {
+            "public, max-age=60"
+        }),
     );
     if let Ok(v) = HeaderValue::from_str(request_id) {
         headers.insert("X-Ostium-Request-Id", v);
@@ -499,12 +584,24 @@ async fn proxy_chat(
         Ok(k) => k,
         Err(e) => return store_auth_err_to_response(format, e, &request_id),
     };
-
-    // 2. Per-key RPM / TPM / concurrency limits (admin-configured on API keys)
-    if !state
-        .check_rpm_limit(auth_key.key_id, auth_key.rpm_limit)
+    let snap = state
+        .refresh_catalog_if_needed()
         .await
-    {
+        .unwrap_or(state.snapshot().await);
+
+    // 2. Per-key RPM / TPM / concurrency limits (key override → global default → unlimited)
+    let (rpm_limit, tpm_limit, max_concurrent) = if snap.settings.rate_limits_enabled {
+        (
+            auth_key.rpm_limit.or(snap.settings.default_rpm_limit),
+            auth_key.tpm_limit.or(snap.settings.default_tpm_limit),
+            auth_key
+                .max_concurrent
+                .or(snap.settings.default_max_concurrent),
+        )
+    } else {
+        (None, None, None)
+    };
+    if !state.check_rpm_limit(auth_key.key_id, rpm_limit).await {
         return api_error_response(
             format,
             StatusCode::TOO_MANY_REQUESTS,
@@ -516,7 +613,7 @@ async fn proxy_chat(
     }
     let prompt_estimate = estimate_prompt_tokens_for_hold(raw_body.len());
     if !state
-        .check_tpm_limit(auth_key.key_id, auth_key.tpm_limit, prompt_estimate as i64)
+        .check_tpm_limit(auth_key.key_id, tpm_limit, prompt_estimate as i64)
         .await
     {
         return api_error_response(
@@ -528,20 +625,19 @@ async fn proxy_chat(
             Some(&request_id),
         );
     }
-    let mut concurrency_guard =
-        match state.acquire_concurrency(auth_key.key_id, auth_key.max_concurrent) {
-            Ok(guard) => guard,
-            Err(_) => {
-                return api_error_response(
-                    format,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limit_error",
-                    "rate_limit_exceeded",
-                    "API key concurrent stream limit exceeded",
-                    Some(&request_id),
-                );
-            }
-        };
+    let mut concurrency_guard = match state.acquire_concurrency(auth_key.key_id, max_concurrent) {
+        Ok(guard) => guard,
+        Err(_) => {
+            return api_error_response(
+                format,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                "API key concurrent stream limit exceeded",
+                Some(&request_id),
+            );
+        }
+    };
 
     // 3. Parse JSON request body
     let mut body_json: Value = match serde_json::from_slice::<Value>(&raw_body) {
@@ -601,12 +697,7 @@ async fn proxy_chat(
         );
     }
 
-    // 5. Look up model in immutable catalog snapshot
-    let snap = state
-        .refresh_catalog_if_needed()
-        .await
-        .unwrap_or(state.snapshot().await);
-
+    // 5. Look up model in immutable catalog snapshot (snapshot loaded above for limits too)
     let Some(model) = snap.models_by_slug.get(&model_slug).cloned() else {
         return api_error_response(
             format,
@@ -617,6 +708,18 @@ async fn proxy_chat(
             Some(&request_id),
         );
     };
+    // Restricted/hidden models are callable only by allowlisted users or staff; answer 404 to
+    // avoid leaking that a hidden model exists.
+    if !user_can_access_model(&model, &auth_key) {
+        return api_error_response(
+            format,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            &format!("Model '{model_slug}' not found"),
+            Some(&request_id),
+        );
+    }
 
     if model.targets.is_empty() {
         return api_error_response(
