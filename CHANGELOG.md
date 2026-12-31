@@ -2,7 +2,20 @@
 
 All notable changes to Ostium are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [Unreleased] - 0.2.0-alpha.0 (Rust M1 Rewrite)
+
+### Added
+
+- **Rust multi-crate workspace (`ostium-core`, `ostium-store`, `ostium-gateway`, `ostium-web`)** — two decoupled Axum/Tokio binaries sharing one SQLite WAL database (`migrations/0001_initial.sql`) so control-plane restarts never drop active SSE streams.
+- **Automatic provider price check + 50% percentage & fixed-point (`in`/`out`/`cached`) markup** — background worker (`auto_price_sync_enabled`, `auto_price_sync_interval_sec`) and on-demand Admin sync (`POST /admin/api/providers/{id}/sync`, `POST /admin/api/pricing/sync-all`) fetch `GET {provider.base_url}/models`, extract RedPill/OpenRouter/Relace/LiteLLM pricing into exact nano-USD rates, preserve manual overrides, and compute public selling prices via `cost * (1 + markup%) + fixed_addon` (`50%` default + per-bucket fixed USD/1M add-ons for Input, Output, and Cached Input) with `max`/`weighted` multi-provider basis and a missing-cost `$0` safety guard.
+- **RedPill-style priced public catalog (`GET /v1/models` & `GET /v1/models/{*slug}`)** — exposes selling prices in `pricing` (USD/token) and `pricing_per_million` (USD/1M), supports `ETag` / `If-None-Match` (`304 Not Modified`), and never leaks upstream provider names, costs, or margins.
+- **Conversation-scoped cache-affinity sticky routing** — pins multi-turn conversations (`X-Ostium-Session` → `prompt_cache_key`/`user`/`metadata.user_id` → canonical prefix hash) using Weighted Rendezvous Hashing so upstream prompt caches stay warm, and re-binds on pre-first-byte failover.
+- **Accounts, RBAC (`user` / `maintainer` / `admin`), wallets & audit log** — Argon2id password hashing, `HttpOnly` cookie sessions + `X-CSRF-Token` validation, SHA-256 hashed `sk-ost-…` user API keys, AES-256-GCM encrypted provider keys (`OSTIUM_ENCRYPTION_KEY`), last-active-admin demotion guard, append-only `ledger_entries` & `admin_audit_log`, and shadow/live usage metering.
+- **Agent & contributor documentation** — added [`AGENTS.md`](AGENTS.md) and updated [`docs/PLAN.md`](docs/PLAN.md), [`README.md`](README.md), and [`SECURITY.md`](SECURITY.md).
+
+### Removed (vs `v0.1.0-alpha` C prototype)
+
+- Removed gateway-side response caching (privacy & billing safety; provider-side cached tokens are metered and priced instead) and removed `X-Gateway-Provider` header from public responses.
 
 ## [0.1.0-alpha] - 2026-12-28
 

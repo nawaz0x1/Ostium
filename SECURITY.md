@@ -1,20 +1,29 @@
 # Security
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
-Please open a private security advisory on GitHub (or email the maintainer) instead of filing a public issue for anything that could expose provider keys, admin tokens, cached prompts or API keys.
+Please open a private security advisory on GitHub (or email the maintainer) instead of filing a public issue for anything that could expose provider keys, session tokens, API keys, or billing/ledger integrity.
 
-## Deployment notes
+## Built-in Protections (Rust `0.2.0-alpha`)
 
-- `Ostium` is designed to sit on `localhost` or behind a TLS-terminating reverse proxy. The admin API and web UI are protected by a bearer admin token but are served over plain HTTP; do not expose port 8080 directly to the public internet.
-- The admin token is printed at startup and stored in `data/admin_token` (mode `0600`). Provider keys and gateway API keys are stored in `data/state.json` (mode `0600`), and cached responses in `data/cache.json` (mode `0600`). Cached responses may contain prompt/response content — protect the `data/` directory accordingly, and use **Clear cache** / **Reset statistics** before handing a machine over.
-- A gateway API key only grants access to `/v1/*`. The admin token grants full control over providers, keys and cache; treat it as a root credential.
-- Provider API keys are never returned by the admin API (only a masked form), and the Relace key is never compiled into the binary — it is provided at runtime via `RELACE_API_KEY` (first run) or the UI/API.
-- `.gitignore` excludes `data/`, `build/`, `ostium` and `*.log`; never commit your `data/` directory or `.env`-style files.
+- **Encrypted upstream credentials at rest**: Provider API keys are encrypted with **AES-256-GCM** using random 96-bit nonces (`OSTIUM_ENCRYPTION_KEY`, 32-byte key from environment) before being stored in `providers.api_key_enc`. Decrypted keys never appear in admin API responses or logs.
+- **Hashed user credentials & tokens**:
+  - User passwords use **Argon2id** with per-user cryptographic salts.
+  - User API keys (`sk-ost-…`) are shown once at creation; only their **SHA-256** hash and 6-char display prefix are stored in SQLite.
+  - Browser session tokens (`ostium_session`, `HttpOnly; SameSite=Lax`) are 256-bit random values stored hashed (SHA-256) in `sessions`.
+- **CSRF & RBAC enforcement**:
+  - Every state-changing session-authenticated route (`POST` / `DELETE`) requires a matching `X-CSRF-Token` header verified against `sessions.csrf_token_hash`.
+  - Server-side role checks separate `user`, `maintainer`, and `admin` privileges. Role promotions/demotions and global system settings are `admin`-only, protected by a **last-active-admin guard**, immediately invalidate the target user's sessions, and record an append-only row in `admin_audit_log`.
+- **Privacy by design (zero prompt storage)**:
+  - Gateway-side response caching is intentionally absent — prompts and completions are never written to disk or SQLite. Only token counts, nano-USD rates/charges, latency, status codes, and keyed session-affinity hashes are persisted.
+  - Public endpoints (`GET /v1/models`, `POST /v1/chat/completions`) never expose upstream provider identities, costs, or margins.
+- **Bounded inputs & TLS**:
+  - Gateway request bodies are capped at 8 MB (`DefaultBodyLimit`).
+  - Upstream HTTPS requests use `reqwest` + `rustls` with certificate and hostname verification enabled.
 
-## Built-in protections
+## Production Deployment Checklist
 
-- Upstream TLS certificate and hostname verification are enabled (via libcurl).
-- Dynamic HTML output is escaped in the web UI; the Playground renders model output with `textContent`.
-- API keys and admin tokens are compared without early-exit content checks.
-- Request bodies are bounded (64 MB), cached response bodies are bounded (default 512 KB), and upstream responses are capped at 32 MB.
+1. Bind `ostium-gateway` (`127.0.0.1:3000`) and `ostium-web` (`127.0.0.1:3001`) to loopback behind a TLS-terminating reverse proxy (e.g., Caddy or Nginx) with `OSTIUM_SECURE_COOKIES=true`.
+2. Generate a strong 32-byte `OSTIUM_ENCRYPTION_KEY` (`openssl rand -hex 32`), store it in a `0600` environment file AND back it up in an offline password manager (losing this key makes encrypted provider API keys unrecoverable).
+3. Restrict SQLite database directory permissions to `0700` / `0600` and replicate WAL changes to private encrypted object storage via Litestream.
+4. Never commit `data/`, `.env` files, or real API keys.

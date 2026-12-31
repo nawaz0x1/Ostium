@@ -1,0 +1,104 @@
+# Ostium — Agent & Contributor Architecture Guide
+
+> **Start here!** This guide explains how the Rust workspace is organized, the core financial/security invariants that must never be broken, how automatic provider price checking + percentage markup works, and where upcoming M2–M5 milestones plug in.
+> Full product & milestone specification: [`docs/PLAN.md`](docs/PLAN.md).
+
+---
+
+## 1. Workspace Layout & Crate Boundaries
+
+Ostium is split into **two independent deployable binaries** sharing one SQLite WAL database (`docs/PLAN.md` §2.1–2.4) so control-plane restarts never drop active SSE inference streams:
+
+| Path | Crate | Role |
+|---|---|---|
+| `crates/core` | `ostium-core` | Pure, IO-free domain logic: integer nano-USD money (`money.rs`), settlement/holds/upstream `/models` price extraction & percentage auto-markup (`pricing.rs`), OpenAI/Anthropic/SSE usage parsing (`usage.rs`), cache-affinity fingerprinting & weighted rendezvous hashing (`affinity.rs`), and RedPill-style `/v1/models` serialization (`catalog.rs`). **Keep free of DB/HTTP runtime dependencies.** |
+| `crates/store` | `ostium-store` | SQLite WAL connection pool, embedded migrations (`migrations/`), single-writer lock serialization, AES-256-GCM provider key encryption & Argon2id password hashing (`crypto.rs`), typed domain records (`models.rs`), RBAC + last-admin guard, wallet/ledger invariants, and transactional provider price sync + auto-markup repricing (`lib.rs`). |
+| `crates/gateway` | `ostium-gateway` | Data-plane Axum server (`api.<domain>`, default `:3000`): API-key auth cache, immutable `CatalogSnapshot` hot-swap, `GET /v1/models` + `/v1/models/{*slug}` with `ETag`/`304`, `POST /v1/chat/completions` (JSON + SSE streaming pass-through with `: keepalive` frames), pre-first-byte failover, sticky cache-affinity routing (`state.rs`, `routes.rs`), and background provider `/models` price sync worker (`sync.rs`). |
+| `crates/web` | `ostium-web` | Control-plane Axum server (`<domain>` & `app.<domain>`, default `:3001`): brutalist HTML UI (`ui.rs`), `HttpOnly` cookie sessions + `X-CSRF-Token` validation (`auth.rs`), user API key & usage dashboard, and `/admin` staff console (`routes.rs`). |
+| `migrations/` | SQLx migrations | `0001_initial.sql` — portable SQLite DDL & seeded default `settings`. |
+
+---
+
+## 2. Critical Invariants (Read Before Editing!)
+
+### 2.1 Exact Integer Money & Basis-Point Markup (Zero Floats)
+- **Nano-USD everywhere**: `1 USD = 1_000_000_000 nano-USD` (`i64` in SQLite, `i128` in intermediate multiplications).
+  - `$0.14 / 1M tokens` = `140 nano/token`
+  - `$0.002 / 1M tokens` = `2 nano/token`
+- **Never use `f32`/`f64` for money, token charges, balances, or markups.** (The *only* `f64` in `ostium-core` is `-ln(u)/weight` inside deterministic rendezvous routing in `affinity.rs`.)
+- **Wallet ↔ Ledger invariant**: For every user at all times:
+  ```text
+  wallets.available_nano + wallets.reserved_nano == SUM(ledger_entries.amount_nano)
+  ```
+  Never overwrite `wallets.available_nano` directly without inserting the matching signed row in `ledger_entries` inside the **same** SQLite transaction.
+
+### 2.2 Automatic Provider Price Check, 50% Markup & Fixed-Point Add-ons (`docs/PLAN.md` §6.8)
+- **Configuration**:
+  - Global settings in `settings`:
+    - `auto_price_sync_enabled` (`"true"` / `"false"`): controls the periodic background loop in `GatewayState::spawn_background_tasks`.
+    - `auto_price_sync_interval_sec` (default `"3600"`, minimum `60`).
+    - `default_markup_bps` (default `"5000"`, i.e. **`50.00%`**; `100 bps = 1.00%`).
+    - `default_fixed_input_nano`, `default_fixed_output_nano`, `default_fixed_cached_input_nano`, `default_fixed_cache_write_nano` (default `"0"`; entered in USD per 1M tokens in admin UI/API, stored in nano-USD/token).
+  - Per-model columns on `models`:
+    - `auto_markup_enabled` (`0` or `1`).
+    - `markup_bps` (`NULL` inherits `settings.default_markup_bps`; `0` = `0%`).
+    - `fixed_markup_input_nano`, `fixed_markup_output_nano`, `fixed_markup_cached_input_nano`, `fixed_markup_cache_write_nano` (`NULL` inherits the corresponding global `default_fixed_*_nano`).
+    - `auto_price_basis` (`'max'` default, or `'weighted'`).
+- **Execution pipeline**:
+  1. `ostium_gateway::sync::sync_provider_prices_via_http` calls `GET {provider.base_url}/models` with the decrypted provider key.
+  2. `ostium_core::pricing::parse_upstream_models_payload` extracts per-token rates across RedPill/OpenRouter/Relace (`pricing.prompt`, `pricing.completion`, `pricing.input_cache_read`, `pricing.input_cache_write`), `pricing_per_million`, and LiteLLM (`input_cost_per_token`, etc.).
+  3. `OstiumStore::sync_provider_models_and_reprice` updates `provider_models` where `cost_source = 'synced'` (preserving manual overrides where `cost_source = 'manual'` unless `force_overwrite_manual = true`).
+  4. `OstiumStore::recompute_auto_markup_prices_tx` evaluates every public model with `auto_markup_enabled = 1`:
+     - Computes basis cost across active targets (`Max` takes per-bucket maximum so no load-balanced/failover route ever sells below cost; `Weighted` takes weighted average).
+     - Applies exact hybrid (% + fixed-point) markup per bucket (`input`, `output`, `cached_input`, `cache_write`):
+       `sell_nano = ((base_nano * (10_000 + markup_bps) + 5_000) / 10_000) + fixed_nano`.
+     - **Missing-cost safety guard**: If active targets report `0` for both input and output cost, returns `AutoMarkupDecision::SkippedMissingUpstreamCost` so an omitted upstream price **never** overwrites a live non-zero public price with `$0`.
+     - **Deduplication**: Appends a `model_prices(source='auto_markup', markup_bps=..., fixed_*_nano=...)` row and bumps `settings.catalog_version` **only** when at least one rate actually changed (`AutoMarkupDecision::Updated`).
+
+### 2.3 Zero Upstream Provider Leakage & Privacy
+- Public responses (`GET /v1/models`, `GET /v1/models/{*slug}`, `POST /v1/chat/completions`, error bodies, and HTTP headers) must **never** reveal upstream provider names, slugs, base URLs, costs, or margins (`X-Gateway-Provider` is intentionally removed; use `X-Ostium-Request-Id`, `X-Ostium-Model`, `X-Ostium-Latency-Ms`).
+- Never log or persist prompt messages, completions, raw API keys, or session tokens.
+
+### 2.4 Staff Roles & Last-Admin Guard (`docs/PLAN.md` §4.3–4.4)
+- `Role::User`: own dashboard, keys, usage.
+- `Role::Maintainer`: day-to-day operations (providers, `/models` price sync, public catalog & auto-markup config, manual credit adjustments). **Cannot** change staff roles or global `settings`.
+- `Role::Admin`: full control, subject to the **last-active-admin guard** in `OstiumStore::change_user_role` (cannot demote the sole remaining active admin; role changes invalidate target sessions and append to `admin_audit_log`).
+
+---
+
+## 3. Running & Testing
+
+```bash
+# Run all unit and end-to-end integration tests
+cargo test --workspace
+
+# Lint check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run the control-plane web app (:3001) with an initial seeded admin
+OSTIUM_DATABASE_URL="sqlite://data/ostium.db" \
+OSTIUM_ENCRYPTION_KEY="replace-with-32-byte-hex-secret-in-prod" \
+OSTIUM_ADMIN_EMAIL="admin@example.com" \
+OSTIUM_ADMIN_PASSWORD="change-this-password" \
+cargo run -p ostium-web
+
+# Run the data-plane API gateway (:3000) against the same SQLite DB
+OSTIUM_DATABASE_URL="sqlite://data/ostium.db" \
+OSTIUM_ENCRYPTION_KEY="replace-with-32-byte-hex-secret-in-prod" \
+cargo run -p ostium-gateway
+```
+
+---
+
+## 4. Extension Map for Upcoming Milestones (M2–M5)
+
+- **M2 — Full Holds Lifecycle & Anthropic `/v1/messages` + Playground**:
+  - Add `crates/core/src/anthropic.rs` for bidirectional Anthropic Messages JSON + SSE (`message_start` → `content_block_start` → `content_block_delta` → `message_delta` → `message_stop`) ↔ OpenAI chat-completions translation, reusing `parse_anthropic_usage_object` and `plan_hold` already in `ostium-core`.
+  - Wire `holds` table pre-authorization (`active` → `settled` / `released` / startup crash sweep) in `OstiumStore` and flip `settings.shadow_billing_enabled` to `"false"` after shadow reconciliation.
+  - Add `POST /internal/v1/chat/completions` on `ostium-gateway` verifying loopback peer + `X-Ostium-Internal` HMAC signature (`OSTIUM_INTERNAL_SECRET`) for the billed Playground (`source = 'playground'`, `api_key_id = NULL`).
+- **M3 — Docs, Blog, Content Pages, Theme, TOTP 2FA & Exports**:
+  - Add migrations `0002_content_and_blog.sql` (`content_pages`, `blog_posts`, `export_jobs`) and sanitized Markdown rendering + CSS variable theme injection in `ostium-web`.
+- **M4 — Vouchers, Stablecoin Watcher, Bulk Email & Import/Export Center**:
+  - Add `vouchers`/`topups`, `email_campaigns`/`email_suppressions`, and `import_jobs` (`ostium.config.v1` bundles with `dry_run`, `merge`, `replace_config`, `restore_full` + `VACUUM INTO` pre-import snapshot).
+
+*(Note: Legacy C prototype files remain in `src/` as behavioral reference from `v0.1.0-alpha` during M1 verification and can be retired once M1/M2 cutover is complete.)*
