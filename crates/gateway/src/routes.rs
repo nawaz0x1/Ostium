@@ -275,7 +275,7 @@ async fn handle_chat_completions(
         Err(e) => return store_auth_err_to_response(e, &request_id),
     };
 
-    // 2. Per-key RPM rate limit check
+    // 2. Per-key RPM / TPM / concurrency limits (admin-configured on API keys)
     if !state
         .check_rpm_limit(auth_key.key_id, auth_key.rpm_limit)
         .await
@@ -288,6 +288,32 @@ async fn handle_chat_completions(
             Some(&request_id),
         );
     }
+    let prompt_estimate = estimate_prompt_tokens_for_hold(raw_body.len());
+    if !state
+        .check_tpm_limit(auth_key.key_id, auth_key.tpm_limit, prompt_estimate as i64)
+        .await
+    {
+        return openai_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "API key TPM rate limit exceeded",
+            Some(&request_id),
+        );
+    }
+    let mut concurrency_guard =
+        match state.acquire_concurrency(auth_key.key_id, auth_key.max_concurrent) {
+            Ok(guard) => guard,
+            Err(_) => {
+                return openai_error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    "API key concurrent stream limit exceeded",
+                    Some(&request_id),
+                );
+            }
+        };
 
     // 3. Parse JSON request body
     let mut body_json: Value = match serde_json::from_slice::<Value>(&raw_body) {
@@ -625,8 +651,10 @@ async fn handle_chat_completions(
             let key_id = auth_key.key_id;
             let req_len = raw_body.len();
             let aff_str = final_affinity_status.as_str().to_string();
+            let guard_for_task = concurrency_guard.take();
 
             tokio::spawn(async move {
+                let _concurrency_guard = guard_for_task;
                 let mut byte_stream = resp.bytes_stream();
                 let mut acc = SseUsageAccumulator::new();
                 let mut ttft_ms: Option<i64> = None;

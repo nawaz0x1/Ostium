@@ -18,7 +18,7 @@
 //!    still keeping cooled-down targets as last-resort fallbacks if *all* targets are cooled down.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use ostium_core::affinity::{
@@ -81,6 +81,33 @@ pub struct GatewayState {
     affinities: Arc<Mutex<HashMap<String, HotAffinityEntry>>>,
     cooldowns: Arc<Mutex<HashMap<i64, Instant>>>,
     rpm_windows: Arc<Mutex<HashMap<i64, RpmWindow>>>,
+    tpm_windows: Arc<Mutex<HashMap<i64, RpmWindow>>>,
+    concurrency: Arc<StdMutex<HashMap<i64, usize>>>,
+}
+
+/// Returned when an API key's `max_concurrent` in-flight request limit is reached.
+#[derive(Debug, Clone, Copy)]
+pub struct ConcurrencyLimitExceeded;
+
+/// RAII guard releasing one in-flight request slot for an API key (`max_concurrent`).
+pub struct ConcurrencyGuard {
+    map: Arc<StdMutex<HashMap<i64, usize>>>,
+    key_id: i64,
+}
+
+impl Drop for ConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(n) = map.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.key_id);
+            }
+        }
+    }
 }
 
 impl GatewayState {
@@ -105,6 +132,8 @@ impl GatewayState {
             affinities: Arc::new(Mutex::new(HashMap::new())),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             rpm_windows: Arc::new(Mutex::new(HashMap::new())),
+            tpm_windows: Arc::new(Mutex::new(HashMap::new())),
+            concurrency: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -226,6 +255,65 @@ impl GatewayState {
         }
         win.count += 1;
         true
+    }
+
+    /// Checks and increments the per-key tokens-per-minute counter using an estimated token count.
+    pub async fn check_tpm_limit(
+        &self,
+        key_id: i64,
+        tpm_limit: Option<i64>,
+        estimated_tokens: i64,
+    ) -> bool {
+        let Some(limit) = tpm_limit.filter(|&l| l > 0) else {
+            return true;
+        };
+        let minute_epoch = unix_now() / 60;
+        let cost = estimated_tokens.max(1);
+        let mut map = self.tpm_windows.lock().await;
+        if map.len() > 100_000 {
+            map.clear();
+        }
+        let win = map.entry(key_id).or_insert(RpmWindow {
+            minute_epoch,
+            count: 0,
+        });
+        if win.minute_epoch != minute_epoch {
+            win.minute_epoch = minute_epoch;
+            win.count = 0;
+        }
+        if win.count + cost > limit {
+            return false;
+        }
+        win.count += cost;
+        true
+    }
+
+    /// Acquires a concurrency slot for the API key (`max_concurrent`), if configured.
+    pub fn acquire_concurrency(
+        &self,
+        key_id: i64,
+        max_concurrent: Option<i64>,
+    ) -> Result<Option<ConcurrencyGuard>, ConcurrencyLimitExceeded> {
+        let Some(limit) = max_concurrent.filter(|&l| l > 0) else {
+            return Ok(None);
+        };
+        let mut map = self
+            .concurrency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 100_000 {
+            map.clear();
+        }
+        let active = map.entry(key_id).or_insert(0);
+        if *active >= limit as usize {
+            return Err(ConcurrencyLimitExceeded);
+        }
+        *active += 1;
+        drop(map);
+        Ok(Some(ConcurrencyGuard {
+            map: self.concurrency.clone(),
+            key_id,
+        }))
     }
 
     pub async fn mark_target_cooldown(&self, provider_model_id: i64) {

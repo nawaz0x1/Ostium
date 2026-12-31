@@ -828,8 +828,8 @@ impl OstiumStore {
         let now = unix_now();
         let row = sqlx::query(
             "SELECT k.id, k.user_id, k.enabled, k.revoked_at, k.expires_at,
-                    k.allowed_model_ids, k.rpm_limit, k.spend_limit_nano, k.spent_nano,
-                    u.status AS user_status
+                    k.allowed_model_ids, k.rpm_limit, k.tpm_limit, k.max_concurrent,
+                    k.spend_limit_nano, k.spent_nano, u.status AS user_status
              FROM api_keys k
              JOIN users u ON u.id = k.user_id
              WHERE k.key_hash = ?",
@@ -864,6 +864,8 @@ impl OstiumStore {
             user_id: row.get("user_id"),
             allowed_models: allowed_raw.and_then(|s| serde_json::from_str(&s).ok()),
             rpm_limit: row.get("rpm_limit"),
+            tpm_limit: row.get("tpm_limit"),
+            max_concurrent: row.get("max_concurrent"),
             spend_limit_nano: row.get("spend_limit_nano"),
             spent_nano: row.get("spent_nano"),
         })

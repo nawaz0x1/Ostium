@@ -83,6 +83,8 @@ pub struct AuthenticatedApiKey {
     pub user_id: i64,
     pub allowed_models: Option<Vec<String>>,
     pub rpm_limit: Option<i64>,
+    pub tpm_limit: Option<i64>,
+    pub max_concurrent: Option<i64>,
     pub spend_limit_nano: Option<i64>,
     pub spent_nano: i64,
 }
