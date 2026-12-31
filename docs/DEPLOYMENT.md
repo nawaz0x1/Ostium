@@ -201,6 +201,163 @@ Open `https://app.yourdomain.com/admin`:
 
 ---
 
+## 2.10 Expose publicly with Cloudflare Tunnel (no open inbound ports)
+
+Cloudflare Tunnel is the easiest way to expose a server that is behind NAT or should not have
+ports `80`/`443` open. `cloudflared` makes an outbound connection to Cloudflare; users reach
+
+- `https://app.yourdomain.com` → webapp `http://127.0.0.1:3001`
+- `https://api.yourdomain.com` → gateway `http://127.0.0.1:3000`
+
+You do **not** need Caddy or any inbound firewall rules for port 80/443. Only allow outbound
+HTTPS/QUIC (cloudflared uses TCP/UDP 7844 outbound to Cloudflare; normal outbound HTTP/HTTPS is
+enough in most networks).
+
+### Option A — Zero Trust dashboard (token install, easiest)
+
+1. Add your domain to Cloudflare (nameservers delegated to Cloudflare).
+2. In **Cloudflare Zero Trust → Networks → Tunnels → Create a tunnel**:
+   - Connector: **Cloudflared**
+   - Name: `ostium`
+   - Copy the install command/token and run it on the server:
+     ```bash
+     # Example command shown by the dashboard (token differs per tunnel)
+     sudo cloudflared service install <TUNNEL_TOKEN>
+     sudo systemctl enable --now cloudflared
+     sudo systemctl status cloudflared
+     ```
+     Or install the package first:
+     ```bash
+     curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o /tmp/cloudflared.deb
+     sudo dpkg -i /tmp/cloudflared.deb
+     ```
+3. In the tunnel → **Public Hostname** add two routes:
+   | Public hostname | Service URL |
+   |---|---|
+   | `app.yourdomain.com` | `http://127.0.0.1:3001` |
+   | `api.yourdomain.com` | `http://127.0.0.1:3000` |
+   Leave path/path filters empty. Cloudflare automatically creates proxied CNAME DNS records
+   pointing to `<tunnel-id>.cfargotunnel.com`.
+
+### Option B — config file + CLI (self-managed)
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create ostium
+# Note the Tunnel UUID printed; credentials are saved at ~/.cloudflared/<UUID>.json
+sudo mkdir -p /etc/cloudflared
+sudo cp ~/.cloudflared/<UUID>.json /etc/cloudflared/
+```
+
+Create `/etc/cloudflared/config.yml`:
+
+```yaml
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+
+ingress:
+  - hostname: app.yourdomain.com
+    service: http://127.0.0.1:3001
+  - hostname: api.yourdomain.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+```
+
+Create DNS routes and install as a service:
+
+```bash
+cloudflared tunnel route dns ostium app.yourdomain.com
+cloudflared tunnel route dns ostium api.yourdomain.com
+sudo cloudflared --config /etc/cloudflared/config.yml service install
+sudo systemctl enable --now cloudflared
+sudo systemctl status cloudflared
+cloudflared tunnel info ostium
+```
+
+### Server `.env` changes for the tunnel
+
+Keep origins on loopback inside `/opt/ostium/.env`:
+
+```bash
+OSTIUM_GATEWAY_BIND=127.0.0.1:3000
+OSTIUM_WEB_BIND=127.0.0.1:3001
+OSTIUM_SECURE_COOKIES=true
+```
+
+Restart:
+
+```bash
+cd /opt/ostium
+./run.sh restart
+./run.sh status
+```
+
+`OSTIUM_SECURE_COOKIES=true` is **required** because users access the dashboard over HTTPS.
+Keep `3000`/`3001` bound to `127.0.0.1`; do not open them in UFW/cloud firewall.
+
+### Configure domain / API host in Admin
+
+Log in at `https://app.yourdomain.com/admin` → **Settings → Domain, API Host & Public URLs**:
+
+- Site domain: `yourdomain.com`
+- Public web URL: `https://app.yourdomain.com`
+- Public gateway URL / API host: `https://api.yourdomain.com`
+
+Saving updates docs snippets, the landing API host and post-key setup snippets immediately.
+If you use crypto top-ups, set **Payments → Public web base URL** to
+`https://app.yourdomain.com` (webhook URL becomes
+`https://app.yourdomain.com/webhooks/crypto/nowpayments`).
+
+### Cloudflare settings that matter for Ostium
+
+- **SSL/TLS mode:** `Full (strict)` (Cloudflare terminates TLS at edge; tunnel encrypts to origin).
+- **WebSockets:** enabled by default; SSE streaming works through Cloudflare Tunnel. The Rust
+  gateway sends SSE `: keepalive` comments so long generations stay alive.
+- **Caching:** do not cache `/v1/*` or `/api/*` — Cloudflare does not cache non-GET/JSON POST by
+  default, but add Cache Rules to bypass `/v1/*`, `/api/*`, `/admin*`, `/webhooks/*`.
+- **WAF / Bot Fight / Rate limiting:** don't block API clients; if you enable WAF, allow `/v1/*`
+  and webhook callback paths. Use API-key limits in Admin instead of aggressive edge rules.
+- **Request body size:** Cloudflare Free plan allows up to 100 MB; Ostium gateway caps bodies at
+  8 MB.
+- **Optional admin protection:** you can put Cloudflare Access in front of
+  `app.yourdomain.com/admin*` for extra SSO/email-OTP security, while keeping normal login for
+  user pages.
+- **Firewall:** no inbound `80/443` needed; allow SSH for management. Outbound access to
+  Cloudflare is required for `cloudflared`.
+
+### Verify the public deployment
+
+```bash
+curl -I https://app.yourdomain.com/health
+curl -sf https://app.yourdomain.com/health
+curl -sf https://api.yourdomain.com/health
+curl -sf https://api.yourdomain.com/v1/models | head -c 300
+```
+
+1. Open `https://app.yourdomain.com/login` and sign in; cookies should be Secure (HTTPS only).
+2. Create an API key and test streaming:
+   ```bash
+   curl -N https://api.yourdomain.com/v1/chat/completions \
+     -H "Authorization: Bearer sk-ost-..." \
+     -H "Content-Type: application/json" \
+     -d '{"model":"YOUR_MODEL","messages":[{"role":"user","content":"hi"}],"stream":true}'
+   ```
+3. Confirm docs page shows `https://api.yourdomain.com` as API host.
+
+### Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Cloudflare 502/530 | `./run.sh status`; ensure gateway on `127.0.0.1:3000`, web on `127.0.0.1:3001`. |
+| Tunnel offline | `sudo systemctl status cloudflared`; `journalctl -u cloudflared -n 100 --no-pager`; re-check tunnel token/config UUID. |
+| Login succeeds but session drops | Ensure `OSTIUM_SECURE_COOKIES=true` behind HTTPS and that you access via the `https://` public hostname, not IP. |
+| API host still shows older domain | Admin → Settings → Public gateway URL; then restart browser/cache or save again. |
+| SSE stalls | Confirm cloudflared is running and no upstream proxy buffers; gateway sends keepalives. |
+| Webhook from crypto provider not arriving | Set public web base URL / public hostname; ensure `/webhooks/crypto/*` isn't blocked by WAF/Access. |
+| DNS not resolving | `cloudflared tunnel route dns ...` or add proxied CNAME in Cloudflare DNS pointing to `<UUID>.cfargotunnel.com`. |
+
+---
+
 ## 3. Deploy directly from Git
 
 Use this when you want to build on the server:

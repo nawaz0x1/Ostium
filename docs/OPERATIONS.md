@@ -4,7 +4,7 @@ Companion to [`SETUP.md`](SETUP.md) (installation/deployment) and [`ARCHITECTURE
 
 ---
 
-> **Server deployment & file retention:** see [`DEPLOYMENT.md`](DEPLOYMENT.md) for release-archive/Git deployment, required `migrations/`, what can be deleted vs must be kept, and DB migration/reset rules.
+> **Server deployment & file retention:** see [`DEPLOYMENT.md`](DEPLOYMENT.md) for release-archive/Git deployment, required `migrations/`, **Cloudflare Tunnel** public access, what can be deleted vs must be kept, and DB migration/reset rules.
 >
 > **Upgrades and feature releases:** follow [`UPGRADING.md`](UPGRADING.md) — back up the DB + `.enc_key`, keep migrations additive, preserve `/v1` API/model-slug compatibility, and use the pre-deploy checklist so existing users and keys are unaffected.
 

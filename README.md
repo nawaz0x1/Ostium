@@ -16,7 +16,7 @@
 - **Operators (`admin` / `maintainer`)** connect upstream providers (encrypted at rest with AES-256-GCM), attach one or more weighted providers per public model, and configure **manual prices** or **automatic provider price sync + 50% percentage markup + fixed-point (`in` / `out` / `cached`) add-ons**.
 
 > **Architecture, setup & contributor docs:**
-> - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — **Server deployment, updates, migrations, and which files to keep vs delete** (release archive + Git deploy, systemd/Caddy, existing DB migration, reset rules).
+> - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — **Server deployment, updates, migrations, Cloudflare Tunnel public access, and which files to keep vs delete** (release archive + Git deploy, systemd/Caddy/Cloudflare Tunnel, existing DB migration, reset rules).
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).
 > - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — **How everything works now** (design choices, request lifecycle, routing/affinity, billing, Python webapp layers, security, code map).
 > - [`docs/ADMIN_GUIDE.md`](docs/ADMIN_GUIDE.md) — **Every admin control explained** (users, credits, API keys/limits, providers/providers health, models/markup/targets, settings, export/import, audit).
