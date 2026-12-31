@@ -731,6 +731,7 @@ class Store:
         raw_secret, prefix, key_hash = generate_api_key()
         allowed_json = _json_compact(allowed_models) if allowed_models is not None else None
         now = unix_now()
+        encrypted_secret = self.enc_key.encrypt(raw_secret)
         with self.db.connect() as conn, transaction(conn):
             cur = conn.execute(
                 "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
@@ -739,6 +740,11 @@ class Store:
                 (user_id, clean_name, prefix, key_hash, allowed_json, rpm_limit, spend_limit_nano, now),
             )
             key_id = cur.lastrowid
+            # Store AES-256-GCM encrypted copy for later owner copy/reveal; lookup still uses key_hash.
+            conn.execute(
+                "INSERT INTO api_key_secrets (api_key_id, secret_enc, created_at) VALUES (?, ?, ?)",
+                (key_id, sqlite3.Binary(encrypted_secret), now),
+            )
         meta = {
             "id": key_id,
             "user_id": user_id,
@@ -759,9 +765,12 @@ class Store:
     def list_user_api_keys(self, user_id: int) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT id, user_id, name, key_prefix, enabled, expires_at, allowed_model_ids, "
-                "rpm_limit, spend_limit_nano, spent_nano, last_used_at, created_at, revoked_at "
-                "FROM api_keys WHERE user_id = ? ORDER BY id DESC",
+                "SELECT k.id, k.user_id, k.name, k.key_prefix, k.enabled, k.expires_at, "
+                "k.allowed_model_ids, k.rpm_limit, k.spend_limit_nano, k.spent_nano, "
+                "k.last_used_at, k.created_at, k.revoked_at, "
+                "CASE WHEN EXISTS (SELECT 1 FROM api_key_secrets s WHERE s.api_key_id = k.id) "
+                "THEN 1 ELSE 0 END AS has_secret "
+                "FROM api_keys k WHERE k.user_id = ? ORDER BY k.id DESC",
                 (user_id,),
             ).fetchall()
         out = []
@@ -787,6 +796,7 @@ class Store:
                     "last_used_at": r["last_used_at"],
                     "created_at": r["created_at"],
                     "revoked_at": r["revoked_at"],
+                    "secret_stored": bool(r["has_secret"]),
                 }
             )
         return out
@@ -798,6 +808,41 @@ class Store:
                 "UPDATE api_keys SET enabled = 0, revoked_at = COALESCE(revoked_at, ?) "
                 "WHERE id = ? AND user_id = ?",
                 (now, key_id, user_id),
+            )
+            if cur.rowcount == 0:
+                raise not_found("API key not found")
+
+    def reveal_api_key(self, user_id: int, key_id: int) -> str:
+        """Returns the raw secret of an API key owned by `user_id` (decrypted from encrypted storage).
+
+        Owner-only: caller must be authenticated as the key's user. Legacy rows without
+        `api_key_secrets` cannot be revealed; revoked keys return 403.
+        """
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT k.id, k.enabled, k.revoked_at, s.secret_enc "
+                "FROM api_keys k LEFT JOIN api_key_secrets s ON s.api_key_id = k.id "
+                "WHERE k.id = ? AND k.user_id = ?",
+                (key_id, user_id),
+            ).fetchone()
+        if row is None:
+            raise not_found("API key not found")
+        if row["revoked_at"] is not None:
+            raise forbidden("API key has been revoked; create a new key to copy")
+        if row["secret_enc"] is None:
+            raise not_found(
+                "This key was created before copy-later storage existed; create a new key to copy it later"
+            )
+        try:
+            return self.enc_key.decrypt(bytes(row["secret_enc"]))
+        except Exception as exc:
+            raise validation("unable to decrypt API key secret") from exc
+
+    def delete_user_api_key(self, user_id: int, key_id: int) -> None:
+        """Permanently deletes one of the user's API keys (cascades encrypted secret/affinity)."""
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "DELETE FROM api_keys WHERE id = ? AND user_id = ?", (key_id, user_id)
             )
             if cur.rowcount == 0:
                 raise not_found("API key not found")

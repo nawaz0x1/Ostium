@@ -92,7 +92,7 @@ Table shows all users with role, status, available/reserved balance, lifetime to
 - **Suspend / Activate** — sets `active`/`suspended`, invalidates sessions; admin-only for admin accounts.
 - **Email** — change email (marks unverified, invalidates sessions; admin-only for admin accounts).
 - **Notes** — view/add internal `user_notes` (never visible to the user).
-- **+ API Key** — create an API key for that user; secret is shown once in a modal with copy button.
+- **+ API Key** — create an API key for that user; secret is shown once to staff, and the owner can copy/reveal it later from their dashboard (encrypted at rest).
 
 ## 6. API Keys & Request Limits
 

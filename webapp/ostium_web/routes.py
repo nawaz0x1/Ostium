@@ -619,9 +619,24 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.delete("/api/keys/{key_id}")
     def api_revoke_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Soft-revokes a key (keeps the row/audit history for usage inspection)."""
         auth = require_user(request, store, True)
         store.revoke_api_key(auth["user"]["id"], key_id)
         return {"ok": True}
+
+    @app.post("/api/keys/{key_id}/delete")
+    def api_delete_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Permanently deletes one of the current user's API keys."""
+        auth = require_user(request, store, True)
+        store.delete_user_api_key(auth["user"]["id"], key_id)
+        return {"ok": True}
+
+    @app.post("/api/keys/{key_id}/reveal")
+    def api_reveal_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Returns the decrypted secret for the owner's own key (CSRF-protected, no-store)."""
+        auth = require_user(request, store, True)
+        secret = store.reveal_api_key(auth["user"]["id"], key_id)
+        return {"secret": secret}
 
     @app.get("/api/usage")
     def api_usage(request: Request) -> dict[str, Any]:

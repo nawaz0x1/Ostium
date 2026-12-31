@@ -70,7 +70,7 @@ No AAD. Plaintext is UTF-8 provider API key string. Python must decrypt Rust-wri
 ### 3.2 Passwords, API keys, session tokens
 
 - **Passwords:** Argon2id PHC strings (`$argon2id$...`) written by Rust's `argon2` defaults; Python verifies existing hashes and writes compatible Argon2id PHC hashes. Never store plaintext.
-- **User API keys:** format `sk-ost-<48 lowercase hex chars>` (24 random bytes hex). Store `key_hash = SHA-256 hex(full_key)` and `key_prefix = "sk-ost-" + first 6 hex chars`. Never persist or log the raw key after display.
+- **User API keys:** format `sk-ost-<48 lowercase hex chars>` (24 random bytes hex). Store `key_hash = SHA-256 hex(full_key)` and `key_prefix = "sk-ost-" + first 6 hex chars` for lookup; additionally store an AES-256-GCM encrypted copy in `api_key_secrets` (same key derivation/blob format as provider keys) so the owner can copy/reveal their own key later from the dashboard. Never log raw keys; admin APIs never expose raw secrets; deleting a key cascades its encrypted copy.
 - **Session tokens:** random 256-bit hex token; store `sessions.token_hash = SHA-256 hex(raw session token)`. `sessions.csrf_token_hash = SHA-256 hex(raw csrf token)`. Email tokens likewise stored as SHA-256 hashes (`email_tokens.token_hash`).
 - **Timestamps:** UTC unix seconds (`INTEGER`).
 

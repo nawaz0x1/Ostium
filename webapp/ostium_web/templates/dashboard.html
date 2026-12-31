@@ -53,7 +53,7 @@
   <div class="card-head">
     <div>
       <h2 id="keys-heading">API Keys</h2>
-      <p class="card-sub">Create keys for the gateway at <code>/v1</code>. Keys are shown once at creation, then stored hashed.</p>
+      <p class="card-sub">Create keys for the gateway at <code>/v1</code>. Keys are verified by hash and stored encrypted so you can copy them again later from this page (owner-only).</p>
     </div>
     <span class="badge badge-manual">{{ keys|length }} key{% if keys|length != 1 %}s{% endif %}</span>
   </div>
@@ -61,13 +61,13 @@
   <div id="newKeyBox" class="secret-box" hidden>
     <div class="secret-head">
       <strong>New API key created</strong>
-      <span class="badge badge-warn">Shown once</span>
+      <span class="badge badge-ok">Copy now or later</span>
     </div>
     <div class="secret-row">
       <code id="newKeyVal" class="secret-value"></code>
-      <button class="btn btn-sm" id="copyKeyBtn" type="button" onclick="copyNewKey()">Copy</button>
+      <button class="btn btn-sm" id="copyKeyBtn" type="button" onclick="copyNewKey()" aria-label="Copy API key"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg> Copy</button>
     </div>
-    <p class="secret-note">Copy and store this secret securely now. It will not be displayed again.</p>
+    <p class="secret-note">You can copy this key again later from the table using the Copy button.</p>
   </div>
 
   <div class="form-grid">
@@ -92,8 +92,9 @@
     <button class="btn" type="button" onclick="createKey()">+ Create API Key</button>
   </div>
   <p class="hint">
-    Leave optional fields blank for no limit. The secret is returned only once by the API —
-    the table below lists existing keys by prefix.
+    Leave optional fields blank for no limit. Keys are encrypted at rest with <code>OSTIUM_ENCRYPTION_KEY</code>;
+    click <strong>Copy</strong> on any active key to reveal/copy it later. Legacy keys created before encrypted storage
+    cannot be revealed — create a new key for copy-later support.
   </p>
 
   <div class="table-wrap" style="margin-top:14px">
@@ -127,11 +128,15 @@
             <td class="num">{% if k.created_at %}{{ k.created_at|ts }}{% else %}—{% endif %}</td>
             <td class="num">{% if k.last_used_at %}{{ k.last_used_at|ts }}{% else %}—{% endif %}</td>
             <td>
-              {% if not k.revoked_at %}
-                <button class="btn btn-sm btn-danger" type="button" onclick="revokeKey({{ k.id }})">Revoke</button>
-              {% else %}
-                <span class="muted">—</span>
-              {% endif %}
+              <div class="row-actions">
+                {% if not k.revoked_at and k.secret_stored %}
+                  <button class="btn btn-sm" type="button" id="copyKeyBtn_{{ k.id }}" onclick="copyExistingKey({{ k.id }})" aria-label="Copy API key" title="Copy full key"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg> Copy</button>
+                {% endif %}
+                {% if not k.revoked_at %}
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="revokeKey({{ k.id }})">Revoke</button>
+                {% endif %}
+                <button class="btn btn-sm btn-danger" type="button" onclick="deleteKey({{ k.id }})">Delete</button>
+              </div>
             </td>
           </tr>
         {% else %}
@@ -261,8 +266,36 @@ async function createKey() {
 }
 
 async function revokeKey(id) {
-  if (!confirm('Revoke this API key? Requests using it will be rejected immediately.')) return;
+  if (!confirm('Revoke this API key? Requests using it will be rejected immediately, but it stays listed until deleted.')) return;
   const data = await apiPost('/api/keys/' + encodeURIComponent(id), {}, 'DELETE');
+  if (data) window.location.reload();
+}
+
+async function copyExistingKey(id) {
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id) + '/reveal', {});
+  if (!data || !data.secret) return;
+  const secret = data.secret;
+  const ok = await copyText(secret);
+  if (ok) {
+    const btn = document.getElementById('copyKeyBtn_' + id);
+    if (btn) {
+      const old = btn.innerHTML;
+      btn.textContent = 'Copied!';
+      setTimeout(function () { btn.innerHTML = old; }, 1500);
+    }
+    return;
+  }
+  // Fallback: show the secret in the box so the user can copy manually.
+  newKeySecret = secret;
+  document.getElementById('newKeyVal').textContent = secret;
+  const box = document.getElementById('newKeyBox');
+  box.hidden = false;
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function deleteKey(id) {
+  if (!confirm('Permanently delete this API key? It will disappear from the list and stop working immediately.')) return;
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id) + '/delete', {});
   if (data) window.location.reload();
 }
 

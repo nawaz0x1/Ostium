@@ -7,9 +7,9 @@ Please open a private security advisory on GitHub (or email the maintainer) inst
 ## Built-in Protections (Rust gateway + Python webapp, `0.2.0-alpha.0`)
 
 - **Encrypted upstream credentials at rest**: Provider API keys are encrypted with **AES-256-GCM** using random 96-bit nonces (`OSTIUM_ENCRYPTION_KEY`, 32-byte key from environment) before being stored in `providers.api_key_enc`. Decrypted keys never appear in admin API responses or logs.
-- **Hashed user credentials & tokens**:
+- **Hashed user credentials & encrypted copyable API keys**:
   - User passwords use **Argon2id** with per-user cryptographic salts.
-  - User API keys (`sk-ost-…`) are shown once at creation; only their **SHA-256** hash and 6-char display prefix are stored in SQLite.
+  - User API keys (`sk-ost-…`) are authenticated by their **SHA-256** hash and display prefix only; an AES-256-GCM encrypted copy (`api_key_secrets`, same `OSTIUM_ENCRYPTION_KEY` blob format as provider keys) is stored so the **owner** can reveal/copy their own active key later from the dashboard via a CSRF-protected owner-only endpoint. Admin APIs never reveal another user's raw secret; deleting a key cascades and removes the encrypted copy.
   - Browser session tokens (`ostium_session`, `HttpOnly; SameSite=Lax`) are 256-bit random values stored hashed (SHA-256) in `sessions`.
 - **CSRF & RBAC enforcement**:
   - Every state-changing session-authenticated route (`POST` / `DELETE`) requires a matching `X-CSRF-Token` header verified against `sessions.csrf_token_hash`.

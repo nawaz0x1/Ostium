@@ -533,6 +533,77 @@ class AdminFeaturesTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("total_active", r.json())
 
+    def test_api_key_copy_later_reveal_delete_and_legacy(self) -> None:
+        user = TestClient(self.app)
+        sr = user.post(
+            "/auth/signup", json={"email": "keyslater@test.local", "password": "password123"}
+        )
+        self.assertEqual(sr.status_code, 201)
+        u_csrf = sr.json()["csrf_token"]
+        r = user.post("/api/keys", json={"name": "Later Key"}, headers={"X-CSRF-Token": u_csrf})
+        self.assertEqual(r.status_code, 201)
+        key_id = r.json()["key"]["id"]
+        secret = r.json()["secret"]
+        keys = user.get("/api/keys").json()["data"]
+        self.assertTrue(keys[0]["secret_stored"])
+        # Reveal requires CSRF and returns the exact same secret to the owner.
+        r = user.post(f"/api/keys/{key_id}/reveal", json={})
+        self.assertEqual(r.status_code, 403)
+        r = user.post(
+            f"/api/keys/{key_id}/reveal", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["secret"], secret)
+        # Another user cannot reveal or delete it.
+        other = TestClient(self.app)
+        o_sr = other.post(
+            "/auth/signup", json={"email": "otherkeys@test.local", "password": "password123"}
+        )
+        o_csrf = o_sr.json()["csrf_token"]
+        r = other.post(
+            f"/api/keys/{key_id}/reveal", json={}, headers={"X-CSRF-Token": o_csrf}
+        )
+        self.assertEqual(r.status_code, 404)
+        r = other.post(
+            f"/api/keys/{key_id}/delete", json={}, headers={"X-CSRF-Token": o_csrf}
+        )
+        self.assertEqual(r.status_code, 404)
+        # Revoke hides reveal, then permanent delete removes it.
+        r = user.delete(f"/api/keys/{key_id}", headers={"X-CSRF-Token": u_csrf})
+        self.assertEqual(r.status_code, 200)
+        r = user.post(
+            f"/api/keys/{key_id}/reveal", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 403)
+        r = user.post(
+            f"/api/keys/{key_id}/delete", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(user.get("/api/keys").json()["data"], [])
+
+        # Legacy key (exists in api_keys without api_key_secrets row) cannot be revealed.
+        import sqlite3, hashlib, time
+        with sqlite3.connect(self.db_path) as conn:
+            # Find this user's id and insert a legacy key row directly.
+            uid = conn.execute(
+                "SELECT id FROM users WHERE email = ?", ("keyslater@test.local",)
+            ).fetchone()[0]
+            legacy_hash = hashlib.sha256(b"sk-ost-legacy").hexdigest()
+            cur = conn.execute(
+                "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, created_at) "
+                "VALUES (?, 'Legacy Key', 'sk-ost-leg', ?, 1, ?)",
+                (uid, legacy_hash, int(time.time())),
+            )
+            legacy_id = cur.lastrowid
+            conn.commit()
+        keys = user.get("/api/keys").json()["data"]
+        legacy = [k for k in keys if k["id"] == legacy_id][0]
+        self.assertFalse(legacy["secret_stored"])
+        r = user.post(
+            f"/api/keys/{legacy_id}/reveal", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 404)
+
     def test_logout_csrf_import_validation_and_export_redaction(self) -> None:
         # Logout without CSRF must fail; with CSRF succeeds and clears cookies.
         u = TestClient(self.app)

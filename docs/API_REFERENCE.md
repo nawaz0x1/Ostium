@@ -127,8 +127,10 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 |---|---|
 | `GET /api/me` | `{"user": {...}, "wallet": {available_nano,reserved_nano,lifetime_topped_up_nano,lifetime_spent_nano}}` |
 | `GET /api/keys` | `{"data": [ApiKeyMeta...]}` (prefix/metadata only; never secret) |
-| `POST /api/keys` | `{name?, rpm_limit?, spend_limit_usd?, allowed_models?}` → `201 {"key": meta, "secret": "sk-ost-..."}` (secret shown once) |
-| `DELETE /api/keys/{id}` | revoke own key |
+| `POST /api/keys` | `{name?, rpm_limit?, spend_limit_usd?, allowed_models?}` → `201 {"key": meta, "secret": "sk-ost-..."}`; secret is also stored encrypted so the owner can copy it later |
+| `POST /api/keys/{id}/reveal` | CSRF-protected owner-only reveal/copy of the decrypted key secret (legacy keys without encrypted storage return 404; revoked keys 403) |
+| `DELETE /api/keys/{id}` | soft-revoke own key (keeps row/history; requests rejected immediately) |
+| `POST /api/keys/{id}/delete` | permanently delete own key (removes row + encrypted secret) |
 | `GET /api/usage?limit` | own recent `usage_events` metadata (tokens, charge, cost, margin, latency, affinity) |
 
 ### Admin API (staff session + CSRF; admin-only marked)
