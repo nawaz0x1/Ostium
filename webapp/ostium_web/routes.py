@@ -31,7 +31,7 @@ from .auth import (
     WebError,
 )
 from .config import Config, load_config
-from .crypto import EncryptionKey
+from .crypto import EncryptionKey, sha256_hex
 from .db import Database
 from .money import (
     MoneyError,
@@ -120,6 +120,8 @@ def _resolve_markup_bps(payload: dict[str, Any]) -> int | None:
             raise WebError(400, "markup_bps must be an integer") from exc
         if bps < 0:
             raise WebError(400, "markup_bps cannot be negative")
+        if bps > 100_000_000:
+            raise WebError(400, "markup_bps out of range")
         return bps
     pct = payload.get("markup_percent")
     if isinstance(pct, str) and pct.strip():
@@ -140,6 +142,8 @@ def _resolve_fixed_bucket(direct_nano: Any, per_million_str: Any) -> int | None:
             raise WebError(400, "fixed markup must be an integer") from exc
         if nano < 0:
             raise WebError(400, "fixed-point markup cannot be negative")
+        if nano > 9_223_372_036_854_775_807:
+            raise WebError(400, "fixed-point markup out of range")
         return nano
     if per_million_str is not None:
         if not isinstance(per_million_str, str):
@@ -413,9 +417,10 @@ def create_app(config: Config | None = None) -> FastAPI:
         try:
             verify_tok = store.create_email_token(user["id"], "verify", 86_400)
             log.info(
-                "created email verification token (dev log) email=%s verify_path=/auth/verify?token=%s",
+                "created email verification token (dev log) email=%s user_id=%s; "
+                "configure SMTP delivery or inspect email_tokens manually",
                 user["email"],
-                verify_tok,
+                user["id"],
             )
         except StoreError as exc:
             log.warning("failed to create email verify token: %s", exc.message)
@@ -447,11 +452,23 @@ def create_app(config: Config | None = None) -> FastAPI:
         token = extract_cookie(request, SESSION_COOKIE_NAME)
         if token:
             try:
+                auth = store.authenticate_session(token)
+            except StoreError:
+                auth = None
+            if auth is not None:
+                provided = (request.headers.get("x-csrf-token") or "").strip()
+                import hmac as _hmac
+
+                if not provided or not _hmac.compare_digest(
+                    sha256_hex(provided), auth["csrf_token_hash"]
+                ):
+                    raise WebError(403, "missing or invalid X-CSRF-Token header")
+            try:
                 store.delete_session(token)
             except StoreError:
                 pass
         response = JSONResponse(content={"ok": True})
-        clear_session_cookies(response)
+        clear_session_cookies(response, cfg.secure_cookies)
         return response
 
     @app.get("/auth/verify")
@@ -969,7 +986,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         staff = require_staff(request, store, True)
         body = _mapping(payload)
         reason = _require_str(body, "reason")
-        kind = body.get("kind") if isinstance(body.get("kind"), str) else "adjustment"
+        ip = client_ip(request)
         if body.get("set_balance_usd") is not None:
             raw = body.get("set_balance_usd")
             if not isinstance(raw, str):
@@ -978,27 +995,25 @@ def create_app(config: Config | None = None) -> FastAPI:
                 target_total = parse_usd_to_nano(raw)
             except MoneyError as exc:
                 raise WebError(400, str(exc)) from exc
-            wallet_now = store.get_wallet(target_user_id)
-            current_total = wallet_now["available_nano"] + wallet_now["reserved_nano"]
-            amount_nano = target_total - current_total
-            if amount_nano == 0:
-                return {"wallet": wallet_now}
-            kind = "adjustment"
-        else:
-            amount_raw = body.get("amount_usd")
-            if not isinstance(amount_raw, str):
-                raise WebError(400, "amount_usd or set_balance_usd is required")
-            try:
-                amount_nano = parse_usd_to_nano(amount_raw)
-            except MoneyError as exc:
-                raise WebError(400, str(exc)) from exc
+            wallet = store.set_user_balance(
+                staff["user"]["id"], target_user_id, target_total, reason, ip
+            )
+            return {"wallet": wallet}
+        amount_raw = body.get("amount_usd")
+        if not isinstance(amount_raw, str):
+            raise WebError(400, "amount_usd or set_balance_usd is required")
+        try:
+            amount_nano = parse_usd_to_nano(amount_raw)
+        except MoneyError as exc:
+            raise WebError(400, str(exc)) from exc
+        kind = body.get("kind") if isinstance(body.get("kind"), str) else "adjustment"
         wallet = store.adjust_user_credits(
             staff["user"]["id"],
             target_user_id,
             amount_nano,
             kind,
             reason,
-            client_ip(request),
+            ip,
         )
         return {"wallet": wallet}
 
@@ -1036,6 +1051,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             target_user_id,
             _require_str(body, "status"),
             _require_str(body, "reason"),
+            client_ip(request),
         )
         return {"user": updated}
 
@@ -1047,7 +1063,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         _assert_can_manage_target(staff, target_user_id, "change email of")
         body = _mapping(payload)
         updated = store.update_user_email(
-            staff["user"]["id"], target_user_id, _require_str(body, "email")
+            staff["user"]["id"], target_user_id, _require_str(body, "email"), client_ip(request)
         )
         return {"user": updated}
 
@@ -1063,7 +1079,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         staff = require_staff(request, store, True)
         body = _mapping(payload)
         note = store.add_user_note(
-            staff["user"]["id"], target_user_id, _require_str(body, "note")
+            staff["user"]["id"], target_user_id, _require_str(body, "note"), client_ip(request)
         )
         return JSONResponse(status_code=201, content=note)
 
@@ -1100,6 +1116,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             rpm_limit,
             spend_limit_nano,
             allowed,
+            client_ip(request),
         )
         return JSONResponse(status_code=201, content={"key": meta, "secret": secret})
 
@@ -1222,6 +1239,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                 raise WebError(400, "default_markup_bps must be an integer") from exc
             if default_bps < 0:
                 raise WebError(400, "markup_bps cannot be negative")
+            if default_bps > 100_000_000:
+                raise WebError(400, "markup_bps out of range")
         elif isinstance(body.get("default_markup_percent"), str) and body[
             "default_markup_percent"
         ].strip():

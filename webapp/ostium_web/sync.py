@@ -8,7 +8,10 @@ OpenRouter, Relace modality arrays, pricing_per_million, LiteLLM), and calls
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -18,6 +21,47 @@ from .store import Store, StoreError, normalise_rates
 
 class SyncError(Exception):
     pass
+
+
+def _validate_provider_url(url: str) -> None:
+    """SSRF guard: https/http only, rejects link-local/metadata/reserved targets and redirects."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise SyncError("provider base_url must be a valid http:// or https:// URL")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError as exc:
+        raise SyncError("provider base_url has an invalid port") from exc
+    try:
+        infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise SyncError(f"could not resolve provider host: {exc}") from exc
+    for info in infos:
+        addr = str(info[4][0])
+        try:
+            ip = ipaddress.ip_address(addr.split("%")[0])
+        except ValueError:
+            continue
+        # Loopback/private networks are allowed for self-hosted upstreams; block
+        # link-local (169.254.169.254 cloud metadata, fe80::), unspecified, multicast,
+        # and reserved address ranges.
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+            raise SyncError("provider base_url resolves to a disallowed network address")
+
+
+def _safe_headers(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        if any(c in k for c in ":\r\n ") or any(c in v for c in "\r\n"):
+            continue
+        if k.strip().lower() in ("host", "content-length", "transfer-encoding", "connection"):
+            continue
+        out[k.strip()] = v
+    return out
 
 
 def _model_info_to_dict(info: Any) -> dict[str, Any]:
@@ -48,22 +92,21 @@ def sync_provider_prices_via_http(
         raise SyncError(f"store error: {exc.message}") from exc
 
     url = f"{provider['base_url'].rstrip('/')}/models"
+    _validate_provider_url(url)
     timeout_s = max(min(provider["timeout_ms"], 60_000), 2_000) / 1000.0
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    if provider.get("extra_headers"):
-        headers.update({str(k): str(v) for k, v in provider["extra_headers"].items()})
+    headers.update(_safe_headers(provider.get("extra_headers")))
 
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout_s)
+        resp = requests.get(url, headers=headers, timeout=timeout_s, allow_redirects=False)
     except requests.RequestException as exc:
         raise SyncError(f"HTTP transport error calling upstream /models: {exc}") from exc
 
     if not (200 <= resp.status_code < 300):
-        preview = resp.text[:240] if resp.text else ""
         raise SyncError(
-            f"upstream {provider['slug']} returned HTTP {resp.status_code}: {preview}"
+            f"upstream {provider['slug']} returned HTTP {resp.status_code}"
         )
     try:
         payload = resp.json()
@@ -95,15 +138,15 @@ def test_provider_connectivity(store: Store, provider_id: int) -> dict[str, Any]
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    if provider.get("extra_headers"):
-        headers.update({str(k): str(v) for k, v in provider["extra_headers"].items()})
+    headers.update(_safe_headers(provider.get("extra_headers")))
     t0 = time.monotonic()
     ok = False
     status: int | None = None
     message = ""
     model_ids: list[str] = []
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout_s)
+        _validate_provider_url(url)
+        resp = requests.get(url, headers=headers, timeout=timeout_s, allow_redirects=False)
         status = resp.status_code
         latency_ms = (time.monotonic() - t0) * 1000.0
         if 200 <= resp.status_code < 300:
@@ -129,7 +172,7 @@ def test_provider_connectivity(store: Store, provider_id: int) -> dict[str, Any]
                 message = f"Connected (HTTP {resp.status_code}), response was not valid JSON"
         else:
             message = f"Upstream returned HTTP {resp.status_code}"
-    except requests.RequestException as exc:
+    except (requests.RequestException, SyncError) as exc:
         latency_ms = (time.monotonic() - t0) * 1000.0
         message = f"Connection failed: {exc}"
     store.record_provider_health(provider_id, ok, status, round(latency_ms, 2), message)

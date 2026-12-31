@@ -22,7 +22,16 @@ class Database:
     def __init__(self, db_path: str, migrations_dir: str | None = None) -> None:
         self.db_path = db_path
         self.migrations_dir = migrations_dir
-        if db_path != ":memory:" and not db_path.startswith("file:"):
+        self._uri = db_path.startswith("file:")
+        self._memory_keeper: sqlite3.Connection | None = None
+        if db_path == ":memory:":
+            # Shared-cache in-memory URI so every short-lived connection sees the same DB.
+            self.db_path = "file:ostium_memdb?mode=memory&cache=shared"
+            self._uri = True
+            self._memory_keeper = sqlite3.connect(
+                self.db_path, uri=True, check_same_thread=False
+            )
+        elif not self._uri:
             parent = Path(db_path).resolve().parent
             if parent and not parent.exists():
                 parent.mkdir(parents=True, exist_ok=True)
@@ -33,6 +42,7 @@ class Database:
             timeout=15.0,
             isolation_level=None,  # explicit transaction control
             check_same_thread=False,
+            uri=self._uri,
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")

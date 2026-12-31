@@ -32,6 +32,40 @@ from .db import Database, transaction
 
 VALID_CREDIT_KINDS = {"topup", "adjustment", "refund", "promo"}
 VALID_ROLES = {"user", "maintainer", "admin"}
+I64_MAX = 9_223_372_036_854_775_807
+MAX_MARKUP_BPS = 100_000_000
+
+
+def check_i64(value: Any, label: str, *, allow_negative: bool = False) -> int:
+    if isinstance(value, bool):
+        raise validation(f"{label} must be an integer")
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise validation(f"{label} must be an integer") from exc
+    if not allow_negative and n < 0:
+        raise validation(f"{label} cannot be negative")
+    if n < -I64_MAX - 1 or n > I64_MAX:
+        raise validation(f"{label} is out of range")
+    return n
+
+
+def validate_extra_headers(value: Any) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise validation("extra_headers must be an object of string headers")
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise validation("extra_headers keys and values must be strings")
+        ks = k.strip()
+        if not ks or any(c in ks for c in ":\r\n ") or any(c in v for c in "\r\n"):
+            raise validation("invalid extra_headers entry")
+        if ks.lower() in ("host", "content-length", "transfer-encoding", "connection"):
+            raise validation(f"extra_headers cannot set {ks}")
+        out[ks] = v.strip()
+    return out
 
 
 class StoreError(Exception):
@@ -120,16 +154,26 @@ def _bool_str(value: bool) -> str:
 def apply_markup_bps(cost_nano: int, markup_bps: int) -> int:
     if markup_bps < 0:
         raise validation("markup basis points cannot be negative")
+    if markup_bps > MAX_MARKUP_BPS:
+        raise validation("markup basis points out of range")
     if cost_nano <= 0:
         return 0
     numer = cost_nano * (10_000 + markup_bps) + 5_000
-    return numer // 10_000
+    out = numer // 10_000
+    if out > I64_MAX:
+        raise validation("markup result overflow")
+    return out
 
 
 def apply_hybrid_bucket(cost_nano: int, markup_bps: int, fixed_nano: int) -> int:
     if fixed_nano < 0:
         raise validation("fixed-point markup cannot be negative")
-    return apply_markup_bps(cost_nano, markup_bps) + fixed_nano
+    if fixed_nano > I64_MAX:
+        raise validation("fixed-point markup out of range")
+    out = apply_markup_bps(cost_nano, markup_bps) + fixed_nano
+    if out > I64_MAX:
+        raise validation("markup result overflow")
+    return out
 
 
 def compute_auto_markup_decision(
@@ -487,16 +531,24 @@ class Store:
             ).fetchone()
             if w is None:
                 raise not_found("wallet not found")
+            idem = f"signup_trial:{user_id}"
+            if conn.execute(
+                "SELECT id FROM ledger_entries WHERE idempotency_key = ?", (idem,)
+            ).fetchone() is not None:
+                return
             new_avail = w["available_nano"] + amount_nano
             balance_after = new_avail + w["reserved_nano"]
+            if new_avail > I64_MAX or balance_after > I64_MAX:
+                raise validation("wallet overflow")
             conn.execute(
                 "UPDATE wallets SET available_nano = ?, updated_at = ? WHERE user_id = ?",
                 (new_avail, now, user_id),
             )
             conn.execute(
                 "INSERT INTO ledger_entries (user_id, kind, amount_nano, balance_after_nano, "
-                "description, created_at) VALUES (?, 'promo', ?, ?, 'Signup trial credit', ?)",
-                (user_id, amount_nano, balance_after, now),
+                "description, idempotency_key, created_at) VALUES (?, 'promo', ?, ?, "
+                "'Signup trial credit', ?, ?)",
+                (user_id, amount_nano, balance_after, idem, now),
             )
 
     def get_wallet(self, user_id: int) -> dict[str, int]:
@@ -585,6 +637,82 @@ class Store:
             "lifetime_spent_nano": spent,
         }
 
+    def set_user_balance(
+        self,
+        actor_staff_id: int,
+        target_user_id: int,
+        target_total_nano: int,
+        reason: str,
+        ip: str | None = None,
+    ) -> dict[str, int]:
+        """Atomically sets a user's total balance via one audited adjustment entry."""
+        if target_total_nano < 0:
+            raise validation("target balance cannot be negative")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise validation("reason is required")
+        now = unix_now()
+        reserved = 0
+        lifetime_topped = 0
+        lifetime_spent = 0
+        new_avail = 0
+        with self.db.connect() as conn, transaction(conn):
+            w = conn.execute(
+                "SELECT available_nano, reserved_nano, lifetime_topped_up_nano, lifetime_spent_nano "
+                "FROM wallets WHERE user_id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if w is None:
+                raise not_found("target wallet not found")
+            reserved = w["reserved_nano"]
+            lifetime_topped = w["lifetime_topped_up_nano"]
+            lifetime_spent = w["lifetime_spent_nano"]
+            if target_total_nano < reserved:
+                raise validation("target balance cannot be below reserved funds")
+            new_avail = target_total_nano - reserved
+            amount_nano = new_avail - w["available_nano"]
+            if amount_nano != 0:
+                conn.execute(
+                    "UPDATE wallets SET available_nano = ?, updated_at = ? WHERE user_id = ?",
+                    (new_avail, now, target_user_id),
+                )
+                conn.execute(
+                    "INSERT INTO ledger_entries (user_id, kind, amount_nano, balance_after_nano, "
+                    "description, admin_id, created_at) VALUES (?, 'adjustment', ?, ?, ?, ?, ?)",
+                    (
+                        target_user_id,
+                        amount_nano,
+                        target_total_nano,
+                        clean_reason,
+                        actor_staff_id,
+                        now,
+                    ),
+                )
+                self._insert_audit_tx(
+                    conn,
+                    actor_staff_id,
+                    "wallet.credit_edit",
+                    "user",
+                    str(target_user_id),
+                    _json_compact(
+                        {
+                            "kind": "adjustment",
+                            "amount_nano": amount_nano,
+                            "balance_after_nano": target_total_nano,
+                            "reason": clean_reason,
+                        }
+                    ),
+                    ip,
+                    now,
+                )
+        return {
+            "user_id": target_user_id,
+            "available_nano": new_avail,
+            "reserved_nano": reserved,
+            "lifetime_topped_up_nano": lifetime_topped,
+            "lifetime_spent_nano": lifetime_spent,
+        }
+
     # ── API keys ────────────────────────────────────────────────────────────
 
     def create_api_key(
@@ -596,6 +724,10 @@ class Store:
         allowed_models: list[str] | None = None,
     ) -> tuple[dict[str, Any], str]:
         clean_name = name.strip() or "Default Key"
+        if rpm_limit is not None:
+            rpm_limit = check_i64(rpm_limit, "rpm_limit")
+        if spend_limit_nano is not None:
+            spend_limit_nano = check_i64(spend_limit_nano, "spend_limit_nano")
         raw_secret, prefix, key_hash = generate_api_key()
         allowed_json = _json_compact(allowed_models) if allowed_models is not None else None
         now = unix_now()
@@ -900,9 +1032,7 @@ class Store:
         ):
             val = src.get(key)
             if val is not None:
-                val = int(val)
-                if val < 0:
-                    raise validation(f"{key} cannot be negative")
+                val = check_i64(val, f"fixed_markup_{key}")
             out[key] = val
         return out
 
@@ -1668,7 +1798,9 @@ class Store:
         timeout_ms = max(int(updates.get("timeout_ms", existing["timeout_ms"])), 1000)
         enabled = bool(updates.get("enabled", existing["enabled"]))
         stream_usage = bool(updates.get("stream_usage", existing["stream_usage"]))
-        extra_headers = updates.get("extra_headers", existing["extra_headers"])
+        extra_headers = validate_extra_headers(
+            updates.get("extra_headers", existing["extra_headers"])
+        )
         extra_json = _json_compact(extra_headers) if extra_headers is not None else None
         api_key = updates.get("api_key")
         now = unix_now()
@@ -2040,6 +2172,12 @@ class Store:
             )
         return out
 
+    def _is_admin_tx(self, conn: sqlite3.Connection, user_id: int) -> bool:
+        row = conn.execute(
+            "SELECT role, status FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return bool(row and row["role"] == "admin" and row["status"] == "active")
+
     def admin_create_key_for_user(
         self,
         actor_staff_id: int,
@@ -2048,9 +2186,14 @@ class Store:
         rpm_limit: int | None,
         spend_limit_nano: int | None,
         allowed_models: list[str] | None,
+        ip: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        if self.get_user_by_id(user_id) is None:
+        target = self.get_user_by_id(user_id)
+        if target is None:
             raise not_found("target user not found")
+        with self.db.connect() as conn:
+            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can create keys for an admin account")
         meta, secret = self.create_api_key(
             user_id, name, rpm_limit, spend_limit_nano, allowed_models
         )
@@ -2062,7 +2205,7 @@ class Store:
                 "user",
                 str(user_id),
                 _json_compact({"key_id": meta["id"], "name": meta["name"]}),
-                None,
+                ip,
                 unix_now(),
             )
         return meta, secret
@@ -2157,7 +2300,12 @@ class Store:
             )
 
     def update_user_status(
-        self, actor_staff_id: int, target_user_id: int, status: str, reason: str
+        self,
+        actor_staff_id: int,
+        target_user_id: int,
+        status: str,
+        reason: str,
+        ip: str | None = None,
     ) -> dict[str, Any]:
         if status not in ("active", "suspended", "deleted"):
             raise validation("status must be 'active', 'suspended', or 'deleted'")
@@ -2172,6 +2320,8 @@ class Store:
             ).fetchone()
             if target is None:
                 raise not_found("target user not found")
+            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can change status of an admin account")
             if target["role"] == "admin" and target["status"] == "active" and status != "active":
                 active_admins = conn.execute(
                     "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'"
@@ -2192,7 +2342,7 @@ class Store:
                 _json_compact(
                     {"old_status": target["status"], "new_status": status, "reason": clean_reason}
                 ),
-                None,
+                ip,
                 now,
             )
         return {
@@ -2206,7 +2356,11 @@ class Store:
         }
 
     def update_user_email(
-        self, actor_staff_id: int, target_user_id: int, new_email: str
+        self,
+        actor_staff_id: int,
+        target_user_id: int,
+        new_email: str,
+        ip: str | None = None,
     ) -> dict[str, Any]:
         clean = new_email.strip().lower()
         if "@" not in clean or len(clean) < 3:
@@ -2219,6 +2373,8 @@ class Store:
             ).fetchone()
             if target is None:
                 raise not_found("target user not found")
+            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can change email of an admin account")
             try:
                 conn.execute(
                     "UPDATE users SET email = ?, email_verified_at = NULL, updated_at = ? WHERE id = ?",
@@ -2234,7 +2390,7 @@ class Store:
                 "user",
                 str(target_user_id),
                 _json_compact({"old_email": target["email"], "new_email": clean}),
-                None,
+                ip,
                 now,
             )
         return {
@@ -2267,7 +2423,9 @@ class Store:
             for r in rows
         ]
 
-    def add_user_note(self, actor_staff_id: int, user_id: int, note: str) -> dict[str, Any]:
+    def add_user_note(
+        self, actor_staff_id: int, user_id: int, note: str, ip: str | None = None
+    ) -> dict[str, Any]:
         clean = note.strip()
         if not clean:
             raise validation("note is required")
@@ -2287,7 +2445,7 @@ class Store:
                 "user",
                 str(user_id),
                 _json_compact({"note_id": note_id}),
-                None,
+                ip,
                 now,
             )
         return {
@@ -2318,9 +2476,14 @@ class Store:
                     "enabled": bool(r["enabled"]),
                     "timeout_ms": r["timeout_ms"],
                     "stream_usage": bool(r["stream_usage"]),
-                    "extra_headers": json.loads(r["extra_headers"]) if r["extra_headers"] else None,
                 }
                 if include_secrets:
+                    try:
+                        p["extra_headers"] = (
+                            json.loads(r["extra_headers"]) if r["extra_headers"] else None
+                        )
+                    except json.JSONDecodeError:
+                        p["extra_headers"] = None
                     try:
                         p["api_key"] = self.enc_key.decrypt(bytes(r["api_key_enc"]))
                     except Exception:
@@ -2486,14 +2649,33 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for k, v in settings.items():
-                    if not isinstance(k, str) or not isinstance(v, (str, int, float, bool)):
+                    if not isinstance(k, str) or not k.strip() or len(k) > 128:
                         raise validation(f"invalid setting entry: {k!r}")
+                    if isinstance(v, bool):
+                        sval = "true" if v else "false"
+                    elif isinstance(v, (str, int, float)):
+                        sval = str(v)
+                    else:
+                        raise validation(f"invalid setting value for {k!r}")
+                    if len(sval) > 4096:
+                        raise validation(f"setting value too large for {k!r}")
                     if k == "catalog_version":
                         continue
+                    if k in (
+                        "default_markup_bps",
+                        "default_fixed_input_nano",
+                        "default_fixed_output_nano",
+                        "default_fixed_cached_input_nano",
+                        "default_fixed_cache_write_nano",
+                    ):
+                        n = check_i64(sval, k)
+                        if k == "default_markup_bps" and n > MAX_MARKUP_BPS:
+                            raise validation("default_markup_bps out of range")
+                        sval = str(n)
                     conn.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        (k, str(v), now),
+                        (k, sval, now),
                     )
                     summary["settings_imported"] += 1
 
@@ -2511,8 +2693,9 @@ class Store:
                         raise validation(f"invalid provider entry: {slug or '?'}")
                     imported_slugs.add(slug)
                     existing = existing_providers.get(slug)
-                    extra = p.get("extra_headers")
-                    extra_json = _json_compact(extra) if isinstance(extra, dict) else None
+                    has_extra = "extra_headers" in p
+                    extra = validate_extra_headers(p.get("extra_headers")) if has_extra else None
+                    extra_json = _json_compact(extra) if extra is not None else None
                     enabled = 1 if bool(p.get("enabled", True)) else 0
                     timeout_ms = max(int(p.get("timeout_ms", 180_000) or 180_000), 1000)
                     stream_usage = 1 if bool(p.get("stream_usage", True)) else 0
@@ -2552,7 +2735,7 @@ class Store:
                                     enabled,
                                     timeout_ms,
                                     stream_usage,
-                                    extra_json,
+                                    extra_json if has_extra else existing["extra_headers"],
                                     now,
                                     existing["id"],
                                 ),
@@ -2567,7 +2750,7 @@ class Store:
                                     enabled,
                                     timeout_ms,
                                     stream_usage,
-                                    extra_json,
+                                    extra_json if has_extra else existing["extra_headers"],
                                     now,
                                     existing["id"],
                                 ),
@@ -2602,10 +2785,10 @@ class Store:
                             continue
                         pid = pid_row["id"]
                     rates = rates_dict(
-                        int(pm.get("cost_input_nano", 0) or 0),
-                        int(pm.get("cost_output_nano", 0) or 0),
-                        int(pm.get("cost_cached_input_nano", 0) or 0),
-                        int(pm.get("cost_cache_write_nano", 0) or 0),
+                        check_i64(pm.get("cost_input_nano", 0) or 0, "cost_input_nano"),
+                        check_i64(pm.get("cost_output_nano", 0) or 0, "cost_output_nano"),
+                        check_i64(pm.get("cost_cached_input_nano", 0) or 0, "cost_cached_input_nano"),
+                        check_i64(pm.get("cost_cache_write_nano", 0) or 0, "cost_cache_write_nano"),
                     )
                     source = pm.get("cost_source") if pm.get("cost_source") in ("manual", "synced") else "manual"
                     enabled = 1 if bool(pm.get("enabled", True)) else 0
@@ -2669,6 +2852,11 @@ class Store:
                     caps = m.get("capabilities", {})
                     caps_json = caps if isinstance(caps, str) else _json_compact(caps or {})
                     fixed = self._normalise_fixed_overrides(m.get("fixed_markup"))
+                    imp_markup = m.get("markup_bps")
+                    if imp_markup is not None:
+                        imp_markup = check_i64(imp_markup, "markup_bps")
+                        if imp_markup > MAX_MARKUP_BPS:
+                            raise validation("markup_bps out of range")
                     basis = m.get("auto_price_basis") if m.get("auto_price_basis") in ("max", "weighted") else "max"
                     fields = (
                         display_name,
@@ -2678,7 +2866,7 @@ class Store:
                         caps_json,
                         m.get("deprecation_date"),
                         1 if bool(m.get("auto_markup_enabled", False)) else 0,
-                        m.get("markup_bps"),
+                        imp_markup,
                         fixed["input_nano"],
                         fixed["output_nano"],
                         fixed["cached_input_nano"],
@@ -2733,9 +2921,23 @@ class Store:
                         if row is None:
                             continue
                         mid = row["id"]
-                    eff = int(price.get("effective_from") or now)
+                    eff = check_i64(price.get("effective_from") or now, "effective_from")
                     if (mid, eff) in existing_prices:
                         continue
+                    pm_bps = price.get("markup_bps")
+                    if pm_bps is not None:
+                        pm_bps = check_i64(pm_bps, "markup_bps")
+                        if pm_bps > MAX_MARKUP_BPS:
+                            raise validation("markup_bps out of range")
+                    fixed_price_vals = []
+                    for fk in (
+                        "fixed_input_nano",
+                        "fixed_output_nano",
+                        "fixed_cached_input_nano",
+                        "fixed_cache_write_nano",
+                    ):
+                        fv = price.get(fk)
+                        fixed_price_vals.append(check_i64(fv, fk) if fv is not None else None)
                     conn.execute(
                         "INSERT INTO model_prices (model_id, input_nano, output_nano, cached_input_nano, "
                         "cache_write_nano, source, markup_bps, fixed_input_nano, fixed_output_nano, "
@@ -2743,18 +2945,18 @@ class Store:
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             mid,
-                            int(price.get("input_nano", 0) or 0),
-                            int(price.get("output_nano", 0) or 0),
-                            int(price.get("cached_input_nano", 0) or 0),
-                            int(price.get("cache_write_nano", 0) or 0),
+                            check_i64(price.get("input_nano", 0) or 0, "input_nano"),
+                            check_i64(price.get("output_nano", 0) or 0, "output_nano"),
+                            check_i64(price.get("cached_input_nano", 0) or 0, "cached_input_nano"),
+                            check_i64(price.get("cache_write_nano", 0) or 0, "cache_write_nano"),
                             price.get("source")
                             if price.get("source") in ("manual", "auto_markup", "import")
                             else "import",
-                            price.get("markup_bps"),
-                            price.get("fixed_input_nano"),
-                            price.get("fixed_output_nano"),
-                            price.get("fixed_cached_input_nano"),
-                            price.get("fixed_cache_write_nano"),
+                            pm_bps,
+                            fixed_price_vals[0],
+                            fixed_price_vals[1],
+                            fixed_price_vals[2],
+                            fixed_price_vals[3],
                             eff,
                             actor_admin_id,
                             now,

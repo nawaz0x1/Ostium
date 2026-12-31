@@ -18,7 +18,7 @@
 <div class="staff-note">
   <strong>Access:</strong>
   Maintainers manage providers, price sync, catalog &amp; markup, targets, users, credits and API keys.
-  {% if is_admin %}Admins additionally control global settings, staff roles, user status, and config import/export.{% else %}Only admins can edit global settings, import config, change staff roles, or suspend users.{% endif %}
+  {% if is_admin %}Admins additionally control global settings, staff roles, user status, and config import/export.{% else %}Only admins can edit global settings, import config, change staff roles, or modify admin accounts.{% endif %}
   Every mutation is recorded in the audit log.
 </div>
 
@@ -741,17 +741,12 @@ function editModel(id) {
       { name: 'fixed_input_per_million', label: 'Fixed input override ($/1M, blank = global)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '' },
       { name: 'fixed_output_per_million', label: 'Fixed output override ($/1M, blank = global)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '' },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached override ($/1M, blank = global)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '' },
+      { name: 'fixed_cache_write_per_million', label: 'Fixed cache-write override ($/1M, blank = global)', value: fixed.cache_write_nano !== null && fixed.cache_write_nano !== undefined ? fmtRate(fixed.cache_write_nano) : '' },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
       { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: m.enabled },
       { name: 'sort_order', label: 'Sort order', type: 'number', value: m.sort_order },
     ],
-    onSubmit: (p) => {
-      if (!p.markup_percent) delete p.markup_percent;
-      if (!p.fixed_input_per_million) delete p.fixed_input_per_million;
-      if (!p.fixed_output_per_million) delete p.fixed_output_per_million;
-      if (!p.fixed_cached_input_per_million) delete p.fixed_cached_input_per_million;
-      return apiCall('/admin/api/models/' + id, p, 'PUT');
-    },
+    onSubmit: (p) => apiCall('/admin/api/models/' + id, p, 'PUT'),
   });
 }
 function editMarkup(id) {
@@ -759,19 +754,20 @@ function editMarkup(id) {
   if (!m) return;
   const fixed = m.fixed_markup || {};
   const s = ADMIN.settings || {};
-  const pct = m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : (s.default_markup_percent || '50');
+  const pct = m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : '';
   openFormModal({
     title: 'Auto-Markup — ' + m.slug,
     submitText: 'Save & Reprice',
     fields: [
-      { name: 'auto_markup_enabled', label: 'Enable automatic markup', type: 'checkbox', value: true },
-      { name: 'markup_percent', label: 'Percentage markup (%)', value: pct },
-      { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : (s.default_fixed_input_per_million || '0') },
-      { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : (s.default_fixed_output_per_million || '0') },
-      { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : (s.default_fixed_cached_input_per_million || '0') },
+      { name: 'auto_markup_enabled', label: 'Enable automatic markup', type: 'checkbox', value: m.auto_markup_enabled },
+      { name: 'markup_percent', label: 'Percentage markup (%)', value: pct, placeholder: 'blank = global ' + (s.default_markup_percent || '50') + '%', hint: 'Applies to input, output, cached and cache-write buckets.' },
+      { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_input_per_million || '0') },
+      { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_output_per_million || '0') },
+      { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_cached_input_per_million || '0') },
+      { name: 'fixed_cache_write_per_million', label: 'Fixed cache-write add-on ($/1M)', value: fixed.cache_write_nano !== null && fixed.cache_write_nano !== undefined ? fmtRate(fixed.cache_write_nano) : '', placeholder: 'inherit global: ' + (s.default_fixed_cache_write_per_million || '0') },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
     ],
-    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/auto-markup', { ...p, auto_markup_enabled: true }, 'POST'),
+    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/auto-markup', p, 'POST'),
   });
 }
 function editManualPrice(id) {
@@ -908,7 +904,7 @@ function keyLimitFields(k) {
     { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0, value: k.rpm_limit },
     { name: 'tpm_limit', label: 'Tokens / minute limit', type: 'number', min: 0, value: k.tpm_limit },
     { name: 'max_concurrent', label: 'Max concurrent streams', type: 'number', min: 0, value: k.max_concurrent },
-    { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD)', value: k.spend_limit_nano !== null && k.spend_limit_nano !== undefined ? fmtUsd(k.spend_limit_nano) : '' },
+    { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD, blank = no cap)', value: k.spend_limit_nano !== null && k.spend_limit_nano !== undefined ? fmtUsd(k.spend_limit_nano) : '' },
     { name: 'allowed_models', label: 'Allowed model slugs (comma-separated, blank = all)', wide: true, value: (k.allowed_models || []).join(', ') },
   ];
 }
@@ -922,7 +918,6 @@ function openEditKeyModal(keyId) {
         // convert unix seconds if user typed ms? keep seconds as documented
       } else { p.expires_at = null; }
       p.allowed_models = p.allowed_models.trim() ? p.allowed_models.split(',').map((s) => s.trim()).filter(Boolean) : null;
-      if (p.spend_limit_usd === '') delete p.spend_limit_usd;
       return apiCall('/admin/api/keys/' + keyId, p, 'PUT');
     },
   });

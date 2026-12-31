@@ -41,11 +41,14 @@ def extract_cookie(request: Request, name: str) -> str | None:
 
 
 def client_ip(request: Request) -> str:
-    # Trusted reverse proxy (Caddy) sets X-Forwarded-For; use first hop only.
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Uses the trusted reverse-proxy XFF hop only when the direct peer is loopback."""
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1", "localhost"):
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            # Right-most hop is appended by the trusted local proxy (resists client spoofing).
+            return xff.split(",")[-1].strip()
+    return peer
 
 
 def attach_session_cookies(
@@ -71,9 +74,11 @@ def attach_session_cookies(
     )
 
 
-def clear_session_cookies(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/", samesite="lax")
-    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="lax")
+def clear_session_cookies(response: Response, secure: bool = False) -> None:
+    response.delete_cookie(
+        SESSION_COOKIE_NAME, path="/", samesite="lax", secure=secure
+    )
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="lax", secure=secure)
 
 
 def require_user(request: Request, store: Store, verify_csrf: bool) -> dict[str, Any]:
@@ -128,5 +133,12 @@ class AuthRateLimiter:
                 return False
             q.append(now)
             if len(self._events) > 10_000:
-                self._events.clear()
+                # Evict only idle buckets instead of resetting every active limit.
+                stale = [
+                    k
+                    for k, events in self._events.items()
+                    if not events or events[-1] < cutoff
+                ]
+                for k in stale[:2000]:
+                    self._events.pop(k, None)
             return True

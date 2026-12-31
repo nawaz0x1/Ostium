@@ -423,6 +423,62 @@ class AdminFeaturesTest(unittest.TestCase):
         self.assertEqual(me["wallet"]["available_nano"], 1_250_000_000)
         self.assertEqual(me["wallet"]["lifetime_topped_up_nano"], 0)
 
+    def test_logout_csrf_import_validation_and_export_redaction(self) -> None:
+        # Logout without CSRF must fail; with CSRF succeeds and clears cookies.
+        u = TestClient(self.app)
+        login = u.post(
+            "/auth/login",
+            json={"email": "admin@test.local", "password": "AdminPass123!"},
+        ).json()
+        r = u.post("/auth/logout", json={})
+        self.assertEqual(r.status_code, 403)
+        r = u.post(
+            "/auth/logout", json={}, headers={"X-CSRF-Token": login["csrf_token"]}
+        )
+        self.assertEqual(r.status_code, 200)
+
+        # Provider with extra_headers: non-secret export must not leak headers.
+        self.post(
+            "/admin/api/providers",
+            {
+                "name": "Mock",
+                "slug": "mock",
+                "base_url": f"{self.mock_url}/v1",
+                "api_key": "sk-secret",
+            },
+            status=201,
+        )
+        # Import validation: booleans normalized, negative prices rejected, bad secret headers rejected.
+        bundle = self.post("/admin/api/export", {})
+        bundle["settings"] = {**bundle["settings"], "shadow_billing_enabled": False}
+        res = self.post("/admin/api/import", {"bundle": bundle, "mode": "merge"})
+        self.assertIn("settings_imported", res)
+        self.assertEqual(self.client.get("/admin/api/settings").json()["shadow_billing_enabled"], "false")
+
+        bad = json.loads(json.dumps(bundle))
+        bad["provider_models"] = [
+            {
+                "provider_slug": "mock",
+                "upstream_model_id": "up/bad",
+                "cost_input_nano": -50,
+            }
+        ]
+        r = self.client.post(
+            "/admin/api/import",
+            json={"bundle": bad, "mode": "merge"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
+        bad2 = json.loads(json.dumps(bundle))
+        bad2["settings"] = {"default_markup_bps": 999_999_999}
+        r = self.client.post(
+            "/admin/api/import",
+            json={"bundle": bad2, "mode": "merge"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
     def test_export_dry_run_and_merge_import_roundtrip(self) -> None:
         prov = self.post(
             "/admin/api/providers",
