@@ -15,7 +15,8 @@
 - **Users** create an account, browse your public model catalog with **your live prices** (`GET /v1/models`), mint `sk-ost-…` API keys, and call models through a drop-in OpenAI-compatible data plane (`POST /v1/chat/completions`, JSON + SSE streaming).
 - **Operators (`admin` / `maintainer`)** connect upstream providers (encrypted at rest with AES-256-GCM), attach one or more weighted providers per public model, and configure **manual prices** or **automatic provider price sync + 50% percentage markup + fixed-point (`in` / `out` / `cached`) add-ons**.
 
-> **Architecture & contributor docs:**
+> **Architecture, setup & contributor docs:**
+> - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, SDK examples, systemd, Caddy SSE config, and Litestream backups).
 > - [`AGENTS.md`](AGENTS.md) — **Developer & AI-Agent Architecture Guide** (crate boundaries, integer money invariants, auto-markup pipeline, cache-affinity routing, and M2–M5 extension points).
 > - [`docs/PLAN.md`](docs/PLAN.md) — Full product, database, billing, and milestone specification (M1–M5).
 > - Legacy single-binary C prototype remains tagged at [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha) (source retained in `src/` during M1/M2 verification).

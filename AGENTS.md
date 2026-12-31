@@ -1,7 +1,8 @@
 # Ostium — Agent & Contributor Architecture Guide
 
 > **Start here!** This guide explains how the Rust workspace is organized, the core financial/security invariants that must never be broken, how automatic provider price checking + percentage markup works, and where upcoming M2–M5 milestones plug in.
-> Full product & milestone specification: [`docs/PLAN.md`](docs/PLAN.md).
+> - Step-by-step local & production setup guide: [`docs/SETUP.md`](docs/SETUP.md)
+> - Full product & milestone specification: [`docs/PLAN.md`](docs/PLAN.md)
 
 ---
 
