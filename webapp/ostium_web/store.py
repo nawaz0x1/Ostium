@@ -1,0 +1,2872 @@
+"""SQLite repository translated from `crates/store` for the Python control plane.
+
+Critical invariants (keep in sync with `crates/store/src/lib.rs` and
+`docs/WEBAPP_TRANSITION.md`):
+
+* All money is integer nano-USD (`1 USD = 1_000_000_000 nano`); never floats.
+* `wallets.available_nano + wallets.reserved_nano == SUM(ledger_entries.amount_nano)`
+  — every wallet mutation writes a matching signed ledger row in the same tx.
+* Only active admins may change roles/settings; last active admin cannot be demoted;
+  role changes invalidate the target user's sessions and append an audit row.
+* Auto-markup: `round_half_up(cost * (10_000 + markup_bps) / 10_000) + fixed_nano`,
+  deduping `model_prices` and bumping `settings.catalog_version` only on change.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import sqlite3
+import time
+from typing import Any
+
+from .crypto import (
+    EncryptionKey,
+    generate_api_key,
+    generate_random_token,
+    hash_password,
+    sha256_hex,
+    verify_password,
+)
+from .db import Database, transaction
+
+VALID_CREDIT_KINDS = {"topup", "adjustment", "refund", "promo"}
+VALID_ROLES = {"user", "maintainer", "admin"}
+
+
+class StoreError(Exception):
+    """Domain error with a Rust-compatible kind for HTTP status mapping."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def validation(message: str) -> StoreError:
+    return StoreError("validation", message)
+
+
+def not_found(message: str) -> StoreError:
+    return StoreError("not_found", message)
+
+
+def conflict(message: str) -> StoreError:
+    return StoreError("conflict", message)
+
+
+def unauthorized(message: str) -> StoreError:
+    return StoreError("unauthorized", message)
+
+
+def forbidden(message: str) -> StoreError:
+    return StoreError("forbidden", message)
+
+
+def unix_now() -> int:
+    return int(time.time())
+
+
+def zero_rates() -> dict[str, int]:
+    return {
+        "input_nano": 0,
+        "output_nano": 0,
+        "cached_input_nano": 0,
+        "cache_write_nano": 0,
+    }
+
+
+def rates_dict(
+    input_nano: int = 0,
+    output_nano: int = 0,
+    cached_input_nano: int = 0,
+    cache_write_nano: int = 0,
+) -> dict[str, int]:
+    return {
+        "input_nano": int(input_nano),
+        "output_nano": int(output_nano),
+        "cached_input_nano": int(cached_input_nano),
+        "cache_write_nano": int(cache_write_nano),
+    }
+
+
+def normalise_rates(obj: Any) -> dict[str, int]:
+    """Accepts a TokenRates dataclass/object or plain dict and returns a rate dict."""
+    if obj is None:
+        return zero_rates()
+    if isinstance(obj, dict):
+        return rates_dict(
+            obj.get("input_nano", 0) or 0,
+            obj.get("output_nano", 0) or 0,
+            obj.get("cached_input_nano", 0) or 0,
+            obj.get("cache_write_nano", 0) or 0,
+        )
+    return rates_dict(
+        getattr(obj, "input_nano", 0) or 0,
+        getattr(obj, "output_nano", 0) or 0,
+        getattr(obj, "cached_input_nano", 0) or 0,
+        getattr(obj, "cache_write_nano", 0) or 0,
+    )
+
+
+def _json_compact(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _bool_str(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def apply_markup_bps(cost_nano: int, markup_bps: int) -> int:
+    if markup_bps < 0:
+        raise validation("markup basis points cannot be negative")
+    if cost_nano <= 0:
+        return 0
+    numer = cost_nano * (10_000 + markup_bps) + 5_000
+    return numer // 10_000
+
+
+def apply_hybrid_bucket(cost_nano: int, markup_bps: int, fixed_nano: int) -> int:
+    if fixed_nano < 0:
+        raise validation("fixed-point markup cannot be negative")
+    return apply_markup_bps(cost_nano, markup_bps) + fixed_nano
+
+
+def compute_auto_markup_decision(
+    targets: list[dict[str, Any]],
+    basis: str,
+    markup_bps: int,
+    fixed: dict[str, int],
+    existing_sell: dict[str, int] | None,
+    allow_zero_free: bool = False,
+) -> tuple[str, Any]:
+    """Returns `(kind, payload)` where kind is updated|unchanged|skipped_no_targets|
+    skipped_missing_upstream_cost and payload is TokenRates dict for updated/unchanged."""
+    active = [t for t in targets if int(t.get("weight", 0)) > 0]
+    if not active:
+        return "skipped_no_targets", None
+
+    if basis == "weighted":
+        total_w = sum(int(t["weight"]) for t in active)
+        base: dict[str, int] = {}
+        for key in ("input_nano", "output_nano", "cached_input_nano", "cache_write_nano"):
+            total = sum(max(int(t["cost"].get(key, 0)), 0) * int(t["weight"]) for t in active)
+            base[key] = (total + total_w // 2) // total_w
+    else:
+        base = {}
+        for key in ("input_nano", "output_nano", "cached_input_nano", "cache_write_nano"):
+            base[key] = max(max(int(t["cost"].get(key, 0)), 0) for t in active)
+
+    if base["input_nano"] == 0 and base["output_nano"] == 0 and not allow_zero_free:
+        return "skipped_missing_upstream_cost", None
+
+    computed = rates_dict(
+        apply_hybrid_bucket(base["input_nano"], markup_bps, fixed["input_nano"]),
+        apply_hybrid_bucket(base["output_nano"], markup_bps, fixed["output_nano"]),
+        apply_hybrid_bucket(base["cached_input_nano"], markup_bps, fixed["cached_input_nano"]),
+        apply_hybrid_bucket(base["cache_write_nano"], markup_bps, fixed["cache_write_nano"]),
+    )
+    if existing_sell is not None and normalise_rates(existing_sell) == computed:
+        return "unchanged", computed
+    return "updated", computed
+
+
+class Store:
+    def __init__(self, db: Database, enc_key: EncryptionKey) -> None:
+        self.db = db
+        self.enc_key = enc_key
+
+    # ── Settings & catalog version ──────────────────────────────────────────
+
+    def get_setting(self, key: str) -> str | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def update_settings(
+        self, actor_admin_id: int, updates: list[tuple[str, str]], ip: str | None = None
+    ) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            for k, v in updates:
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (k, v, now),
+                )
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_admin_id,
+                "settings.update",
+                "settings",
+                None,
+                _json_compact({"keys": [[k, v] for k, v in updates]}),
+                ip,
+                now,
+            )
+
+    @staticmethod
+    def _bump_catalog_version_tx(conn: sqlite3.Connection, now: int) -> int:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'catalog_version'").fetchone()
+        try:
+            current = int(row["value"]) if row else 1
+        except (TypeError, ValueError):
+            current = 1
+        nxt = current + 1
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('catalog_version', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (str(nxt), now),
+        )
+        return nxt
+
+    @staticmethod
+    def _insert_audit_tx(
+        conn: sqlite3.Connection,
+        admin_id: int,
+        action: str,
+        target_type: str | None,
+        target_id: str | None,
+        details: str,
+        ip: str | None,
+        now: int,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, details, ip, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (admin_id, action, target_type, target_id, details, ip, now),
+        )
+
+    # ── Users, sessions, email tokens, roles ────────────────────────────────
+
+    @staticmethod
+    def _map_user_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "role": row["role"],
+            "status": row["status"],
+            "email_verified_at": row["email_verified_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def seed_admin_if_needed(self, email: str, password: str) -> dict[str, Any]:
+        existing = self.get_user_by_email(email)
+        if existing is not None:
+            return existing
+        return self.create_user(email, password, "admin", True)
+
+    def create_user(
+        self, email: str, password: str, role: str = "user", verified: bool = False
+    ) -> dict[str, Any]:
+        clean_email = email.strip().lower()
+        if "@" not in clean_email or len(clean_email) < 3:
+            raise validation("invalid email address")
+        if len(password) < 8:
+            raise validation("password must be at least 8 characters")
+        if role not in VALID_ROLES:
+            raise validation("invalid role")
+        pw_hash = hash_password(password)
+        now = unix_now()
+        verified_at = now if verified else None
+        with self.db.connect() as conn, transaction(conn):
+            dup = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if dup is not None:
+                raise conflict("email is already registered")
+            cur = conn.execute(
+                "INSERT INTO users (email, password_hash, role, status, email_verified_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+                (clean_email, pw_hash, role, verified_at, now, now),
+            )
+            user_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO wallets (user_id, available_nano, reserved_nano, lifetime_topped_up_nano, "
+                "lifetime_spent_nano, updated_at) VALUES (?, 0, 0, 0, 0, ?)",
+                (user_id, now),
+            )
+        return {
+            "id": user_id,
+            "email": clean_email,
+            "role": role,
+            "status": "active",
+            "email_verified_at": verified_at,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at, updated_at "
+                "FROM users WHERE email = ?",
+                (email.strip(),),
+            ).fetchone()
+            return self._map_user_row(row) if row else None
+
+    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at, updated_at "
+                "FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return self._map_user_row(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at, updated_at "
+                "FROM users ORDER BY id ASC"
+            ).fetchall()
+            return [self._map_user_row(r) for r in rows]
+
+    def authenticate_user(self, email: str, password: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, password_hash, role, status, email_verified_at, created_at, updated_at "
+                "FROM users WHERE email = ?",
+                (email.strip(),),
+            ).fetchone()
+        if row is None:
+            raise unauthorized("invalid email or password")
+        if row["status"] != "active":
+            raise forbidden(f"account is {row['status']}")
+        pw_hash = row["password_hash"]
+        if not pw_hash or not verify_password(password, pw_hash):
+            raise unauthorized("invalid email or password")
+        return self._map_user_row(row)
+
+    def create_session(
+        self, user_id: int, ttl_sec: int, ip: str | None = None, user_agent: str | None = None
+    ) -> tuple[str, str]:
+        raw_session, session_hash = generate_random_token()
+        raw_csrf, csrf_hash = generate_random_token()
+        now = unix_now()
+        expires_at = now + max(ttl_sec, 300)
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_token_hash, ip, user_agent, "
+                "created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_hash, user_id, csrf_hash, ip, user_agent, now, now, expires_at),
+            )
+        return raw_session, raw_csrf
+
+    def authenticate_session(self, raw_session_token: str) -> dict[str, Any] | None:
+        token_hash = sha256_hex(raw_session_token.strip())
+        now = unix_now()
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT s.csrf_token_hash, u.id, u.email, u.role, u.status, u.email_verified_at, "
+                "u.created_at, u.updated_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token_hash = ? AND s.expires_at > ? AND u.status = 'active'",
+                (token_hash, now),
+            ).fetchone()
+            if row is None:
+                return None
+            user = self._map_user_row(row)
+            # map_user_row reads role/status keys present in the join alias (`role`, `status`)
+            return {"user": user, "csrf_token_hash": row["csrf_token_hash"]}
+
+    def delete_session(self, raw_session_token: str) -> None:
+        token_hash = sha256_hex(raw_session_token.strip())
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    def create_email_token(self, user_id: int, kind: str, ttl_sec: int) -> str:
+        if kind not in ("verify", "reset"):
+            raise validation("invalid email token kind")
+        raw, token_hash = generate_random_token()
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "INSERT INTO email_tokens (user_id, kind, token_hash, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, kind, token_hash, now + ttl_sec, now),
+            )
+        return raw
+
+    def consume_verify_email_token(self, raw_token: str) -> int:
+        token_hash = sha256_hex(raw_token.strip())
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT id, user_id FROM email_tokens WHERE token_hash = ? AND kind = 'verify' "
+                "AND used_at IS NULL AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+            if row is None:
+                raise validation("invalid or expired verification token")
+            conn.execute("UPDATE email_tokens SET used_at = ? WHERE id = ?", (now, row["id"]))
+            conn.execute(
+                "UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ? WHERE id = ?",
+                (now, now, row["user_id"]),
+            )
+            return row["user_id"]
+
+    def change_user_role(
+        self,
+        actor_admin_id: int,
+        target_user_id: int,
+        new_role: str,
+        reason: str,
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise validation("reason is required for role changes")
+        if new_role not in VALID_ROLES:
+            raise validation("role must be 'user', 'maintainer', or 'admin'")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            actor = conn.execute(
+                "SELECT role, status FROM users WHERE id = ?", (actor_admin_id,)
+            ).fetchone()
+            if actor is None:
+                raise unauthorized("actor not found")
+            if actor["role"] != "admin" or actor["status"] != "active":
+                raise forbidden("only an active admin can change staff roles")
+            target = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at, updated_at "
+                "FROM users WHERE id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                raise not_found("target user not found")
+            old_role = target["role"]
+            target_status = target["status"]
+            if old_role == "admin" and new_role != "admin" and target_status == "active":
+                active_admins = conn.execute(
+                    "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'"
+                ).fetchone()["n"]
+                if active_admins <= 1:
+                    raise validation("cannot demote the last active admin")
+            conn.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
+                (new_role, now, target_user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._insert_audit_tx(
+                conn,
+                actor_admin_id,
+                "user.role_change",
+                "user",
+                str(target_user_id),
+                _json_compact(
+                    {"old_role": old_role, "new_role": new_role, "reason": clean_reason}
+                ),
+                ip,
+                now,
+            )
+        return {
+            "id": target_user_id,
+            "email": target["email"],
+            "role": new_role,
+            "status": target_status,
+            "email_verified_at": target["email_verified_at"],
+            "created_at": target["created_at"],
+            "updated_at": now,
+        }
+
+    # ── Wallets & audited credit adjustments ────────────────────────────────
+
+    def apply_signup_trial_credit(self, user_id: int, amount_nano: int) -> None:
+        """Credits a verified-trial amount as a `promo` ledger entry (no admin actor)."""
+        if amount_nano <= 0:
+            return
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            w = conn.execute(
+                "SELECT available_nano, reserved_nano FROM wallets WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if w is None:
+                raise not_found("wallet not found")
+            new_avail = w["available_nano"] + amount_nano
+            balance_after = new_avail + w["reserved_nano"]
+            conn.execute(
+                "UPDATE wallets SET available_nano = ?, updated_at = ? WHERE user_id = ?",
+                (new_avail, now, user_id),
+            )
+            conn.execute(
+                "INSERT INTO ledger_entries (user_id, kind, amount_nano, balance_after_nano, "
+                "description, created_at) VALUES (?, 'promo', ?, ?, 'Signup trial credit', ?)",
+                (user_id, amount_nano, balance_after, now),
+            )
+
+    def get_wallet(self, user_id: int) -> dict[str, int]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, available_nano, reserved_nano, lifetime_topped_up_nano, "
+                "lifetime_spent_nano FROM wallets WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            raise not_found(f"wallet not found for user {user_id}")
+        return {
+            "user_id": row["user_id"],
+            "available_nano": row["available_nano"],
+            "reserved_nano": row["reserved_nano"],
+            "lifetime_topped_up_nano": row["lifetime_topped_up_nano"],
+            "lifetime_spent_nano": row["lifetime_spent_nano"],
+        }
+
+    def adjust_user_credits(
+        self,
+        actor_staff_id: int,
+        target_user_id: int,
+        amount_nano: int,
+        kind: str,
+        reason: str,
+        ip: str | None = None,
+    ) -> dict[str, int]:
+        if kind not in VALID_CREDIT_KINDS:
+            raise validation("invalid ledger credit kind")
+        if amount_nano == 0:
+            raise validation("amount cannot be zero")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise validation("reason is required")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            w = conn.execute(
+                "SELECT available_nano, reserved_nano, lifetime_topped_up_nano, lifetime_spent_nano "
+                "FROM wallets WHERE user_id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if w is None:
+                raise not_found("target wallet not found")
+            avail = w["available_nano"]
+            reserved = w["reserved_nano"]
+            topped = w["lifetime_topped_up_nano"]
+            spent = w["lifetime_spent_nano"]
+            new_avail = avail + amount_nano
+            if new_avail > 9_223_372_036_854_775_807 or new_avail < -9_223_372_036_854_775_808:
+                raise validation("wallet overflow")
+            new_topped = topped + amount_nano if kind == "topup" and amount_nano > 0 else topped
+            balance_after = new_avail + reserved
+            conn.execute(
+                "UPDATE wallets SET available_nano = ?, lifetime_topped_up_nano = ?, updated_at = ? "
+                "WHERE user_id = ?",
+                (new_avail, new_topped, now, target_user_id),
+            )
+            conn.execute(
+                "INSERT INTO ledger_entries (user_id, kind, amount_nano, balance_after_nano, "
+                "description, admin_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (target_user_id, kind, amount_nano, balance_after, clean_reason, actor_staff_id, now),
+            )
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "wallet.credit_edit",
+                "user",
+                str(target_user_id),
+                _json_compact(
+                    {
+                        "kind": kind,
+                        "amount_nano": amount_nano,
+                        "balance_after_nano": balance_after,
+                        "reason": clean_reason,
+                    }
+                ),
+                ip,
+                now,
+            )
+        return {
+            "user_id": target_user_id,
+            "available_nano": new_avail,
+            "reserved_nano": reserved,
+            "lifetime_topped_up_nano": new_topped,
+            "lifetime_spent_nano": spent,
+        }
+
+    # ── API keys ────────────────────────────────────────────────────────────
+
+    def create_api_key(
+        self,
+        user_id: int,
+        name: str,
+        rpm_limit: int | None = None,
+        spend_limit_nano: int | None = None,
+        allowed_models: list[str] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        clean_name = name.strip() or "Default Key"
+        raw_secret, prefix, key_hash = generate_api_key()
+        allowed_json = _json_compact(allowed_models) if allowed_models is not None else None
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
+                "allowed_model_ids, rpm_limit, spend_limit_nano, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                (user_id, clean_name, prefix, key_hash, allowed_json, rpm_limit, spend_limit_nano, now),
+            )
+            key_id = cur.lastrowid
+        meta = {
+            "id": key_id,
+            "user_id": user_id,
+            "name": clean_name,
+            "key_prefix": prefix,
+            "enabled": True,
+            "expires_at": None,
+            "allowed_models": allowed_models,
+            "rpm_limit": rpm_limit,
+            "spend_limit_nano": spend_limit_nano,
+            "spent_nano": 0,
+            "last_used_at": None,
+            "created_at": now,
+            "revoked_at": None,
+        }
+        return meta, raw_secret
+
+    def list_user_api_keys(self, user_id: int) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, user_id, name, key_prefix, enabled, expires_at, allowed_model_ids, "
+                "rpm_limit, spend_limit_nano, spent_nano, last_used_at, created_at, revoked_at "
+                "FROM api_keys WHERE user_id = ? ORDER BY id DESC",
+                (user_id,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            allowed = None
+            if r["allowed_model_ids"]:
+                try:
+                    allowed = json.loads(r["allowed_model_ids"])
+                except json.JSONDecodeError:
+                    allowed = None
+            out.append(
+                {
+                    "id": r["id"],
+                    "user_id": r["user_id"],
+                    "name": r["name"],
+                    "key_prefix": r["key_prefix"],
+                    "enabled": bool(r["enabled"]),
+                    "expires_at": r["expires_at"],
+                    "allowed_models": allowed,
+                    "rpm_limit": r["rpm_limit"],
+                    "spend_limit_nano": r["spend_limit_nano"],
+                    "spent_nano": r["spent_nano"],
+                    "last_used_at": r["last_used_at"],
+                    "created_at": r["created_at"],
+                    "revoked_at": r["revoked_at"],
+                }
+            )
+        return out
+
+    def revoke_api_key(self, user_id: int, key_id: int) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE api_keys SET enabled = 0, revoked_at = COALESCE(revoked_at, ?) "
+                "WHERE id = ? AND user_id = ?",
+                (now, key_id, user_id),
+            )
+            if cur.rowcount == 0:
+                raise not_found("API key not found")
+
+    # ── Providers & provider models ─────────────────────────────────────────
+
+    @staticmethod
+    def _map_provider_row(row: sqlite3.Row) -> dict[str, Any]:
+        hdrs = None
+        if row["extra_headers"]:
+            try:
+                hdrs = json.loads(row["extra_headers"])
+            except json.JSONDecodeError:
+                hdrs = None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "slug": row["slug"],
+            "base_url": row["base_url"],
+            "kind": row["kind"],
+            "enabled": bool(row["enabled"]),
+            "timeout_ms": row["timeout_ms"],
+            "stream_usage": bool(row["stream_usage"]),
+            "extra_headers": hdrs,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_provider(
+        self,
+        actor_staff_id: int,
+        name: str,
+        slug: str,
+        base_url: str,
+        api_key: str,
+        timeout_ms: int = 180_000,
+        stream_usage: bool = True,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_slug = slug.strip().lower()
+        clean_name = name.strip()
+        clean_url = base_url.strip().rstrip("/")
+        if not clean_slug or not clean_name:
+            raise validation("provider name and slug are required")
+        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            raise validation("provider base_url must start with http:// or https://")
+        timeout_ms = max(int(timeout_ms), 1000)
+        encrypted = self.enc_key.encrypt(api_key.strip())
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            try:
+                cur = conn.execute(
+                    "INSERT INTO providers (name, slug, base_url, api_key_enc, kind, enabled, "
+                    "timeout_ms, stream_usage, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'openai', ?, ?, ?, ?, ?)",
+                    (
+                        clean_name,
+                        clean_slug,
+                        clean_url,
+                        sqlite3.Binary(encrypted),
+                        1 if enabled else 0,
+                        timeout_ms,
+                        1 if stream_usage else 0,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise conflict("provider slug is already in use") from exc
+            provider_id = cur.lastrowid
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "provider.create",
+                "provider",
+                str(provider_id),
+                _json_compact({"slug": clean_slug, "base_url": clean_url}),
+                None,
+                now,
+            )
+        return {
+            "id": provider_id,
+            "name": clean_name,
+            "slug": clean_slug,
+            "base_url": clean_url,
+            "kind": "openai",
+            "enabled": bool(enabled),
+            "timeout_ms": timeout_ms,
+            "stream_usage": bool(stream_usage),
+            "extra_headers": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def list_providers(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT p.id, p.name, p.slug, p.base_url, p.kind, p.enabled, p.timeout_ms, "
+                "p.stream_usage, p.extra_headers, p.created_at, p.updated_at, "
+                "h.alive AS health_alive, h.last_status AS health_status, h.latency_ms AS health_latency_ms, "
+                "h.message AS health_message, h.checked_at AS health_checked_at "
+                "FROM providers p LEFT JOIN provider_health h ON h.provider_id = p.id ORDER BY p.id ASC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            rec = self._map_provider_row(r)
+            rec["health"] = (
+                {
+                    "alive": bool(r["health_alive"]),
+                    "status": r["health_status"],
+                    "latency_ms": r["health_latency_ms"],
+                    "message": r["health_message"],
+                    "checked_at": r["health_checked_at"],
+                }
+                if r["health_checked_at"] is not None
+                else None
+            )
+            out.append(rec)
+        return out
+
+    def get_provider_with_secret(self, provider_id: int) -> tuple[dict[str, Any], str]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, name, slug, base_url, api_key_enc, kind, enabled, timeout_ms, "
+                "stream_usage, extra_headers, created_at, updated_at FROM providers WHERE id = ?",
+                (provider_id,),
+            ).fetchone()
+        if row is None:
+            raise not_found(f"provider {provider_id} not found")
+        blob = bytes(row["api_key_enc"])
+        secret = self.enc_key.decrypt(blob)
+        return self._map_provider_row(row), secret
+
+    def upsert_provider_model_manual(
+        self,
+        actor_staff_id: int,
+        provider_id: int,
+        upstream_model_id: str,
+        cost: dict[str, int],
+        context_length: int | None,
+        max_output_tokens: int | None,
+        enabled: bool = True,
+    ) -> int:
+        clean_id = upstream_model_id.strip()
+        if not clean_id:
+            raise validation("upstream_model_id is required")
+        cost = normalise_rates(cost)
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM providers WHERE id = ?", (provider_id,)).fetchone() is None:
+                raise not_found(f"provider {provider_id} not found")
+            conn.execute(
+                "INSERT INTO provider_models (provider_id, upstream_model_id, enabled, "
+                "context_length, max_output_tokens, cost_input_nano, cost_output_nano, "
+                "cost_cached_input_nano, cost_cache_write_nano, cost_source, cost_effective_from) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?) "
+                "ON CONFLICT(provider_id, upstream_model_id) DO UPDATE SET "
+                "enabled = excluded.enabled, "
+                "context_length = COALESCE(excluded.context_length, provider_models.context_length), "
+                "max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens), "
+                "cost_input_nano = excluded.cost_input_nano, "
+                "cost_output_nano = excluded.cost_output_nano, "
+                "cost_cached_input_nano = excluded.cost_cached_input_nano, "
+                "cost_cache_write_nano = excluded.cost_cache_write_nano, "
+                "cost_source = 'manual', cost_effective_from = excluded.cost_effective_from",
+                (
+                    provider_id,
+                    clean_id,
+                    1 if enabled else 0,
+                    context_length,
+                    max_output_tokens,
+                    cost["input_nano"],
+                    cost["output_nano"],
+                    cost["cached_input_nano"],
+                    cost["cache_write_nano"],
+                    now,
+                ),
+            )
+            pm_id = conn.execute(
+                "SELECT id FROM provider_models WHERE provider_id = ? AND upstream_model_id = ?",
+                (provider_id, clean_id),
+            ).fetchone()["id"]
+            self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            self._bump_catalog_version_tx(conn, now)
+        return pm_id
+
+    def list_provider_models(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT pm.id, pm.provider_id, p.slug AS provider_slug, p.name AS provider_name, "
+                "pm.upstream_model_id, pm.enabled, pm.context_length, pm.max_output_tokens, "
+                "pm.cost_input_nano, pm.cost_output_nano, pm.cost_cached_input_nano, "
+                "pm.cost_cache_write_nano, pm.cost_source, pm.cost_synced_at, pm.cost_effective_from "
+                "FROM provider_models pm JOIN providers p ON p.id = pm.provider_id "
+                "ORDER BY p.slug ASC, pm.upstream_model_id ASC"
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "provider_id": r["provider_id"],
+                "provider_slug": r["provider_slug"],
+                "provider_name": r["provider_name"],
+                "upstream_model_id": r["upstream_model_id"],
+                "enabled": bool(r["enabled"]),
+                "context_length": r["context_length"],
+                "max_output_tokens": r["max_output_tokens"],
+                "cost": rates_dict(
+                    r["cost_input_nano"],
+                    r["cost_output_nano"],
+                    r["cost_cached_input_nano"],
+                    r["cost_cache_write_nano"],
+                ),
+                "cost_source": r["cost_source"],
+                "cost_synced_at": r["cost_synced_at"],
+                "cost_effective_from": r["cost_effective_from"],
+            }
+            for r in rows
+        ]
+
+    # ── Public catalog, targets, manual prices & auto-markup ────────────────
+
+    @staticmethod
+    def _normalise_fixed_overrides(overrides: dict[str, Any] | None) -> dict[str, int | None]:
+        src = overrides or {}
+        out: dict[str, int | None] = {}
+        for key in (
+            "input_nano",
+            "output_nano",
+            "cached_input_nano",
+            "cache_write_nano",
+        ):
+            val = src.get(key)
+            if val is not None:
+                val = int(val)
+                if val < 0:
+                    raise validation(f"{key} cannot be negative")
+            out[key] = val
+        return out
+
+    def create_public_model(
+        self,
+        actor_staff_id: int,
+        slug: str,
+        display_name: str,
+        description: str | None,
+        context_length: int | None,
+        max_output_tokens: int | None,
+        capabilities: dict[str, Any] | None,
+        initial_sell_rates: dict[str, int] | None,
+        auto_markup_enabled: bool,
+        markup_bps: int | None,
+        fixed_markup: dict[str, Any] | None,
+        auto_price_basis: str,
+        enabled: bool,
+        sort_order: int,
+    ) -> int:
+        clean_slug = slug.strip()
+        clean_name = display_name.strip()
+        if not clean_slug or not clean_name:
+            raise validation("model slug and display_name are required")
+        if markup_bps is not None and int(markup_bps) < 0:
+            raise validation("markup_bps cannot be negative")
+        if auto_price_basis not in ("max", "weighted"):
+            auto_price_basis = "max"
+        fixed = self._normalise_fixed_overrides(fixed_markup)
+        caps_json = _json_compact(capabilities or {})
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM models WHERE slug = ?", (clean_slug,)).fetchone() is not None:
+                raise conflict("model slug is already in use")
+            cur = conn.execute(
+                "INSERT INTO models (slug, display_name, description, context_length, max_output_tokens, "
+                "capabilities, auto_markup_enabled, markup_bps, fixed_markup_input_nano, "
+                "fixed_markup_output_nano, fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, "
+                "auto_price_basis, enabled, sort_order, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    clean_slug,
+                    clean_name,
+                    description,
+                    context_length,
+                    max_output_tokens,
+                    caps_json,
+                    1 if auto_markup_enabled else 0,
+                    markup_bps,
+                    fixed["input_nano"],
+                    fixed["output_nano"],
+                    fixed["cached_input_nano"],
+                    fixed["cache_write_nano"],
+                    auto_price_basis,
+                    1 if enabled else 0,
+                    int(sort_order),
+                    now,
+                    now,
+                ),
+            )
+            model_id = cur.lastrowid
+            if initial_sell_rates is not None:
+                sell = normalise_rates(initial_sell_rates)
+                conn.execute(
+                    "INSERT INTO model_prices (model_id, input_nano, output_nano, cached_input_nano, "
+                    "cache_write_nano, source, markup_bps, effective_from, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'manual', NULL, ?, ?, ?)",
+                    (
+                        model_id,
+                        sell["input_nano"],
+                        sell["output_nano"],
+                        sell["cached_input_nano"],
+                        sell["cache_write_nano"],
+                        now,
+                        actor_staff_id,
+                        now,
+                    ),
+                )
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.create",
+                "model",
+                str(model_id),
+                _json_compact(
+                    {
+                        "slug": clean_slug,
+                        "auto_markup_enabled": auto_markup_enabled,
+                        "markup_bps": markup_bps,
+                        "fixed_markup": fixed,
+                        "auto_price_basis": auto_price_basis,
+                    }
+                ),
+                None,
+                now,
+            )
+        return model_id
+
+    def configure_model_auto_markup(
+        self,
+        actor_staff_id: int,
+        model_id: int,
+        auto_markup_enabled: bool,
+        markup_bps: int | None,
+        fixed_markup: dict[str, Any] | None,
+        basis: str,
+    ) -> dict[str, Any]:
+        if markup_bps is not None and int(markup_bps) < 0:
+            raise validation("markup_bps cannot be negative")
+        if basis not in ("max", "weighted"):
+            basis = "max"
+        fixed = self._normalise_fixed_overrides(fixed_markup)
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE models SET auto_markup_enabled = ?, markup_bps = ?, "
+                "fixed_markup_input_nano = ?, fixed_markup_output_nano = ?, "
+                "fixed_markup_cached_input_nano = ?, fixed_markup_cache_write_nano = ?, "
+                "auto_price_basis = ?, updated_at = ? WHERE id = ?",
+                (
+                    1 if auto_markup_enabled else 0,
+                    markup_bps,
+                    fixed["input_nano"],
+                    fixed["output_nano"],
+                    fixed["cached_input_nano"],
+                    fixed["cache_write_nano"],
+                    basis,
+                    now,
+                    model_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise not_found(f"model {model_id} not found")
+            if auto_markup_enabled:
+                report = self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            else:
+                report = {"models_checked": 0, "models_repriced": 0, "models_unchanged": 0, "warnings": []}
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.auto_markup_config",
+                "model",
+                str(model_id),
+                _json_compact(
+                    {
+                        "auto_markup_enabled": auto_markup_enabled,
+                        "markup_bps": markup_bps,
+                        "fixed_markup": fixed,
+                        "auto_price_basis": basis,
+                        "models_repriced": report["models_repriced"],
+                    }
+                ),
+                None,
+                now,
+            )
+        return report
+
+    def set_model_manual_price(
+        self,
+        actor_staff_id: int,
+        model_id: int,
+        sell: dict[str, int],
+        disable_auto_markup: bool,
+    ) -> None:
+        sell = normalise_rates(sell)
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM models WHERE id = ?", (model_id,)).fetchone() is None:
+                raise not_found(f"model {model_id} not found")
+            if disable_auto_markup:
+                conn.execute(
+                    "UPDATE models SET auto_markup_enabled = 0, updated_at = ? WHERE id = ?",
+                    (now, model_id),
+                )
+            conn.execute(
+                "INSERT INTO model_prices (model_id, input_nano, output_nano, cached_input_nano, "
+                "cache_write_nano, source, markup_bps, effective_from, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'manual', NULL, ?, ?, ?)",
+                (
+                    model_id,
+                    sell["input_nano"],
+                    sell["output_nano"],
+                    sell["cached_input_nano"],
+                    sell["cache_write_nano"],
+                    now,
+                    actor_staff_id,
+                    now,
+                ),
+            )
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.set_price",
+                "model",
+                str(model_id),
+                _json_compact(sell),
+                None,
+                now,
+            )
+
+    def upsert_model_target(
+        self,
+        actor_staff_id: int,
+        model_id: int,
+        provider_model_id: int,
+        weight: int,
+        priority: int,
+        enabled: bool = True,
+    ) -> None:
+        if weight < 0 or weight > 100:
+            raise validation("target weight must be between 0 and 100")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            if conn.execute("SELECT id FROM models WHERE id = ?", (model_id,)).fetchone() is None:
+                raise not_found(f"model {model_id} not found")
+            if conn.execute(
+                "SELECT id FROM provider_models WHERE id = ?", (provider_model_id,)
+            ).fetchone() is None:
+                raise not_found(f"provider model {provider_model_id} not found")
+            conn.execute(
+                "INSERT INTO model_targets (model_id, provider_model_id, weight, priority, enabled, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(model_id, provider_model_id) DO UPDATE SET "
+                "weight = excluded.weight, priority = excluded.priority, enabled = excluded.enabled",
+                (model_id, provider_model_id, weight, priority, 1 if enabled else 0, now),
+            )
+            self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            self._bump_catalog_version_tx(conn, now)
+
+    def list_model_targets(self, model_id: int) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT mt.id, mt.model_id, mt.provider_model_id, pm.provider_id, "
+                "p.name AS provider_name, pm.upstream_model_id, mt.weight, mt.priority, mt.enabled, "
+                "pm.cost_input_nano, pm.cost_output_nano, pm.cost_cached_input_nano, pm.cost_cache_write_nano "
+                "FROM model_targets mt JOIN provider_models pm ON pm.id = mt.provider_model_id "
+                "JOIN providers p ON p.id = pm.provider_id WHERE mt.model_id = ? "
+                "ORDER BY mt.priority DESC, mt.weight DESC, mt.id ASC",
+                (model_id,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "model_id": r["model_id"],
+                "provider_model_id": r["provider_model_id"],
+                "provider_id": r["provider_id"],
+                "provider_name": r["provider_name"],
+                "upstream_model_id": r["upstream_model_id"],
+                "weight": max(r["weight"], 0),
+                "priority": r["priority"],
+                "enabled": bool(r["enabled"]),
+                "cost": rates_dict(
+                    r["cost_input_nano"],
+                    r["cost_output_nano"],
+                    r["cost_cached_input_nano"],
+                    r["cost_cache_write_nano"],
+                ),
+            }
+            for r in rows
+        ]
+
+    def list_public_models_admin(self) -> list[dict[str, Any]]:
+        now = unix_now()
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, slug, display_name, description, context_length, max_output_tokens, "
+                "capabilities, auto_markup_enabled, markup_bps, fixed_markup_input_nano, "
+                "fixed_markup_output_nano, fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, "
+                "auto_price_basis, enabled, sort_order, created_at FROM models ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                model_id = r["id"]
+                pr = conn.execute(
+                    "SELECT input_nano, output_nano, cached_input_nano, cache_write_nano, source, "
+                    "markup_bps, fixed_input_nano, fixed_output_nano, fixed_cached_input_nano, "
+                    "fixed_cache_write_nano FROM model_prices WHERE model_id = ? AND effective_from <= ? "
+                    "ORDER BY effective_from DESC, id DESC LIMIT 1",
+                    (model_id, now),
+                ).fetchone()
+                if pr is not None:
+                    sell = rates_dict(
+                        pr["input_nano"],
+                        pr["output_nano"],
+                        pr["cached_input_nano"],
+                        pr["cache_write_nano"],
+                    )
+                    source = pr["source"]
+                    applied_bps = pr["markup_bps"]
+                    fixed_vals = (
+                        pr["fixed_input_nano"],
+                        pr["fixed_output_nano"],
+                        pr["fixed_cached_input_nano"],
+                        pr["fixed_cache_write_nano"],
+                    )
+                    if any(v is not None for v in fixed_vals):
+                        applied_fixed = rates_dict(*[v or 0 for v in fixed_vals])
+                    else:
+                        applied_fixed = None
+                else:
+                    sell = zero_rates()
+                    source = "none"
+                    applied_bps = None
+                    applied_fixed = None
+                targets = self.list_model_targets(model_id)
+                has_warning = any(
+                    t["enabled"]
+                    and t["weight"] > 0
+                    and (
+                        sell["input_nano"] < t["cost"]["input_nano"]
+                        or sell["output_nano"] < t["cost"]["output_nano"]
+                        or sell["cached_input_nano"] < t["cost"]["cached_input_nano"]
+                        or sell["cache_write_nano"] < t["cost"]["cache_write_nano"]
+                    )
+                    for t in targets
+                )
+                out.append(
+                    {
+                        "id": model_id,
+                        "slug": r["slug"],
+                        "display_name": r["display_name"],
+                        "description": r["description"],
+                        "context_length": r["context_length"],
+                        "max_output_tokens": r["max_output_tokens"],
+                        "capabilities_json": r["capabilities"],
+                        "auto_markup_enabled": bool(r["auto_markup_enabled"]),
+                        "markup_bps": r["markup_bps"],
+                        "fixed_markup": {
+                            "input_nano": r["fixed_markup_input_nano"],
+                            "output_nano": r["fixed_markup_output_nano"],
+                            "cached_input_nano": r["fixed_markup_cached_input_nano"],
+                            "cache_write_nano": r["fixed_markup_cache_write_nano"],
+                        },
+                        "auto_price_basis": r["auto_price_basis"]
+                        if r["auto_price_basis"] in ("max", "weighted")
+                        else "max",
+                        "enabled": bool(r["enabled"]),
+                        "sort_order": r["sort_order"],
+                        "current_sell": sell,
+                        "price_source": source,
+                        "applied_markup_bps": applied_bps,
+                        "applied_fixed_nano": applied_fixed,
+                        "has_margin_warning": has_warning,
+                        "created_at": r["created_at"],
+                    }
+                )
+        return out
+
+    def sync_provider_models_and_reprice(
+        self,
+        provider_id: int,
+        upstream_models: list[dict[str, Any]],
+        force_overwrite_manual: bool = False,
+        actor_staff_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            prov = conn.execute("SELECT slug FROM providers WHERE id = ?", (provider_id,)).fetchone()
+            if prov is None:
+                raise not_found(f"provider {provider_id} not found")
+            provider_slug = prov["slug"]
+            created_or_updated = 0
+            costs_synced = 0
+            manual_preserved = 0
+            any_changed = False
+
+            for um in upstream_models:
+                upstream_id = um["upstream_model_id"]
+                reported = um.get("reported_cost")
+                reported_rates = normalise_rates(reported) if reported is not None else None
+                ctx = um.get("context_length")
+                max_out = um.get("max_output_tokens")
+                existing = conn.execute(
+                    "SELECT id, cost_source, cost_input_nano, cost_output_nano, "
+                    "cost_cached_input_nano, cost_cache_write_nano FROM provider_models "
+                    "WHERE provider_id = ? AND upstream_model_id = ?",
+                    (provider_id, upstream_id),
+                ).fetchone()
+                if existing is None:
+                    if reported_rates is not None:
+                        rates = reported_rates
+                        source = "synced"
+                        synced_at = now
+                        costs_synced += 1
+                        any_changed = True
+                    else:
+                        rates = zero_rates()
+                        source = "synced"
+                        synced_at = None
+                    conn.execute(
+                        "INSERT INTO provider_models (provider_id, upstream_model_id, enabled, "
+                        "context_length, max_output_tokens, cost_input_nano, cost_output_nano, "
+                        "cost_cached_input_nano, cost_cache_write_nano, cost_source, cost_synced_at, "
+                        "cost_effective_from) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            provider_id,
+                            upstream_id,
+                            ctx,
+                            max_out,
+                            rates["input_nano"],
+                            rates["output_nano"],
+                            rates["cached_input_nano"],
+                            rates["cache_write_nano"],
+                            source,
+                            synced_at,
+                            now,
+                        ),
+                    )
+                    created_or_updated += 1
+                else:
+                    pm_id = existing["id"]
+                    cost_source = existing["cost_source"]
+                    old_rates = rates_dict(
+                        existing["cost_input_nano"],
+                        existing["cost_output_nano"],
+                        existing["cost_cached_input_nano"],
+                        existing["cost_cache_write_nano"],
+                    )
+                    if reported_rates is not None:
+                        if cost_source == "manual" and not force_overwrite_manual:
+                            manual_preserved += 1
+                            conn.execute(
+                                "UPDATE provider_models SET context_length = COALESCE(?, context_length), "
+                                "max_output_tokens = COALESCE(?, max_output_tokens) WHERE id = ?",
+                                (ctx, max_out, pm_id),
+                            )
+                        else:
+                            changed = reported_rates != old_rates
+                            if changed:
+                                any_changed = True
+                            conn.execute(
+                                "UPDATE provider_models SET context_length = COALESCE(?, context_length), "
+                                "max_output_tokens = COALESCE(?, max_output_tokens), "
+                                "cost_input_nano = ?, cost_output_nano = ?, cost_cached_input_nano = ?, "
+                                "cost_cache_write_nano = ?, cost_source = 'synced', cost_synced_at = ?, "
+                                "cost_effective_from = CASE WHEN (? != cost_input_nano OR ? != cost_output_nano "
+                                "OR ? != cost_cached_input_nano OR ? != cost_cache_write_nano) THEN ? "
+                                "ELSE cost_effective_from END WHERE id = ?",
+                                (
+                                    ctx,
+                                    max_out,
+                                    reported_rates["input_nano"],
+                                    reported_rates["output_nano"],
+                                    reported_rates["cached_input_nano"],
+                                    reported_rates["cache_write_nano"],
+                                    now,
+                                    reported_rates["input_nano"],
+                                    reported_rates["output_nano"],
+                                    reported_rates["cached_input_nano"],
+                                    reported_rates["cache_write_nano"],
+                                    now,
+                                    pm_id,
+                                ),
+                            )
+                            costs_synced += 1
+                            created_or_updated += 1
+                    else:
+                        conn.execute(
+                            "UPDATE provider_models SET context_length = COALESCE(?, context_length), "
+                            "max_output_tokens = COALESCE(?, max_output_tokens) WHERE id = ?",
+                            (ctx, max_out, pm_id),
+                        )
+            reprice = self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            if any_changed or reprice["models_repriced"] > 0:
+                self._bump_catalog_version_tx(conn, now)
+            if actor_staff_id is not None:
+                self._insert_audit_tx(
+                    conn,
+                    actor_staff_id,
+                    "provider.price_sync",
+                    "provider",
+                    str(provider_id),
+                    _json_compact(
+                        {
+                            "provider_slug": provider_slug,
+                            "upstream_models_seen": len(upstream_models),
+                            "costs_synced": costs_synced,
+                            "manual_costs_preserved": manual_preserved,
+                            "models_repriced": reprice["models_repriced"],
+                        }
+                    ),
+                    None,
+                    now,
+                )
+        return {
+            "provider_id": provider_id,
+            "provider_slug": provider_slug,
+            "upstream_models_seen": len(upstream_models),
+            "provider_models_created_or_updated": created_or_updated,
+            "costs_synced": costs_synced,
+            "manual_costs_preserved": manual_preserved,
+            "reprice": reprice,
+        }
+
+    def recompute_auto_markup_prices(self, actor_staff_id: int | None = None) -> dict[str, Any]:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            report = self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            if report["models_repriced"] > 0:
+                self._bump_catalog_version_tx(conn, now)
+        return report
+
+    def _recompute_auto_markup_prices_tx(
+        self, conn: sqlite3.Connection, actor_staff_id: int | None, now: int
+    ) -> dict[str, Any]:
+        keys = (
+            "default_markup_bps",
+            "default_fixed_input_nano",
+            "default_fixed_output_nano",
+            "default_fixed_cached_input_nano",
+            "default_fixed_cache_write_nano",
+        )
+        rows = conn.execute(
+            f"SELECT key, value FROM settings WHERE key IN ({','.join('?' for _ in keys)})", keys
+        ).fetchall()
+        smap = {r["key"]: r["value"] for r in rows}
+
+        def s_i64(k: str, default: int) -> int:
+            try:
+                return max(int(str(smap.get(k, default)).strip()), 0)
+            except (ValueError, TypeError):
+                return default
+
+        default_bps = s_i64("default_markup_bps", 5000)
+        default_fixed = {
+            "input_nano": s_i64("default_fixed_input_nano", 0),
+            "output_nano": s_i64("default_fixed_output_nano", 0),
+            "cached_input_nano": s_i64("default_fixed_cached_input_nano", 0),
+            "cache_write_nano": s_i64("default_fixed_cache_write_nano", 0),
+        }
+        models = conn.execute(
+            "SELECT id, slug, markup_bps, fixed_markup_input_nano, fixed_markup_output_nano, "
+            "fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, auto_price_basis "
+            "FROM models WHERE auto_markup_enabled = 1 ORDER BY id ASC"
+        ).fetchall()
+        report: dict[str, Any] = {
+            "models_checked": len(models),
+            "models_repriced": 0,
+            "models_unchanged": 0,
+            "warnings": [],
+        }
+        for m in models:
+            model_id = m["id"]
+            slug = m["slug"]
+            override_bps = m["markup_bps"]
+            effective_bps = max(override_bps if override_bps is not None else default_bps, 0)
+            fixed = {}
+            for key in ("input_nano", "output_nano", "cached_input_nano", "cache_write_nano"):
+                col = f"fixed_markup_{key}"
+                val = m[col]
+                fixed[key] = max(val if val is not None else default_fixed[key], 0)
+            basis = m["auto_price_basis"] if m["auto_price_basis"] in ("max", "weighted") else "max"
+            target_rows = conn.execute(
+                "SELECT mt.weight, pm.cost_input_nano, pm.cost_output_nano, "
+                "pm.cost_cached_input_nano, pm.cost_cache_write_nano FROM model_targets mt "
+                "JOIN provider_models pm ON pm.id = mt.provider_model_id "
+                "JOIN providers p ON p.id = pm.provider_id WHERE mt.model_id = ? AND mt.enabled = 1 "
+                "AND mt.weight > 0 AND pm.enabled = 1 AND p.enabled = 1",
+                (model_id,),
+            ).fetchall()
+            targets = [
+                {
+                    "weight": max(r["weight"], 0),
+                    "cost": rates_dict(
+                        r["cost_input_nano"],
+                        r["cost_output_nano"],
+                        r["cost_cached_input_nano"],
+                        r["cost_cache_write_nano"],
+                    ),
+                }
+                for r in target_rows
+            ]
+            current = conn.execute(
+                "SELECT input_nano, output_nano, cached_input_nano, cache_write_nano FROM model_prices "
+                "WHERE model_id = ? AND effective_from <= ? ORDER BY effective_from DESC, id DESC LIMIT 1",
+                (model_id, now),
+            ).fetchone()
+            existing_sell = (
+                rates_dict(
+                    current["input_nano"],
+                    current["output_nano"],
+                    current["cached_input_nano"],
+                    current["cache_write_nano"],
+                )
+                if current
+                else None
+            )
+            kind, payload = compute_auto_markup_decision(
+                targets, basis, effective_bps, fixed, existing_sell, False
+            )
+            if kind == "updated":
+                conn.execute(
+                    "INSERT INTO model_prices (model_id, input_nano, output_nano, cached_input_nano, "
+                    "cache_write_nano, source, markup_bps, fixed_input_nano, fixed_output_nano, "
+                    "fixed_cached_input_nano, fixed_cache_write_nano, effective_from, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'auto_markup', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        model_id,
+                        payload["input_nano"],
+                        payload["output_nano"],
+                        payload["cached_input_nano"],
+                        payload["cache_write_nano"],
+                        effective_bps,
+                        fixed["input_nano"],
+                        fixed["output_nano"],
+                        fixed["cached_input_nano"],
+                        fixed["cache_write_nano"],
+                        now,
+                        actor_staff_id,
+                        now,
+                    ),
+                )
+                report["models_repriced"] += 1
+            elif kind == "unchanged":
+                report["models_unchanged"] += 1
+            elif kind == "skipped_no_targets":
+                report["warnings"].append(f"{slug}: skipped auto-markup (no active targets)")
+            elif kind == "skipped_missing_upstream_cost":
+                report["warnings"].append(
+                    f"{slug}: skipped auto-markup (missing_upstream_cost: active targets report $0)"
+                )
+        return report
+
+    # ── Usage & admin reads ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _map_usage_row(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": r["id"],
+            "request_id": r["request_id"],
+            "user_id": r["user_id"],
+            "api_key_id": r["api_key_id"],
+            "source": r["source"],
+            "model_slug": r["model_slug"],
+            "endpoint": r["endpoint"],
+            "stream": bool(r["stream"]),
+            "status_code": r["status_code"],
+            "input_tokens": r["input_tokens"],
+            "cached_input_tokens": r["cached_input_tokens"],
+            "cache_write_tokens": r["cache_write_tokens"],
+            "output_tokens": r["output_tokens"],
+            "reasoning_tokens": r["reasoning_tokens"],
+            "total_tokens": r["total_tokens"],
+            "estimated": bool(r["estimated"]),
+            "charge_nano": r["charge_nano"],
+            "cost_nano": r["cost_nano"],
+            "margin_nano": r["margin_nano"],
+            "shadow_billed": bool(r["shadow_billed"]),
+            "latency_ms": r["latency_ms"],
+            "affinity_status": r["affinity_status"],
+            "created_at": r["created_at"],
+        }
+
+    def list_usage_events_for_user(self, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, request_id, user_id, api_key_id, source, model_slug, endpoint, stream, "
+                "status_code, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, "
+                "reasoning_tokens, total_tokens, estimated, charge_nano, cost_nano, margin_nano, "
+                "shadow_billed, latency_ms, affinity_status, created_at FROM usage_events "
+                "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [self._map_usage_row(r) for r in rows]
+
+    def list_recent_usage_events_admin(self, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, request_id, user_id, api_key_id, source, model_slug, endpoint, stream, "
+                "status_code, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, "
+                "reasoning_tokens, total_tokens, estimated, charge_nano, cost_nano, margin_nano, "
+                "shadow_billed, latency_ms, affinity_status, created_at FROM usage_events "
+                "ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._map_usage_row(r) for r in rows]
+
+    def get_admin_overview_stats(self) -> dict[str, int]:
+        with self.db.connect() as conn:
+            total_users = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+            row = conn.execute(
+                "SELECT COUNT(*) AS reqs, COALESCE(SUM(total_tokens), 0) AS toks, "
+                "COALESCE(SUM(cached_input_tokens), 0) AS cached_toks, "
+                "COALESCE(SUM(charge_nano), 0) AS charge, COALESCE(SUM(cost_nano), 0) AS cost, "
+                "COALESCE(SUM(margin_nano), 0) AS margin FROM usage_events"
+            ).fetchone()
+        return {
+            "total_users": total_users,
+            "total_requests": row["reqs"],
+            "total_tokens": row["toks"],
+            "cached_input_tokens": row["cached_toks"],
+            "total_charge_nano": row["charge"],
+            "total_cost_nano": row["cost"],
+            "total_margin_nano": row["margin"],
+        }
+
+    def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT a.id, a.admin_id, u.email AS admin_email, a.action, a.target_type, "
+                "a.target_id, a.details, a.ip, a.created_at FROM admin_audit_log a "
+                "JOIN users u ON u.id = a.admin_id ORDER BY a.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "admin_id": r["admin_id"],
+                "admin_email": r["admin_email"],
+                "action": r["action"],
+                "target_type": r["target_type"],
+                "target_id": r["target_id"],
+                "details": r["details"],
+                "ip": r["ip"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    # ── Rich admin operations ───────────────────────────────────────────────
+
+    def record_provider_health(
+        self,
+        provider_id: int,
+        alive: bool,
+        status: int | None,
+        latency_ms: float | None,
+        message: str,
+    ) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "INSERT INTO provider_health (provider_id, alive, last_status, latency_ms, message, checked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET "
+                "alive = excluded.alive, last_status = excluded.last_status, latency_ms = excluded.latency_ms, "
+                "message = excluded.message, checked_at = excluded.checked_at",
+                (provider_id, 1 if alive else 0, status, latency_ms, message[:500], now),
+            )
+
+    def update_provider(
+        self, actor_staff_id: int, provider_id: int, updates: dict[str, Any]
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM providers WHERE id = ?", (provider_id,)
+            ).fetchone()
+        if existing_row is None:
+            raise not_found(f"provider {provider_id} not found")
+        existing = self._map_provider_row(existing_row)
+        name = str(updates.get("name", existing["name"])).strip()
+        slug = str(updates.get("slug", existing["slug"])).strip().lower()
+        base_url = str(updates.get("base_url", existing["base_url"])).strip().rstrip("/")
+        if not name or not slug:
+            raise validation("provider name and slug are required")
+        if not (base_url.startswith("http://") or base_url.startswith("https://")):
+            raise validation("provider base_url must start with http:// or https://")
+        timeout_ms = max(int(updates.get("timeout_ms", existing["timeout_ms"])), 1000)
+        enabled = bool(updates.get("enabled", existing["enabled"]))
+        stream_usage = bool(updates.get("stream_usage", existing["stream_usage"]))
+        extra_headers = updates.get("extra_headers", existing["extra_headers"])
+        extra_json = _json_compact(extra_headers) if extra_headers is not None else None
+        api_key = updates.get("api_key")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            try:
+                if isinstance(api_key, str) and api_key.strip():
+                    encrypted = self.enc_key.encrypt(api_key.strip())
+                    conn.execute(
+                        "UPDATE providers SET name = ?, slug = ?, base_url = ?, api_key_enc = ?, "
+                        "enabled = ?, timeout_ms = ?, stream_usage = ?, extra_headers = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (
+                            name,
+                            slug,
+                            base_url,
+                            sqlite3.Binary(encrypted),
+                            1 if enabled else 0,
+                            timeout_ms,
+                            1 if stream_usage else 0,
+                            extra_json,
+                            now,
+                            provider_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE providers SET name = ?, slug = ?, base_url = ?, enabled = ?, "
+                        "timeout_ms = ?, stream_usage = ?, extra_headers = ?, updated_at = ? WHERE id = ?",
+                        (
+                            name,
+                            slug,
+                            base_url,
+                            1 if enabled else 0,
+                            timeout_ms,
+                            1 if stream_usage else 0,
+                            extra_json,
+                            now,
+                            provider_id,
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise conflict("provider slug is already in use") from exc
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "provider.update",
+                "provider",
+                str(provider_id),
+                _json_compact(
+                    {
+                        "slug": slug,
+                        "base_url": base_url,
+                        "enabled": enabled,
+                        "api_key_replaced": isinstance(api_key, str) and bool(api_key.strip()),
+                    }
+                ),
+                None,
+                now,
+            )
+        return self.get_provider_with_secret(provider_id)[0]
+
+    def delete_provider(self, actor_staff_id: int, provider_id: int) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            try:
+                cur = conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+            except sqlite3.IntegrityError as exc:
+                raise conflict(
+                    "provider is referenced by provider models or usage; disable it instead"
+                ) from exc
+            if cur.rowcount == 0:
+                raise not_found(f"provider {provider_id} not found")
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "provider.delete",
+                "provider",
+                str(provider_id),
+                "{}",
+                None,
+                now,
+            )
+
+    def delete_provider_model(self, actor_staff_id: int, provider_model_id: int) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            try:
+                cur = conn.execute(
+                    "DELETE FROM provider_models WHERE id = ?", (provider_model_id,)
+                )
+            except sqlite3.IntegrityError as exc:
+                raise conflict(
+                    "provider model is targeted by a public model; remove the target first"
+                ) from exc
+            if cur.rowcount == 0:
+                raise not_found(f"provider model {provider_model_id} not found")
+            self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "provider_model.delete",
+                "provider_model",
+                str(provider_model_id),
+                "{}",
+                None,
+                now,
+            )
+
+    def update_provider_model_manual(
+        self,
+        actor_staff_id: int,
+        provider_model_id: int,
+        cost: dict[str, int],
+        context_length: int | None,
+        max_output_tokens: int | None,
+        enabled: bool,
+    ) -> None:
+        cost = normalise_rates(cost)
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT provider_id, upstream_model_id FROM provider_models WHERE id = ?",
+                (provider_model_id,),
+            ).fetchone()
+            if row is None:
+                raise not_found(f"provider model {provider_model_id} not found")
+            conn.execute(
+                "UPDATE provider_models SET enabled = ?, context_length = COALESCE(?, context_length), "
+                "max_output_tokens = COALESCE(?, max_output_tokens), cost_input_nano = ?, "
+                "cost_output_nano = ?, cost_cached_input_nano = ?, cost_cache_write_nano = ?, "
+                "cost_source = 'manual', cost_effective_from = ? WHERE id = ?",
+                (
+                    1 if enabled else 0,
+                    context_length,
+                    max_output_tokens,
+                    cost["input_nano"],
+                    cost["output_nano"],
+                    cost["cached_input_nano"],
+                    cost["cache_write_nano"],
+                    now,
+                    provider_model_id,
+                ),
+            )
+            self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "provider_model.update",
+                "provider_model",
+                str(provider_model_id),
+                _json_compact(cost),
+                None,
+                now,
+            )
+
+    def update_public_model(
+        self, actor_staff_id: int, model_id: int, updates: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Updates only the keys present in `updates`, preserving all other fields."""
+        fixed_updates = updates.get("fixed_markup")
+        if fixed_updates is not None:
+            fixed_updates = self._normalise_fixed_overrides(fixed_updates)
+        if "markup_bps" in updates and updates["markup_bps"] is not None:
+            if int(updates["markup_bps"]) < 0:
+                raise validation("markup_bps cannot be negative")
+        basis = updates.get("auto_price_basis")
+        if basis is not None and basis not in ("max", "weighted"):
+            raise validation("auto_price_basis must be 'max' or 'weighted'")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            existing = conn.execute(
+                "SELECT id, slug, display_name, description, context_length, max_output_tokens, "
+                "capabilities, deprecation_date, auto_markup_enabled, markup_bps, "
+                "fixed_markup_input_nano, fixed_markup_output_nano, fixed_markup_cached_input_nano, "
+                "fixed_markup_cache_write_nano, auto_price_basis, enabled, sort_order "
+                "FROM models WHERE id = ?",
+                (model_id,),
+            ).fetchone()
+            if existing is None:
+                raise not_found(f"model {model_id} not found")
+
+            def pick(key: str, current: Any) -> Any:
+                return updates[key] if key in updates else current
+
+            display_name = str(pick("display_name", existing["display_name"]) or "").strip()
+            if not display_name:
+                raise validation("display_name is required")
+            desc = pick("description", existing["description"])
+            ctx = pick("context_length", existing["context_length"])
+            max_out = pick("max_output_tokens", existing["max_output_tokens"])
+            caps = updates.get("capabilities")
+            if "capabilities" not in updates:
+                caps_json = existing["capabilities"]
+            elif caps is None:
+                caps_json = "{}"
+            elif isinstance(caps, str):
+                caps_json = caps
+            else:
+                caps_json = _json_compact(caps)
+            deprecation = pick("deprecation_date", existing["deprecation_date"])
+            auto_enabled = bool(pick("auto_markup_enabled", bool(existing["auto_markup_enabled"])))
+            markup_bps = pick("markup_bps", existing["markup_bps"])
+            if fixed_updates is not None:
+                f_in = fixed_updates["input_nano"]
+                f_out = fixed_updates["output_nano"]
+                f_cache = fixed_updates["cached_input_nano"]
+                f_write = fixed_updates["cache_write_nano"]
+            else:
+                f_in = existing["fixed_markup_input_nano"]
+                f_out = existing["fixed_markup_output_nano"]
+                f_cache = existing["fixed_markup_cached_input_nano"]
+                f_write = existing["fixed_markup_cache_write_nano"]
+            effective_basis = basis or existing["auto_price_basis"] or "max"
+            if effective_basis not in ("max", "weighted"):
+                effective_basis = "max"
+            enabled = bool(pick("enabled", bool(existing["enabled"])))
+            sort_order = int(pick("sort_order", existing["sort_order"]) or 0)
+
+            conn.execute(
+                "UPDATE models SET display_name = ?, description = ?, context_length = ?, "
+                "max_output_tokens = ?, capabilities = ?, deprecation_date = ?, auto_markup_enabled = ?, "
+                "markup_bps = ?, fixed_markup_input_nano = ?, fixed_markup_output_nano = ?, "
+                "fixed_markup_cached_input_nano = ?, fixed_markup_cache_write_nano = ?, "
+                "auto_price_basis = ?, enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+                (
+                    display_name,
+                    desc,
+                    ctx,
+                    max_out,
+                    caps_json,
+                    deprecation,
+                    1 if auto_enabled else 0,
+                    markup_bps,
+                    f_in,
+                    f_out,
+                    f_cache,
+                    f_write,
+                    effective_basis,
+                    1 if enabled else 0,
+                    sort_order,
+                    now,
+                    model_id,
+                ),
+            )
+            report = (
+                self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+                if auto_enabled
+                else None
+            )
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.update",
+                "model",
+                str(model_id),
+                _json_compact(
+                    {
+                        "display_name": display_name,
+                        "auto_markup_enabled": auto_enabled,
+                        "markup_bps": markup_bps,
+                        "auto_price_basis": effective_basis,
+                        "enabled": enabled,
+                    }
+                ),
+                None,
+                now,
+            )
+        return {"ok": True, "reprice": report}
+
+    def set_public_model_enabled(
+        self, actor_staff_id: int, model_id: int, enabled: bool
+    ) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE models SET enabled = ?, updated_at = ? WHERE id = ?",
+                (1 if enabled else 0, now, model_id),
+            )
+            if cur.rowcount == 0:
+                raise not_found(f"model {model_id} not found")
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.visibility",
+                "model",
+                str(model_id),
+                _json_compact({"enabled": enabled}),
+                None,
+                now,
+            )
+
+    def delete_model_target(self, actor_staff_id: int, model_id: int, target_id: int) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "DELETE FROM model_targets WHERE id = ? AND model_id = ?", (target_id, model_id)
+            )
+            if cur.rowcount == 0:
+                raise not_found("model target not found")
+            self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.target_delete",
+                "model",
+                str(model_id),
+                _json_compact({"target_id": target_id}),
+                None,
+                now,
+            )
+
+    def clear_model_affinities(self, actor_staff_id: int, model_id: int) -> int:
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute("DELETE FROM routing_affinities WHERE model_id = ?", (model_id,))
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.clear_affinity",
+                "model",
+                str(model_id),
+                _json_compact({"deleted": cur.rowcount}),
+                None,
+                unix_now(),
+            )
+            return cur.rowcount
+
+    def list_all_api_keys(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT k.id, k.user_id, u.email AS user_email, k.name, k.key_prefix, k.enabled, "
+                "k.expires_at, k.allowed_model_ids, k.rpm_limit, k.tpm_limit, k.max_concurrent, "
+                "k.spend_limit_nano, k.spent_nano, k.last_used_at, k.created_at, k.revoked_at "
+                "FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.id DESC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            allowed = None
+            if r["allowed_model_ids"]:
+                try:
+                    allowed = json.loads(r["allowed_model_ids"])
+                except json.JSONDecodeError:
+                    allowed = None
+            out.append(
+                {
+                    "id": r["id"],
+                    "user_id": r["user_id"],
+                    "user_email": r["user_email"],
+                    "name": r["name"],
+                    "key_prefix": r["key_prefix"],
+                    "enabled": bool(r["enabled"]),
+                    "expires_at": r["expires_at"],
+                    "allowed_models": allowed,
+                    "rpm_limit": r["rpm_limit"],
+                    "tpm_limit": r["tpm_limit"],
+                    "max_concurrent": r["max_concurrent"],
+                    "spend_limit_nano": r["spend_limit_nano"],
+                    "spent_nano": r["spent_nano"],
+                    "last_used_at": r["last_used_at"],
+                    "created_at": r["created_at"],
+                    "revoked_at": r["revoked_at"],
+                }
+            )
+        return out
+
+    def admin_create_key_for_user(
+        self,
+        actor_staff_id: int,
+        user_id: int,
+        name: str,
+        rpm_limit: int | None,
+        spend_limit_nano: int | None,
+        allowed_models: list[str] | None,
+    ) -> tuple[dict[str, Any], str]:
+        if self.get_user_by_id(user_id) is None:
+            raise not_found("target user not found")
+        meta, secret = self.create_api_key(
+            user_id, name, rpm_limit, spend_limit_nano, allowed_models
+        )
+        with self.db.connect() as conn, transaction(conn):
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "key.create",
+                "user",
+                str(user_id),
+                _json_compact({"key_id": meta["id"], "name": meta["name"]}),
+                None,
+                unix_now(),
+            )
+        return meta, secret
+
+    def admin_update_api_key(
+        self, actor_staff_id: int, key_id: int, updates: dict[str, Any]
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            existing = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+        if existing is None:
+            raise not_found("API key not found")
+        name = str(updates.get("name", existing["name"])).strip() or "Default Key"
+        enabled = bool(updates.get("enabled", bool(existing["enabled"])))
+        expires_at = updates.get("expires_at", existing["expires_at"])
+        allowed = updates.get("allowed_models", None)
+        if "allowed_models" not in updates:
+            allowed = None
+            if existing["allowed_model_ids"]:
+                try:
+                    allowed = json.loads(existing["allowed_model_ids"])
+                except json.JSONDecodeError:
+                    allowed = None
+        allowed_json = _json_compact(allowed) if allowed is not None else None
+        rpm_limit = updates.get("rpm_limit", existing["rpm_limit"])
+        tpm_limit = updates.get("tpm_limit", existing["tpm_limit"])
+        max_concurrent = updates.get("max_concurrent", existing["max_concurrent"])
+        spend_limit_nano = updates.get("spend_limit_nano", existing["spend_limit_nano"])
+        for label, val in (
+            ("rpm_limit", rpm_limit),
+            ("tpm_limit", tpm_limit),
+            ("max_concurrent", max_concurrent),
+            ("spend_limit_nano", spend_limit_nano),
+        ):
+            if val is not None and int(val) < 0:
+                raise validation(f"{label} cannot be negative")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "UPDATE api_keys SET name = ?, enabled = ?, expires_at = ?, allowed_model_ids = ?, "
+                "rpm_limit = ?, tpm_limit = ?, max_concurrent = ?, spend_limit_nano = ? WHERE id = ?",
+                (
+                    name,
+                    1 if enabled else 0,
+                    expires_at,
+                    allowed_json,
+                    rpm_limit,
+                    tpm_limit,
+                    max_concurrent,
+                    spend_limit_nano,
+                    key_id,
+                ),
+            )
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "key.update",
+                "api_key",
+                str(key_id),
+                _json_compact(
+                    {
+                        "name": name,
+                        "enabled": enabled,
+                        "rpm_limit": rpm_limit,
+                        "tpm_limit": tpm_limit,
+                        "max_concurrent": max_concurrent,
+                        "spend_limit_nano": spend_limit_nano,
+                    }
+                ),
+                None,
+                now,
+            )
+        return {"ok": True, "id": key_id}
+
+    def admin_revoke_api_key(self, actor_staff_id: int, key_id: int) -> None:
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "UPDATE api_keys SET enabled = 0, revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+                (now, key_id),
+            )
+            if cur.rowcount == 0:
+                raise not_found("API key not found")
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "key.revoke",
+                "api_key",
+                str(key_id),
+                "{}",
+                None,
+                now,
+            )
+
+    def update_user_status(
+        self, actor_staff_id: int, target_user_id: int, status: str, reason: str
+    ) -> dict[str, Any]:
+        if status not in ("active", "suspended", "deleted"):
+            raise validation("status must be 'active', 'suspended', or 'deleted'")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise validation("reason is required")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            target = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at FROM users WHERE id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                raise not_found("target user not found")
+            if target["role"] == "admin" and target["status"] == "active" and status != "active":
+                active_admins = conn.execute(
+                    "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'"
+                ).fetchone()["n"]
+                if active_admins <= 1:
+                    raise validation("cannot suspend or delete the last active admin")
+            conn.execute(
+                "UPDATE users SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, target_user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "user.status_change",
+                "user",
+                str(target_user_id),
+                _json_compact(
+                    {"old_status": target["status"], "new_status": status, "reason": clean_reason}
+                ),
+                None,
+                now,
+            )
+        return {
+            "id": target_user_id,
+            "email": target["email"],
+            "role": target["role"],
+            "status": status,
+            "email_verified_at": target["email_verified_at"],
+            "created_at": target["created_at"],
+            "updated_at": now,
+        }
+
+    def update_user_email(
+        self, actor_staff_id: int, target_user_id: int, new_email: str
+    ) -> dict[str, Any]:
+        clean = new_email.strip().lower()
+        if "@" not in clean or len(clean) < 3:
+            raise validation("invalid email address")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            target = conn.execute(
+                "SELECT id, email, role, status, email_verified_at, created_at FROM users WHERE id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                raise not_found("target user not found")
+            try:
+                conn.execute(
+                    "UPDATE users SET email = ?, email_verified_at = NULL, updated_at = ? WHERE id = ?",
+                    (clean, now, target_user_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise conflict("email is already registered") from exc
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "user.email_change",
+                "user",
+                str(target_user_id),
+                _json_compact({"old_email": target["email"], "new_email": clean}),
+                None,
+                now,
+            )
+        return {
+            "id": target_user_id,
+            "email": clean,
+            "role": target["role"],
+            "status": target["status"],
+            "email_verified_at": None,
+            "created_at": target["created_at"],
+            "updated_at": now,
+        }
+
+    def list_user_notes(self, user_id: int) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT n.id, n.user_id, n.author_id, u.email AS author_email, n.note, n.created_at "
+                "FROM user_notes n JOIN users u ON u.id = n.author_id WHERE n.user_id = ? "
+                "ORDER BY n.id DESC",
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "user_id": r["user_id"],
+                "author_id": r["author_id"],
+                "author_email": r["author_email"],
+                "note": r["note"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def add_user_note(self, actor_staff_id: int, user_id: int, note: str) -> dict[str, Any]:
+        clean = note.strip()
+        if not clean:
+            raise validation("note is required")
+        if self.get_user_by_id(user_id) is None:
+            raise not_found("target user not found")
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            cur = conn.execute(
+                "INSERT INTO user_notes (user_id, author_id, note, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, actor_staff_id, clean, now),
+            )
+            note_id = cur.lastrowid
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "user.note_add",
+                "user",
+                str(user_id),
+                _json_compact({"note_id": note_id}),
+                None,
+                now,
+            )
+        return {
+            "id": note_id,
+            "user_id": user_id,
+            "author_id": actor_staff_id,
+            "author_email": "",
+            "note": clean,
+            "created_at": now,
+        }
+
+    # ── Config export / import ──────────────────────────────────────────────
+
+    def export_config_bundle(self, include_secrets: bool = False) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            settings = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings")}
+            prov_rows = conn.execute(
+                "SELECT id, name, slug, base_url, api_key_enc, kind, enabled, timeout_ms, "
+                "stream_usage, extra_headers FROM providers ORDER BY id ASC"
+            ).fetchall()
+            providers = []
+            for r in prov_rows:
+                p: dict[str, Any] = {
+                    "name": r["name"],
+                    "slug": r["slug"],
+                    "base_url": r["base_url"],
+                    "kind": r["kind"],
+                    "enabled": bool(r["enabled"]),
+                    "timeout_ms": r["timeout_ms"],
+                    "stream_usage": bool(r["stream_usage"]),
+                    "extra_headers": json.loads(r["extra_headers"]) if r["extra_headers"] else None,
+                }
+                if include_secrets:
+                    try:
+                        p["api_key"] = self.enc_key.decrypt(bytes(r["api_key_enc"]))
+                    except Exception:
+                        p["api_key"] = ""
+                providers.append(p)
+            pm_rows = conn.execute(
+                "SELECT p.slug AS provider_slug, pm.upstream_model_id, pm.enabled, pm.context_length, "
+                "pm.max_output_tokens, pm.cost_input_nano, pm.cost_output_nano, pm.cost_cached_input_nano, "
+                "pm.cost_cache_write_nano, pm.cost_source, pm.cost_effective_from "
+                "FROM provider_models pm JOIN providers p ON p.id = pm.provider_id ORDER BY pm.id ASC"
+            ).fetchall()
+            provider_models = [
+                {
+                    "provider_slug": r["provider_slug"],
+                    "upstream_model_id": r["upstream_model_id"],
+                    "enabled": bool(r["enabled"]),
+                    "context_length": r["context_length"],
+                    "max_output_tokens": r["max_output_tokens"],
+                    "cost_input_nano": r["cost_input_nano"],
+                    "cost_output_nano": r["cost_output_nano"],
+                    "cost_cached_input_nano": r["cost_cached_input_nano"],
+                    "cost_cache_write_nano": r["cost_cache_write_nano"],
+                    "cost_source": r["cost_source"],
+                    "cost_effective_from": r["cost_effective_from"],
+                }
+                for r in pm_rows
+            ]
+            m_rows = conn.execute(
+                "SELECT slug, display_name, description, context_length, max_output_tokens, capabilities, "
+                "deprecation_date, auto_markup_enabled, markup_bps, fixed_markup_input_nano, "
+                "fixed_markup_output_nano, fixed_markup_cached_input_nano, fixed_markup_cache_write_nano, "
+                "auto_price_basis, enabled, sort_order FROM models ORDER BY id ASC"
+            ).fetchall()
+            models = [
+                {
+                    "slug": r["slug"],
+                    "display_name": r["display_name"],
+                    "description": r["description"],
+                    "context_length": r["context_length"],
+                    "max_output_tokens": r["max_output_tokens"],
+                    "capabilities": json.loads(r["capabilities"]) if r["capabilities"] else {},
+                    "deprecation_date": r["deprecation_date"],
+                    "auto_markup_enabled": bool(r["auto_markup_enabled"]),
+                    "markup_bps": r["markup_bps"],
+                    "fixed_markup": {
+                        "input_nano": r["fixed_markup_input_nano"],
+                        "output_nano": r["fixed_markup_output_nano"],
+                        "cached_input_nano": r["fixed_markup_cached_input_nano"],
+                        "cache_write_nano": r["fixed_markup_cache_write_nano"],
+                    },
+                    "auto_price_basis": r["auto_price_basis"],
+                    "enabled": bool(r["enabled"]),
+                    "sort_order": r["sort_order"],
+                }
+                for r in m_rows
+            ]
+            price_rows = conn.execute(
+                "SELECT m.slug AS model_slug, mp.input_nano, mp.output_nano, mp.cached_input_nano, "
+                "mp.cache_write_nano, mp.source, mp.markup_bps, mp.fixed_input_nano, mp.fixed_output_nano, "
+                "mp.fixed_cached_input_nano, mp.fixed_cache_write_nano, mp.effective_from "
+                "FROM model_prices mp JOIN models m ON m.id = mp.model_id ORDER BY mp.effective_from ASC, mp.id ASC"
+            ).fetchall()
+            model_prices = [
+                {
+                    "model_slug": r["model_slug"],
+                    "input_nano": r["input_nano"],
+                    "output_nano": r["output_nano"],
+                    "cached_input_nano": r["cached_input_nano"],
+                    "cache_write_nano": r["cache_write_nano"],
+                    "source": r["source"],
+                    "markup_bps": r["markup_bps"],
+                    "fixed_input_nano": r["fixed_input_nano"],
+                    "fixed_output_nano": r["fixed_output_nano"],
+                    "fixed_cached_input_nano": r["fixed_cached_input_nano"],
+                    "fixed_cache_write_nano": r["fixed_cache_write_nano"],
+                    "effective_from": r["effective_from"],
+                }
+                for r in price_rows
+            ]
+            target_rows = conn.execute(
+                "SELECT m.slug AS model_slug, p.slug AS provider_slug, pm.upstream_model_id, "
+                "mt.weight, mt.priority, mt.enabled FROM model_targets mt "
+                "JOIN models m ON m.id = mt.model_id JOIN provider_models pm ON pm.id = mt.provider_model_id "
+                "JOIN providers p ON p.id = pm.provider_id ORDER BY mt.id ASC"
+            ).fetchall()
+            targets = [
+                {
+                    "model_slug": r["model_slug"],
+                    "provider_slug": r["provider_slug"],
+                    "upstream_model_id": r["upstream_model_id"],
+                    "weight": r["weight"],
+                    "priority": r["priority"],
+                    "enabled": bool(r["enabled"]),
+                }
+                for r in target_rows
+            ]
+        return {
+            "format": "ostium.config.v1",
+            "schema_version": 1,
+            "exported_at": unix_now(),
+            "includes_provider_secrets": include_secrets,
+            "settings": settings,
+            "providers": providers,
+            "provider_models": provider_models,
+            "models": models,
+            "model_prices": model_prices,
+            "model_targets": targets,
+        }
+
+    def import_config_bundle(
+        self,
+        actor_admin_id: int,
+        bundle: Any,
+        mode: str = "merge",
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        if mode not in ("dry_run", "merge", "replace_config"):
+            raise validation("mode must be 'dry_run', 'merge', or 'replace_config'")
+        if not isinstance(bundle, dict):
+            raise validation("bundle must be a JSON object")
+        if bundle.get("format") != "ostium.config.v1":
+            raise validation("unsupported bundle format (expected ostium.config.v1)")
+        try:
+            schema_version = int(bundle.get("schema_version", 0))
+        except (TypeError, ValueError) as exc:
+            raise validation("invalid schema_version") from exc
+        if schema_version not in (1,):
+            raise validation("unsupported schema_version")
+
+        def _list(key: str) -> list[dict[str, Any]]:
+            val = bundle.get(key, [])
+            if not isinstance(val, list) or len(val) > 5000:
+                raise validation(f"bundle field '{key}' must be a list (max 5000 items)")
+            if any(not isinstance(x, dict) for x in val):
+                raise validation(f"bundle field '{key}' contains invalid entries")
+            return val
+
+        settings = bundle.get("settings", {})
+        if not isinstance(settings, dict):
+            raise validation("bundle field 'settings' must be an object")
+        providers = _list("providers")
+        provider_models = _list("provider_models")
+        models = _list("models")
+        model_prices = _list("model_prices")
+        model_targets = _list("model_targets")
+
+        now = unix_now()
+        summary: dict[str, Any] = {
+            "mode": mode,
+            "settings_imported": 0,
+            "providers_created": 0,
+            "providers_updated": 0,
+            "providers_disabled": 0,
+            "provider_models_imported": 0,
+            "models_created": 0,
+            "models_updated": 0,
+            "models_disabled": 0,
+            "model_prices_imported": 0,
+            "model_targets_imported": 0,
+            "warnings": [],
+        }
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for k, v in settings.items():
+                    if not isinstance(k, str) or not isinstance(v, (str, int, float, bool)):
+                        raise validation(f"invalid setting entry: {k!r}")
+                    if k == "catalog_version":
+                        continue
+                    conn.execute(
+                        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (k, str(v), now),
+                    )
+                    summary["settings_imported"] += 1
+
+                provider_ids: dict[str, int] = {}
+                existing_providers = {
+                    r["slug"]: r
+                    for r in conn.execute("SELECT * FROM providers").fetchall()
+                }
+                imported_slugs = set()
+                for p in providers:
+                    slug = str(p.get("slug", "")).strip().lower()
+                    name = str(p.get("name", "")).strip()
+                    base_url = str(p.get("base_url", "")).strip().rstrip("/")
+                    if not slug or not name or not (base_url.startswith("http://") or base_url.startswith("https://")):
+                        raise validation(f"invalid provider entry: {slug or '?'}")
+                    imported_slugs.add(slug)
+                    existing = existing_providers.get(slug)
+                    extra = p.get("extra_headers")
+                    extra_json = _json_compact(extra) if isinstance(extra, dict) else None
+                    enabled = 1 if bool(p.get("enabled", True)) else 0
+                    timeout_ms = max(int(p.get("timeout_ms", 180_000) or 180_000), 1000)
+                    stream_usage = 1 if bool(p.get("stream_usage", True)) else 0
+                    api_key = p.get("api_key") if isinstance(p.get("api_key"), str) else None
+                    if existing is None:
+                        enc = self.enc_key.encrypt(api_key or "")
+                        cur = conn.execute(
+                            "INSERT INTO providers (name, slug, base_url, api_key_enc, kind, enabled, "
+                            "timeout_ms, stream_usage, extra_headers, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, 'openai', ?, ?, ?, ?, ?, ?)",
+                            (
+                                name,
+                                slug,
+                                base_url,
+                                sqlite3.Binary(enc),
+                                enabled,
+                                timeout_ms,
+                                stream_usage,
+                                extra_json,
+                                now,
+                                now,
+                            ),
+                        )
+                        provider_ids[slug] = cur.lastrowid
+                        summary["providers_created"] += 1
+                    else:
+                        provider_ids[slug] = existing["id"]
+                        if api_key:
+                            enc = self.enc_key.encrypt(api_key)
+                            conn.execute(
+                                "UPDATE providers SET name = ?, base_url = ?, api_key_enc = ?, enabled = ?, "
+                                "timeout_ms = ?, stream_usage = ?, extra_headers = ?, updated_at = ? WHERE id = ?",
+                                (
+                                    name,
+                                    base_url,
+                                    sqlite3.Binary(enc),
+                                    enabled,
+                                    timeout_ms,
+                                    stream_usage,
+                                    extra_json,
+                                    now,
+                                    existing["id"],
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE providers SET name = ?, base_url = ?, enabled = ?, timeout_ms = ?, "
+                                "stream_usage = ?, extra_headers = ?, updated_at = ? WHERE id = ?",
+                                (
+                                    name,
+                                    base_url,
+                                    enabled,
+                                    timeout_ms,
+                                    stream_usage,
+                                    extra_json,
+                                    now,
+                                    existing["id"],
+                                ),
+                            )
+                        summary["providers_updated"] += 1
+                if mode == "replace_config":
+                    for slug, row in existing_providers.items():
+                        if slug not in imported_slugs and row["enabled"]:
+                            conn.execute(
+                                "UPDATE providers SET enabled = 0, updated_at = ? WHERE id = ?",
+                                (now, row["id"]),
+                            )
+                            summary["providers_disabled"] += 1
+
+                provider_model_ids: dict[tuple[str, str], int] = {}
+                existing_pms = {
+                    (r["provider_id"], r["upstream_model_id"]): r["id"]
+                    for r in conn.execute("SELECT id, provider_id, upstream_model_id FROM provider_models")
+                }
+                for pm in provider_models:
+                    pslug = str(pm.get("provider_slug", "")).strip().lower()
+                    upstream = str(pm.get("upstream_model_id", "")).strip()
+                    if not pslug or not upstream:
+                        raise validation("provider_model entries need provider_slug and upstream_model_id")
+                    pid = provider_ids.get(pslug)
+                    if pid is None:
+                        pid_row = conn.execute(
+                            "SELECT id FROM providers WHERE slug = ?", (pslug,)
+                        ).fetchone()
+                        if pid_row is None:
+                            summary["warnings"].append(f"skipped provider_model for unknown provider {pslug}")
+                            continue
+                        pid = pid_row["id"]
+                    rates = rates_dict(
+                        int(pm.get("cost_input_nano", 0) or 0),
+                        int(pm.get("cost_output_nano", 0) or 0),
+                        int(pm.get("cost_cached_input_nano", 0) or 0),
+                        int(pm.get("cost_cache_write_nano", 0) or 0),
+                    )
+                    source = pm.get("cost_source") if pm.get("cost_source") in ("manual", "synced") else "manual"
+                    enabled = 1 if bool(pm.get("enabled", True)) else 0
+                    ctx = pm.get("context_length")
+                    max_out = pm.get("max_output_tokens")
+                    eff = int(pm.get("cost_effective_from") or now)
+                    existing_pm_id = existing_pms.get((pid, upstream))
+                    if existing_pm_id is None:
+                        cur = conn.execute(
+                            "INSERT INTO provider_models (provider_id, upstream_model_id, enabled, context_length, "
+                            "max_output_tokens, cost_input_nano, cost_output_nano, cost_cached_input_nano, "
+                            "cost_cache_write_nano, cost_source, cost_effective_from) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                pid,
+                                upstream,
+                                enabled,
+                                ctx,
+                                max_out,
+                                rates["input_nano"],
+                                rates["output_nano"],
+                                rates["cached_input_nano"],
+                                rates["cache_write_nano"],
+                                source,
+                                eff,
+                            ),
+                        )
+                        existing_pm_id = cur.lastrowid
+                    else:
+                        conn.execute(
+                            "UPDATE provider_models SET enabled = ?, context_length = ?, max_output_tokens = ?, "
+                            "cost_input_nano = ?, cost_output_nano = ?, cost_cached_input_nano = ?, "
+                            "cost_cache_write_nano = ?, cost_source = ?, cost_effective_from = ? WHERE id = ?",
+                            (
+                                enabled,
+                                ctx,
+                                max_out,
+                                rates["input_nano"],
+                                rates["output_nano"],
+                                rates["cached_input_nano"],
+                                rates["cache_write_nano"],
+                                source,
+                                eff,
+                                existing_pm_id,
+                            ),
+                        )
+                    provider_model_ids[(pslug, upstream)] = existing_pm_id
+                    summary["provider_models_imported"] += 1
+
+                model_ids: dict[str, int] = {}
+                existing_models = {
+                    r["slug"]: r for r in conn.execute("SELECT id, slug, enabled FROM models").fetchall()
+                }
+                imported_model_slugs = set()
+                for m in models:
+                    slug = str(m.get("slug", "")).strip()
+                    display_name = str(m.get("display_name", "")).strip()
+                    if not slug or not display_name:
+                        raise validation(f"invalid model entry: {slug or '?'}")
+                    imported_model_slugs.add(slug)
+                    caps = m.get("capabilities", {})
+                    caps_json = caps if isinstance(caps, str) else _json_compact(caps or {})
+                    fixed = self._normalise_fixed_overrides(m.get("fixed_markup"))
+                    basis = m.get("auto_price_basis") if m.get("auto_price_basis") in ("max", "weighted") else "max"
+                    fields = (
+                        display_name,
+                        m.get("description"),
+                        m.get("context_length"),
+                        m.get("max_output_tokens"),
+                        caps_json,
+                        m.get("deprecation_date"),
+                        1 if bool(m.get("auto_markup_enabled", False)) else 0,
+                        m.get("markup_bps"),
+                        fixed["input_nano"],
+                        fixed["output_nano"],
+                        fixed["cached_input_nano"],
+                        fixed["cache_write_nano"],
+                        basis,
+                        1 if bool(m.get("enabled", True)) else 0,
+                        int(m.get("sort_order", 0) or 0),
+                        now,
+                    )
+                    existing = existing_models.get(slug)
+                    if existing is None:
+                        cur = conn.execute(
+                            "INSERT INTO models (display_name, description, context_length, max_output_tokens, "
+                            "capabilities, deprecation_date, auto_markup_enabled, markup_bps, "
+                            "fixed_markup_input_nano, fixed_markup_output_nano, fixed_markup_cached_input_nano, "
+                            "fixed_markup_cache_write_nano, auto_price_basis, enabled, sort_order, updated_at, "
+                            "slug, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (*fields, slug, now),
+                        )
+                        model_ids[slug] = cur.lastrowid
+                        summary["models_created"] += 1
+                    else:
+                        model_ids[slug] = existing["id"]
+                        conn.execute(
+                            "UPDATE models SET display_name = ?, description = ?, context_length = ?, "
+                            "max_output_tokens = ?, capabilities = ?, deprecation_date = ?, "
+                            "auto_markup_enabled = ?, markup_bps = ?, fixed_markup_input_nano = ?, "
+                            "fixed_markup_output_nano = ?, fixed_markup_cached_input_nano = ?, "
+                            "fixed_markup_cache_write_nano = ?, auto_price_basis = ?, enabled = ?, "
+                            "sort_order = ?, updated_at = ? WHERE id = ?",
+                            (*fields, existing["id"]),
+                        )
+                        summary["models_updated"] += 1
+                if mode == "replace_config":
+                    for slug, row in existing_models.items():
+                        if slug not in imported_model_slugs and row["enabled"]:
+                            conn.execute(
+                                "UPDATE models SET enabled = 0, updated_at = ? WHERE id = ?",
+                                (now, row["id"]),
+                            )
+                            summary["models_disabled"] += 1
+
+                existing_prices = {
+                    (r["model_id"], r["effective_from"])
+                    for r in conn.execute("SELECT model_id, effective_from FROM model_prices")
+                }
+                for price in model_prices:
+                    slug = str(price.get("model_slug", "")).strip()
+                    mid = model_ids.get(slug)
+                    if mid is None:
+                        row = conn.execute("SELECT id FROM models WHERE slug = ?", (slug,)).fetchone()
+                        if row is None:
+                            continue
+                        mid = row["id"]
+                    eff = int(price.get("effective_from") or now)
+                    if (mid, eff) in existing_prices:
+                        continue
+                    conn.execute(
+                        "INSERT INTO model_prices (model_id, input_nano, output_nano, cached_input_nano, "
+                        "cache_write_nano, source, markup_bps, fixed_input_nano, fixed_output_nano, "
+                        "fixed_cached_input_nano, fixed_cache_write_nano, effective_from, created_by, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            mid,
+                            int(price.get("input_nano", 0) or 0),
+                            int(price.get("output_nano", 0) or 0),
+                            int(price.get("cached_input_nano", 0) or 0),
+                            int(price.get("cache_write_nano", 0) or 0),
+                            price.get("source")
+                            if price.get("source") in ("manual", "auto_markup", "import")
+                            else "import",
+                            price.get("markup_bps"),
+                            price.get("fixed_input_nano"),
+                            price.get("fixed_output_nano"),
+                            price.get("fixed_cached_input_nano"),
+                            price.get("fixed_cache_write_nano"),
+                            eff,
+                            actor_admin_id,
+                            now,
+                        ),
+                    )
+                    existing_prices.add((mid, eff))
+                    summary["model_prices_imported"] += 1
+
+                for target in model_targets:
+                    mslug = str(target.get("model_slug", "")).strip()
+                    pslug = str(target.get("provider_slug", "")).strip().lower()
+                    upstream = str(target.get("upstream_model_id", "")).strip()
+                    mid = model_ids.get(mslug)
+                    if mid is None:
+                        row = conn.execute("SELECT id FROM models WHERE slug = ?", (mslug,)).fetchone()
+                        mid = row["id"] if row else None
+                    pm_id = provider_model_ids.get((pslug, upstream))
+                    if pm_id is None:
+                        row = conn.execute(
+                            "SELECT pm.id FROM provider_models pm JOIN providers p ON p.id = pm.provider_id "
+                            "WHERE p.slug = ? AND pm.upstream_model_id = ?",
+                            (pslug, upstream),
+                        ).fetchone()
+                        pm_id = row["id"] if row else None
+                    if mid is None or pm_id is None:
+                        summary["warnings"].append(
+                            f"skipped target for {mslug} -> {pslug}/{upstream}"
+                        )
+                        continue
+                    weight = max(0, min(int(target.get("weight", 100) or 100), 100))
+                    conn.execute(
+                        "INSERT INTO model_targets (model_id, provider_model_id, weight, priority, enabled, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(model_id, provider_model_id) DO UPDATE SET "
+                        "weight = excluded.weight, priority = excluded.priority, enabled = excluded.enabled",
+                        (
+                            mid,
+                            pm_id,
+                            weight,
+                            int(target.get("priority", 0) or 0),
+                            1 if bool(target.get("enabled", True)) else 0,
+                            now,
+                        ),
+                    )
+                    summary["model_targets_imported"] += 1
+
+                reprice = self._recompute_auto_markup_prices_tx(conn, actor_admin_id, now)
+                summary["reprice"] = reprice
+                self._bump_catalog_version_tx(conn, now)
+                if mode == "dry_run":
+                    conn.execute("ROLLBACK")
+                else:
+                    self._insert_audit_tx(
+                        conn,
+                        actor_admin_id,
+                        "config.import",
+                        "config",
+                        None,
+                        _json_compact(summary),
+                        ip,
+                        now,
+                    )
+                    conn.execute("COMMIT")
+            except StoreError:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise validation(f"import failed: {exc}") from exc
+        return summary
+
+    def list_enabled_public_models_for_landing(self) -> list[dict[str, Any]]:
+        """Builds landing/catalog view from enabled public models with current prices."""
+        now = unix_now()
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, slug, display_name, description, context_length, max_output_tokens "
+                "FROM models WHERE enabled = 1 ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                pr = conn.execute(
+                    "SELECT input_nano, output_nano, cached_input_nano, cache_write_nano FROM model_prices "
+                    "WHERE model_id = ? AND effective_from <= ? ORDER BY effective_from DESC, id DESC LIMIT 1",
+                    (r["id"], now),
+                ).fetchone()
+                sell = (
+                    rates_dict(
+                        pr["input_nano"],
+                        pr["output_nano"],
+                        pr["cached_input_nano"],
+                        pr["cache_write_nano"],
+                    )
+                    if pr
+                    else zero_rates()
+                )
+                out.append(
+                    {
+                        **{
+                            "id": r["slug"],
+                            "slug": r["slug"],
+                            "display_name": r["display_name"],
+                            "description": r["description"],
+                            "context_length": r["context_length"],
+                            "max_output_tokens": r["max_output_tokens"],
+                        },
+                        "current_sell": sell,
+                    }
+                )
+        return out

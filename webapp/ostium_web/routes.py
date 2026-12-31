@@ -1,0 +1,1281 @@
+"""FastAPI application: parity JSON API + polished Jinja2 UI for `ostium-web`."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .auth import (
+    AuthRateLimiter,
+    CSRF_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    attach_session_cookies,
+    clear_session_cookies,
+    client_ip,
+    extract_cookie,
+    require_admin,
+    require_staff,
+    require_user,
+    WebError,
+)
+from .config import Config, load_config
+from .crypto import EncryptionKey
+from .db import Database
+from .money import (
+    MoneyError,
+    format_bps_as_percent,
+    format_nano_usd,
+    format_rate_per_million,
+    parse_percent_to_bps,
+    parse_price_per_million,
+    parse_usd_to_nano,
+)
+from .store import Store, StoreError, rates_dict, validation
+from .sync import (
+    SyncError,
+    sync_all_enabled_providers,
+    sync_provider_prices_via_http,
+    test_provider_connectivity,
+)
+
+log = logging.getLogger("ostium_web")
+
+from . import __version__
+
+APP_VERSION = __version__
+MAX_WEB_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _store_error_status(kind: str) -> int:
+    return {
+        "validation": 400,
+        "not_found": 404,
+        "conflict": 409,
+        "unauthorized": 401,
+        "forbidden": 403,
+    }.get(kind, 500)
+
+
+def _json_error(status_code: int, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": message})
+
+
+def _mapping(payload: Any, allow_empty: bool = False) -> dict[str, Any]:
+    if payload is None:
+        if allow_empty:
+            return {}
+        raise WebError(400, "request body is required")
+    if not isinstance(payload, dict):
+        raise WebError(400, "invalid JSON body")
+    return payload
+
+
+def _require_str(payload: dict[str, Any], key: str) -> str:
+    v = payload.get(key)
+    if not isinstance(v, str):
+        raise WebError(400, f"field '{key}' is required")
+    return v
+
+
+def _opt_int(payload: dict[str, Any], key: str, default: int | None = None) -> int | None:
+    v = payload.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        raise WebError(400, f"field '{key}' must be an integer")
+    try:
+        return int(v)
+    except (TypeError, ValueError) as exc:
+        raise WebError(400, f"field '{key}' must be an integer") from exc
+
+
+def _opt_bool(payload: dict[str, Any], key: str, default: bool) -> bool:
+    v = payload.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes", "on")
+    return bool(v)
+
+
+def _resolve_markup_bps(payload: dict[str, Any]) -> int | None:
+    if payload.get("markup_bps") is not None:
+        try:
+            bps = int(payload["markup_bps"])
+        except (TypeError, ValueError) as exc:
+            raise WebError(400, "markup_bps must be an integer") from exc
+        if bps < 0:
+            raise WebError(400, "markup_bps cannot be negative")
+        return bps
+    pct = payload.get("markup_percent")
+    if isinstance(pct, str) and pct.strip():
+        try:
+            return parse_percent_to_bps(pct.strip())
+        except MoneyError as exc:
+            raise WebError(400, str(exc)) from exc
+    if pct is not None and not isinstance(pct, str):
+        raise WebError(400, "invalid markup_percent")
+    return None
+
+
+def _resolve_fixed_bucket(direct_nano: Any, per_million_str: Any) -> int | None:
+    if direct_nano is not None:
+        try:
+            nano = int(direct_nano)
+        except (TypeError, ValueError) as exc:
+            raise WebError(400, "fixed markup must be an integer") from exc
+        if nano < 0:
+            raise WebError(400, "fixed-point markup cannot be negative")
+        return nano
+    if per_million_str is not None:
+        if not isinstance(per_million_str, str):
+            raise WebError(400, "invalid fixed markup value")
+        if not per_million_str.strip():
+            return None
+        try:
+            return parse_price_per_million(per_million_str.strip())
+        except MoneyError as exc:
+            raise WebError(400, str(exc)) from exc
+    return None
+
+
+def _resolve_fixed_overrides(payload: dict[str, Any]) -> dict[str, int | None]:
+    return {
+        "input_nano": _resolve_fixed_bucket(
+            payload.get("fixed_markup_input_nano"), payload.get("fixed_input_per_million")
+        ),
+        "output_nano": _resolve_fixed_bucket(
+            payload.get("fixed_markup_output_nano"), payload.get("fixed_output_per_million")
+        ),
+        "cached_input_nano": _resolve_fixed_bucket(
+            payload.get("fixed_markup_cached_input_nano"),
+            payload.get("fixed_cached_input_per_million"),
+        ),
+        "cache_write_nano": _resolve_fixed_bucket(
+            payload.get("fixed_markup_cache_write_nano"),
+            payload.get("fixed_cache_write_per_million"),
+        ),
+    }
+
+
+def _parse_rates_per_million(
+    inp: Any, out: Any, cached: Any, write: Any
+) -> dict[str, int]:
+    try:
+        return rates_dict(
+            parse_price_per_million(inp if isinstance(inp, str) else str(inp)),
+            parse_price_per_million(out if isinstance(out, str) else str(out)),
+            parse_price_per_million(cached if isinstance(cached, str) else str(cached)),
+            parse_price_per_million(write if isinstance(write, str) else str(write)),
+        )
+    except MoneyError as exc:
+        raise WebError(400, str(exc)) from exc
+
+
+def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
+    out: dict[str, Any] = dict(raw)
+    try:
+        out["default_markup_percent"] = format_bps_as_percent(
+            int(raw.get("default_markup_bps", "5000"))
+        )
+    except (ValueError, TypeError):
+        pass
+    for nano_key, ppm_key in (
+        ("default_fixed_input_nano", "default_fixed_input_per_million"),
+        ("default_fixed_output_nano", "default_fixed_output_per_million"),
+        ("default_fixed_cached_input_nano", "default_fixed_cached_input_per_million"),
+        ("default_fixed_cache_write_nano", "default_fixed_cache_write_per_million"),
+    ):
+        try:
+            out[ppm_key] = format_rate_per_million(int(raw.get(nano_key, "0")))
+        except (ValueError, TypeError):
+            pass
+    try:
+        out["trial_credit_usd"] = format_nano_usd(int(raw.get("trial_credit_nano", "0")))
+    except (ValueError, TypeError):
+        pass
+    return out
+
+
+def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    view = []
+    for m in models:
+        sell = m["current_sell"]
+        view.append(
+            {
+                "id": m["slug"],
+                "slug": m["slug"],
+                "display_name": m["display_name"],
+                "description": m["description"],
+                "context_length": m["context_length"],
+                "max_output_tokens": m["max_output_tokens"],
+                "pricing_per_million": {
+                    "prompt": format_rate_per_million(sell["input_nano"]),
+                    "completion": format_rate_per_million(sell["output_nano"]),
+                    "input_cache_read": format_rate_per_million(sell["cached_input_nano"]),
+                    "input_cache_write": format_rate_per_million(sell["cache_write_nano"]),
+                },
+                "supported_features": [],
+                "supported_parameters": [],
+            }
+        )
+    return view
+
+
+def create_app(config: Config | None = None) -> FastAPI:
+    cfg = config or load_config()
+    logging.basicConfig(
+        level=logging.DEBUG
+        if "debug" in os.environ.get("RUST_LOG", "").lower()
+        else logging.INFO
+    )
+    enc_key = EncryptionKey.from_env_or_dev_default()
+    db = Database(cfg.db_path, cfg.migrations_dir)
+    db.initialize()
+    store = Store(db, enc_key)
+    if cfg.admin_email and cfg.admin_password:
+        seeded = store.seed_admin_if_needed(cfg.admin_email, cfg.admin_password)
+        log.info("ensured initial admin user email=%s id=%s", seeded["email"], seeded["id"])
+
+    app = FastAPI(title="Ostium Web", version=APP_VERSION, docs_url=None, redoc_url=None)
+    app.state.config = cfg
+    app.state.store = store
+    app.state.rate_limiter = AuthRateLimiter(cfg.auth_rate_limit_per_min)
+
+    pkg_dir = Path(__file__).resolve().parent
+    static_dir = pkg_dir / "static"
+    templates_dir = pkg_dir / "templates"
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    templates = Jinja2Templates(directory=str(templates_dir))
+
+    def _usd_filter(nano: Any) -> str:
+        try:
+            return format_nano_usd(int(nano))
+        except (TypeError, ValueError):
+            return "0"
+
+    def _rate_filter(nano: Any) -> str:
+        try:
+            return format_rate_per_million(int(nano))
+        except (TypeError, ValueError):
+            return "0"
+
+    def _ts_filter(ts: Any) -> str:
+        try:
+            return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except (TypeError, ValueError, OSError):
+            return "—"
+
+    def _bps_pct_filter(bps: Any) -> str:
+        try:
+            return format_bps_as_percent(int(bps))
+        except (TypeError, ValueError):
+            return "0"
+
+    templates.env.filters["usd"] = _usd_filter
+    templates.env.filters["rate"] = _rate_filter
+    templates.env.filters["ts"] = _ts_filter
+    templates.env.filters["bps_pct"] = _bps_pct_filter
+
+    # ── Exception handlers ────────────────────────────────────────────────
+
+    @app.exception_handler(WebError)
+    async def _web_error(_: Request, exc: WebError) -> JSONResponse:
+        return _json_error(exc.status_code, exc.message)
+
+    @app.exception_handler(StoreError)
+    async def _store_error(_: Request, exc: StoreError) -> JSONResponse:
+        if exc.kind == "validation":
+            return _json_error(400, exc.message)
+        if exc.kind == "not_found":
+            return _json_error(404, exc.message)
+        if exc.kind == "conflict":
+            return _json_error(409, exc.message)
+        if exc.kind == "unauthorized":
+            return _json_error(401, exc.message)
+        if exc.kind == "forbidden":
+            return _json_error(403, exc.message)
+        log.exception("store error in web app: %s", exc)
+        return _json_error(500, "internal server error")
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(_: Request, __: RequestValidationError) -> JSONResponse:
+        return _json_error(400, "invalid JSON body")
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        msg = exc.detail if isinstance(exc.detail, str) else "request failed"
+        return _json_error(exc.status_code, msg)
+
+    # ── Security middleware ───────────────────────────────────────────────
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            cl = request.headers.get("content-length")
+            if cl:
+                try:
+                    if int(cl) > MAX_WEB_BODY_BYTES:
+                        return _json_error(413, "request body too large")
+                except ValueError:
+                    pass
+        response = await call_next(request)
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
+        if cfg.secure_cookies:
+            headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        if request.url.path in ("/", "/app", "/admin") or request.url.path.startswith("/api/") or request.url.path.startswith("/admin/api/"):
+            headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    # ── Auth helpers on app ───────────────────────────────────────────────
+
+    def current_user_from_request(request: Request) -> dict[str, Any] | None:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            return None
+        try:
+            auth = store.authenticate_session(token)
+        except StoreError:
+            return None
+        return auth["user"] if auth else None
+
+    def auth_rate_guard(request: Request, action: str) -> None:
+        ip = client_ip(request)
+        if not app.state.rate_limiter.allow(f"{action}:{ip}"):
+            raise WebError(429, "too many authentication attempts; try again later")
+
+    # ── Pages & health ────────────────────────────────────────────────────
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "service": "ostium-web", "version": APP_VERSION}
+
+    @app.get("/", response_class=HTMLResponse)
+    def landing(request: Request) -> HTMLResponse:
+        current_user = current_user_from_request(request)
+        try:
+            models = store.list_enabled_public_models_for_landing()
+        except StoreError:
+            models = []
+        return templates.TemplateResponse(
+            request,
+            "landing.html",
+            {
+                "page_title": "Ostium — LLM API Gateway",
+                "current_user": current_user,
+                "models": _landing_model_view(models),
+                "csrf_token": None,
+            },
+        )
+
+    @app.post("/auth/signup")
+    def signup(request: Request, payload: Any = Body(...)) -> JSONResponse:
+        auth_rate_guard(request, "signup")
+        body = _mapping(payload)
+        email = _require_str(body, "email")
+        password = _require_str(body, "password")
+        signup_open = (store.get_setting("signup_enabled") or "true").strip().lower() not in (
+            "false",
+            "0",
+        )
+        if not signup_open:
+            raise WebError(403, "new signups are currently closed")
+        user = store.create_user(email, password, "user", False)
+        try:
+            trial_nano = int(store.get_setting("trial_credit_nano") or "0")
+        except ValueError:
+            trial_nano = 0
+        if trial_nano > 0:
+            store.apply_signup_trial_credit(user["id"], trial_nano)
+        try:
+            verify_tok = store.create_email_token(user["id"], "verify", 86_400)
+            log.info(
+                "created email verification token (dev log) email=%s verify_path=/auth/verify?token=%s",
+                user["email"],
+                verify_tok,
+            )
+        except StoreError as exc:
+            log.warning("failed to create email verify token: %s", exc.message)
+        sess_tok, csrf_tok = store.create_session(
+            user["id"], 7 * 24 * 3600, client_ip(request), request.headers.get("user-agent")
+        )
+        response = JSONResponse(
+            status_code=201, content={"user": user, "csrf_token": csrf_tok}
+        )
+        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies)
+        return response
+
+    @app.post("/auth/login")
+    def login(request: Request, payload: Any = Body(...)) -> JSONResponse:
+        auth_rate_guard(request, "login")
+        body = _mapping(payload)
+        email = _require_str(body, "email")
+        password = _require_str(body, "password")
+        user = store.authenticate_user(email, password)
+        sess_tok, csrf_tok = store.create_session(
+            user["id"], 7 * 24 * 3600, client_ip(request), request.headers.get("user-agent")
+        )
+        response = JSONResponse(content={"user": user, "csrf_token": csrf_tok})
+        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies)
+        return response
+
+    @app.post("/auth/logout")
+    def logout(request: Request) -> JSONResponse:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if token:
+            try:
+                store.delete_session(token)
+            except StoreError:
+                pass
+        response = JSONResponse(content={"ok": True})
+        clear_session_cookies(response)
+        return response
+
+    @app.get("/auth/verify")
+    def verify_email(request: Request, token: str | None = None) -> Response:
+        if not token:
+            raise WebError(400, "missing token parameter")
+        store.consume_verify_email_token(token)
+        return RedirectResponse(url="/app", status_code=303)
+
+    # ── User dashboard & self-service API ─────────────────────────────────
+
+    @app.get("/app", response_class=HTMLResponse)
+    def user_app(request: Request) -> Response:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            return RedirectResponse(url="/", status_code=303)
+        try:
+            auth = store.authenticate_session(token)
+        except StoreError:
+            auth = None
+        if auth is None:
+            return RedirectResponse(url="/", status_code=303)
+        user = auth["user"]
+        wallet = store.get_wallet(user["id"])
+        keys = store.list_user_api_keys(user["id"])
+        usage = store.list_usage_events_for_user(user["id"], 50)
+        return templates.TemplateResponse(
+            request,
+            "dashboard.html",
+            {
+                "page_title": "Dashboard — Ostium",
+                "current_user": user,
+                "user": user,
+                "wallet": wallet,
+                "keys": keys,
+                "usage": usage,
+            },
+        )
+
+    @app.get("/api/me")
+    def api_me(request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, False)
+        wallet = store.get_wallet(auth["user"]["id"])
+        return {"user": auth["user"], "wallet": wallet}
+
+    @app.get("/api/keys")
+    def api_list_keys(request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, False)
+        return {"data": store.list_user_api_keys(auth["user"]["id"])}
+
+    @app.post("/api/keys")
+    def api_create_key(request: Request, payload: Any = Body(default=None)) -> JSONResponse:
+        auth = require_user(request, store, True)
+        body = _mapping(payload, allow_empty=True)
+        name = body.get("name") if isinstance(body.get("name"), str) else ""
+        rpm_limit = _opt_int(body, "rpm_limit")
+        spend_raw = body.get("spend_limit_usd")
+        spend_limit_nano = None
+        if isinstance(spend_raw, str) and spend_raw.strip():
+            try:
+                spend_limit_nano = parse_usd_to_nano(spend_raw)
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+        allowed = body.get("allowed_models")
+        if allowed is not None and not isinstance(allowed, list):
+            raise WebError(400, "allowed_models must be a list of model slugs")
+        if allowed is not None:
+            allowed = [str(x).strip() for x in allowed if str(x).strip()]
+        meta, secret = store.create_api_key(
+            auth["user"]["id"], name, rpm_limit, spend_limit_nano, allowed
+        )
+        return JSONResponse(status_code=201, content={"key": meta, "secret": secret})
+
+    @app.delete("/api/keys/{key_id}")
+    def api_revoke_key(key_id: int, request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, True)
+        store.revoke_api_key(auth["user"]["id"], key_id)
+        return {"ok": True}
+
+    @app.get("/api/usage")
+    def api_usage(request: Request) -> dict[str, Any]:
+        auth = require_user(request, store, False)
+        return {"data": store.list_usage_events_for_user(auth["user"]["id"], 100)}
+
+    # ── Admin control room page & APIs ────────────────────────────────────
+
+    @app.get("/admin", response_class=HTMLResponse)
+    def admin_page(request: Request) -> Response:
+        token = extract_cookie(request, SESSION_COOKIE_NAME)
+        if not token:
+            return RedirectResponse(url="/", status_code=303)
+        try:
+            auth = store.authenticate_session(token)
+        except StoreError:
+            auth = None
+        if auth is None or auth["user"]["role"] not in ("maintainer", "admin"):
+            return RedirectResponse(url="/", status_code=303)
+        staff = auth["user"]
+        overview = store.get_admin_overview_stats()
+        providers = store.list_providers()
+        models = store.list_public_models_admin()
+        provider_models = store.list_provider_models()
+        users_base = store.list_users()
+        raw_settings = store.get_all_settings()
+        audit_logs = store.list_audit_logs(100)
+        api_keys = store.list_all_api_keys()
+        targets_by_model = {m["id"]: store.list_model_targets(m["id"]) for m in models}
+        notes_by_user = {u["id"]: store.list_user_notes(u["id"]) for u in users_base}
+        users = []
+        for u in users_base:
+            try:
+                w = store.get_wallet(u["id"])
+            except StoreError:
+                w = {
+                    "available_nano": 0,
+                    "reserved_nano": 0,
+                    "lifetime_topped_up_nano": 0,
+                    "lifetime_spent_nano": 0,
+                }
+            users.append({**u, **w})
+        settings_view = _settings_display(raw_settings)
+        admin_data = {
+            "staff": staff,
+            "is_admin": staff["role"] == "admin",
+            "overview": overview,
+            "providers": providers,
+            "models": models,
+            "provider_models": provider_models,
+            "targets_by_model": targets_by_model,
+            "users": users,
+            "notes_by_user": notes_by_user,
+            "api_keys": api_keys,
+            "settings": settings_view,
+            "raw_settings": raw_settings,
+            "audit_logs": audit_logs,
+        }
+        return templates.TemplateResponse(
+            request,
+            "admin.html",
+            {
+                "page_title": "Admin Console — Ostium",
+                "current_user": staff,
+                "staff": staff,
+                "overview": overview,
+                "providers": providers,
+                "models": models,
+                "provider_models": provider_models,
+                "targets_by_model": targets_by_model,
+                "users": users,
+                "notes_by_user": notes_by_user,
+                "api_keys": api_keys,
+                "settings": settings_view,
+                "raw_settings": raw_settings,
+                "audit_logs": audit_logs,
+                "is_admin": staff["role"] == "admin",
+                "admin_data": admin_data,
+            },
+        )
+
+    @app.get("/admin/api/overview")
+    def admin_overview(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {
+            "stats": store.get_admin_overview_stats(),
+            "recent_usage": store.list_recent_usage_events_admin(50),
+        }
+
+    @app.get("/admin/api/providers")
+    def admin_list_providers(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_providers()}
+
+    @app.post("/admin/api/providers")
+    def admin_create_provider(
+        request: Request, payload: Any = Body(...)
+    ) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        provider = store.create_provider(
+            staff["user"]["id"],
+            _require_str(body, "name"),
+            _require_str(body, "slug"),
+            _require_str(body, "base_url"),
+            _require_str(body, "api_key"),
+            _opt_int(body, "timeout_ms", 180_000) or 180_000,
+            _opt_bool(body, "stream_usage", True),
+            _opt_bool(body, "enabled", True),
+        )
+        return JSONResponse(status_code=201, content=provider)
+
+    @app.put("/admin/api/providers/{provider_id}")
+    @app.post("/admin/api/providers/{provider_id}/update")
+    def admin_update_provider(
+        provider_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        updates: dict[str, Any] = {}
+        for key in ("name", "slug", "base_url", "api_key", "timeout_ms", "stream_usage", "enabled"):
+            if key in body and body[key] is not None:
+                updates[key] = body[key]
+        if "timeout_ms" in updates:
+            updates["timeout_ms"] = _opt_int(updates, "timeout_ms", 180_000) or 180_000
+        if "stream_usage" in updates:
+            updates["stream_usage"] = _opt_bool(updates, "stream_usage", True)
+        if "enabled" in updates:
+            updates["enabled"] = _opt_bool(updates, "enabled", True)
+        if "extra_headers" in body:
+            updates["extra_headers"] = body["extra_headers"] if isinstance(body["extra_headers"], dict) else None
+        provider = store.update_provider(staff["user"]["id"], provider_id, updates)
+        return provider
+
+    @app.delete("/admin/api/providers/{provider_id}")
+    def admin_delete_provider(provider_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.delete_provider(staff["user"]["id"], provider_id)
+        return {"ok": True}
+
+    @app.post("/admin/api/providers/{provider_id}/test")
+    def admin_test_provider(provider_id: int, request: Request) -> dict[str, Any]:
+        require_staff(request, store, True)
+        try:
+            return test_provider_connectivity(store, provider_id)
+        except SyncError as exc:
+            raise WebError(502, str(exc)) from exc
+
+    @app.post("/admin/api/providers/{provider_id}/sync")
+    def admin_sync_provider(
+        provider_id: int, request: Request, payload: Any = Body(default=None)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload, allow_empty=True)
+        force = _opt_bool(body, "force_overwrite_manual", False)
+        try:
+            return sync_provider_prices_via_http(
+                store, provider_id, force, staff["user"]["id"]
+            )
+        except SyncError as exc:
+            raise WebError(502, str(exc)) from exc
+
+    @app.post("/admin/api/pricing/sync-all")
+    def admin_sync_all(request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        results = sync_all_enabled_providers(store, staff["user"]["id"])
+        reports = []
+        errors = []
+        for report, err in results:
+            if report is not None:
+                reports.append(report)
+            elif err:
+                errors.append(err)
+        return {"providers_synced": len(reports), "reports": reports, "errors": errors}
+
+    @app.get("/admin/api/provider-models")
+    def admin_list_provider_models(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_provider_models()}
+
+    @app.post("/admin/api/provider-models")
+    def admin_upsert_provider_model(
+        request: Request, payload: Any = Body(...)
+    ) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        provider_id = _opt_int(body, "provider_id")
+        if provider_id is None:
+            raise WebError(400, "provider_id is required")
+        upstream_id = _require_str(body, "upstream_model_id")
+        cost = _parse_rates_per_million(
+            body.get("cost_input_per_million", "0"),
+            body.get("cost_output_per_million", "0"),
+            body.get("cost_cached_input_per_million", "0"),
+            body.get("cost_cache_write_per_million", "0"),
+        )
+        pm_id = store.upsert_provider_model_manual(
+            staff["user"]["id"],
+            provider_id,
+            upstream_id,
+            cost,
+            _opt_int(body, "context_length"),
+            _opt_int(body, "max_output_tokens"),
+            _opt_bool(body, "enabled", True),
+        )
+        return JSONResponse(status_code=201, content={"id": pm_id})
+
+    @app.put("/admin/api/provider-models/{provider_model_id}")
+    @app.post("/admin/api/provider-models/{provider_model_id}/update")
+    def admin_update_provider_model(
+        provider_model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        existing = next(
+            (x for x in store.list_provider_models() if x["id"] == provider_model_id), None
+        )
+        if existing is None:
+            raise WebError(404, f"provider model {provider_model_id} not found")
+        cost_in = body.get("cost_input_per_million")
+        cost_out = body.get("cost_output_per_million")
+        cost_cached = body.get("cost_cached_input_per_million")
+        cost_write = body.get("cost_cache_write_per_million")
+        cost = _parse_rates_per_million(
+            cost_in if cost_in is not None else format_rate_per_million(existing["cost"]["input_nano"]),
+            cost_out if cost_out is not None else format_rate_per_million(existing["cost"]["output_nano"]),
+            cost_cached if cost_cached is not None else format_rate_per_million(existing["cost"]["cached_input_nano"]),
+            cost_write if cost_write is not None else format_rate_per_million(existing["cost"]["cache_write_nano"]),
+        )
+        store.update_provider_model_manual(
+            staff["user"]["id"],
+            provider_model_id,
+            cost,
+            _opt_int(body, "context_length") if "context_length" in body else existing["context_length"],
+            _opt_int(body, "max_output_tokens") if "max_output_tokens" in body else existing["max_output_tokens"],
+            _opt_bool(body, "enabled", existing["enabled"]),
+        )
+        return {"ok": True}
+
+    @app.delete("/admin/api/provider-models/{provider_model_id}")
+    def admin_delete_provider_model(provider_model_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.delete_provider_model(staff["user"]["id"], provider_model_id)
+        return {"ok": True}
+
+    @app.get("/admin/api/models")
+    def admin_list_models(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_public_models_admin()}
+
+    @app.post("/admin/api/models")
+    def admin_create_model(request: Request, payload: Any = Body(...)) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        initial_sell = None
+        if (
+            body.get("input_per_million") is not None
+            or body.get("output_per_million") is not None
+        ):
+            initial_sell = _parse_rates_per_million(
+                body.get("input_per_million") or "0",
+                body.get("output_per_million") or "0",
+                body.get("cached_input_per_million") or "0",
+                body.get("cache_write_per_million") or "0",
+            )
+        markup_bps = _resolve_markup_bps(body)
+        fixed = _resolve_fixed_overrides(body)
+        basis_raw = body.get("auto_price_basis") or "max"
+        if basis_raw not in ("max", "weighted"):
+            raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        model_id = store.create_public_model(
+            staff["user"]["id"],
+            _require_str(body, "slug"),
+            _require_str(body, "display_name"),
+            body.get("description") if isinstance(body.get("description"), str) else None,
+            _opt_int(body, "context_length"),
+            _opt_int(body, "max_output_tokens"),
+            None,
+            initial_sell,
+            _opt_bool(body, "auto_markup_enabled", False),
+            markup_bps,
+            fixed,
+            basis_raw,
+            _opt_bool(body, "enabled", True),
+            _opt_int(body, "sort_order", 0) or 0,
+        )
+        return JSONResponse(status_code=201, content={"id": model_id})
+
+    @app.post("/admin/api/models/{model_id}/auto-markup")
+    def admin_configure_auto_markup(
+        model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        if "auto_markup_enabled" not in body:
+            raise WebError(400, "auto_markup_enabled is required")
+        markup_bps = _resolve_markup_bps(body)
+        fixed = _resolve_fixed_overrides(body)
+        basis_raw = body.get("auto_price_basis") or "max"
+        if basis_raw not in ("max", "weighted"):
+            raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        report = store.configure_model_auto_markup(
+            staff["user"]["id"],
+            model_id,
+            _opt_bool(body, "auto_markup_enabled", False),
+            markup_bps,
+            fixed,
+            basis_raw,
+        )
+        return {"ok": True, "reprice": report}
+
+    @app.post("/admin/api/models/{model_id}/price")
+    def admin_set_manual_price(
+        model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        sell = _parse_rates_per_million(
+            _require_str(body, "input_per_million"),
+            _require_str(body, "output_per_million"),
+            body.get("cached_input_per_million", "0"),
+            body.get("cache_write_per_million", "0"),
+        )
+        store.set_model_manual_price(
+            staff["user"]["id"],
+            model_id,
+            sell,
+            _opt_bool(body, "disable_auto_markup", True),
+        )
+        return {"ok": True}
+
+    @app.post("/admin/api/models/{model_id}/targets")
+    def admin_upsert_target(
+        model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        pm_id = _opt_int(body, "provider_model_id")
+        if pm_id is None:
+            raise WebError(400, "provider_model_id is required")
+        store.upsert_model_target(
+            staff["user"]["id"],
+            model_id,
+            pm_id,
+            _opt_int(body, "weight", 100) if body.get("weight") is not None else 100,
+            _opt_int(body, "priority", 0) if body.get("priority") is not None else 0,
+            _opt_bool(body, "enabled", True),
+        )
+        return {"ok": True}
+
+    @app.get("/admin/api/models/{model_id}/targets")
+    def admin_list_targets(model_id: int, request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_model_targets(model_id)}
+
+    @app.delete("/admin/api/models/{model_id}/targets/{target_id}")
+    def admin_delete_target(model_id: int, target_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.delete_model_target(staff["user"]["id"], model_id, target_id)
+        return {"ok": True}
+
+    @app.put("/admin/api/models/{model_id}")
+    @app.post("/admin/api/models/{model_id}/update")
+    def admin_update_model(
+        model_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        updates: dict[str, Any] = {}
+        if "display_name" in body:
+            updates["display_name"] = body["display_name"]
+        if "description" in body:
+            updates["description"] = body["description"]
+        if "context_length" in body:
+            updates["context_length"] = _opt_int(body, "context_length")
+        if "max_output_tokens" in body:
+            updates["max_output_tokens"] = _opt_int(body, "max_output_tokens")
+        if "capabilities" in body:
+            updates["capabilities"] = body["capabilities"]
+        if "deprecation_date" in body:
+            updates["deprecation_date"] = _opt_int(body, "deprecation_date")
+        if "enabled" in body:
+            updates["enabled"] = _opt_bool(body, "enabled", True)
+        if "sort_order" in body:
+            updates["sort_order"] = _opt_int(body, "sort_order", 0) or 0
+        if "auto_markup_enabled" in body:
+            updates["auto_markup_enabled"] = _opt_bool(body, "auto_markup_enabled", False)
+        if "markup_percent" in body or "markup_bps" in body:
+            updates["markup_bps"] = _resolve_markup_bps(body)
+        if any(
+            k in body
+            for k in (
+                "fixed_input_per_million",
+                "fixed_output_per_million",
+                "fixed_cached_input_per_million",
+                "fixed_cache_write_per_million",
+                "fixed_markup_input_nano",
+                "fixed_markup_output_nano",
+                "fixed_markup_cached_input_nano",
+                "fixed_markup_cache_write_nano",
+            )
+        ):
+            updates["fixed_markup"] = _resolve_fixed_overrides(body)
+        if "auto_price_basis" in body:
+            updates["auto_price_basis"] = body["auto_price_basis"]
+            if updates["auto_price_basis"] not in ("max", "weighted"):
+                raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
+        return store.update_public_model(staff["user"]["id"], model_id, updates)
+
+    @app.delete("/admin/api/models/{model_id}")
+    def admin_disable_model(model_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.set_public_model_enabled(staff["user"]["id"], model_id, False)
+        return {"ok": True}
+
+    @app.post("/admin/api/models/{model_id}/enable")
+    def admin_enable_model(model_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.set_public_model_enabled(staff["user"]["id"], model_id, True)
+        return {"ok": True}
+
+    @app.post("/admin/api/models/{model_id}/clear-affinity")
+    def admin_clear_affinity(model_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        deleted = store.clear_model_affinities(staff["user"]["id"], model_id)
+        return {"ok": True, "deleted": deleted}
+
+    @app.get("/admin/api/users")
+    def admin_list_users(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_users()}
+
+    @app.post("/admin/api/users/{target_user_id}/credits")
+    def admin_adjust_credits(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        reason = _require_str(body, "reason")
+        kind = body.get("kind") if isinstance(body.get("kind"), str) else "adjustment"
+        if body.get("set_balance_usd") is not None:
+            raw = body.get("set_balance_usd")
+            if not isinstance(raw, str):
+                raise WebError(400, "set_balance_usd must be a string")
+            try:
+                target_total = parse_usd_to_nano(raw)
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+            wallet_now = store.get_wallet(target_user_id)
+            current_total = wallet_now["available_nano"] + wallet_now["reserved_nano"]
+            amount_nano = target_total - current_total
+            if amount_nano == 0:
+                return {"wallet": wallet_now}
+            kind = "adjustment"
+        else:
+            amount_raw = body.get("amount_usd")
+            if not isinstance(amount_raw, str):
+                raise WebError(400, "amount_usd or set_balance_usd is required")
+            try:
+                amount_nano = parse_usd_to_nano(amount_raw)
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+        wallet = store.adjust_user_credits(
+            staff["user"]["id"],
+            target_user_id,
+            amount_nano,
+            kind,
+            reason,
+            client_ip(request),
+        )
+        return {"wallet": wallet}
+
+    @app.post("/admin/api/users/{target_user_id}/role")
+    def admin_change_role(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        admin = require_admin(request, store, True)
+        body = _mapping(payload)
+        role = _require_str(body, "role")
+        if role not in ("user", "maintainer", "admin"):
+            raise WebError(400, "role must be 'user', 'maintainer', or 'admin'")
+        reason = _require_str(body, "reason")
+        updated = store.change_user_role(
+            admin["user"]["id"], target_user_id, role, reason, client_ip(request)
+        )
+        return {"user": updated}
+
+    def _assert_can_manage_target(staff: dict[str, Any], target_user_id: int, action: str) -> None:
+        target = store.get_user_by_id(target_user_id)
+        if target is None:
+            raise WebError(404, "target user not found")
+        if target["role"] == "admin" and staff["user"]["role"] != "admin":
+            raise WebError(403, f"only admins can {action} an admin account")
+
+    @app.post("/admin/api/users/{target_user_id}/status")
+    def admin_change_user_status(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        _assert_can_manage_target(staff, target_user_id, "change status of")
+        body = _mapping(payload)
+        updated = store.update_user_status(
+            staff["user"]["id"],
+            target_user_id,
+            _require_str(body, "status"),
+            _require_str(body, "reason"),
+        )
+        return {"user": updated}
+
+    @app.post("/admin/api/users/{target_user_id}/email")
+    def admin_change_user_email(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        _assert_can_manage_target(staff, target_user_id, "change email of")
+        body = _mapping(payload)
+        updated = store.update_user_email(
+            staff["user"]["id"], target_user_id, _require_str(body, "email")
+        )
+        return {"user": updated}
+
+    @app.get("/admin/api/users/{target_user_id}/notes")
+    def admin_list_user_notes(target_user_id: int, request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_user_notes(target_user_id)}
+
+    @app.post("/admin/api/users/{target_user_id}/notes")
+    def admin_add_user_note(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        note = store.add_user_note(
+            staff["user"]["id"], target_user_id, _require_str(body, "note")
+        )
+        return JSONResponse(status_code=201, content=note)
+
+    @app.get("/admin/api/keys")
+    def admin_list_keys(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_all_api_keys()}
+
+    @app.post("/admin/api/users/{target_user_id}/keys")
+    def admin_create_user_key(
+        target_user_id: int, request: Request, payload: Any = Body(default=None)
+    ) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        _assert_can_manage_target(staff, target_user_id, "create an API key for")
+        body = _mapping(payload, allow_empty=True)
+        name = body.get("name") if isinstance(body.get("name"), str) else ""
+        rpm_limit = _opt_int(body, "rpm_limit")
+        spend_raw = body.get("spend_limit_usd")
+        spend_limit_nano = None
+        if isinstance(spend_raw, str) and spend_raw.strip():
+            try:
+                spend_limit_nano = parse_usd_to_nano(spend_raw)
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+        allowed = body.get("allowed_models")
+        if allowed is not None and not isinstance(allowed, list):
+            raise WebError(400, "allowed_models must be a list of model slugs")
+        if allowed is not None:
+            allowed = [str(x).strip() for x in allowed if str(x).strip()]
+        meta, secret = store.admin_create_key_for_user(
+            staff["user"]["id"],
+            target_user_id,
+            name,
+            rpm_limit,
+            spend_limit_nano,
+            allowed,
+        )
+        return JSONResponse(status_code=201, content={"key": meta, "secret": secret})
+
+    @app.put("/admin/api/keys/{key_id}")
+    @app.post("/admin/api/keys/{key_id}/update")
+    def admin_update_key(
+        key_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload)
+        updates: dict[str, Any] = {}
+        if "name" in body and isinstance(body["name"], str):
+            updates["name"] = body["name"]
+        if "enabled" in body and body["enabled"] is not None:
+            updates["enabled"] = _opt_bool(body, "enabled", True)
+        if "expires_at" in body:
+            updates["expires_at"] = _opt_int(body, "expires_at")
+        for key in ("rpm_limit", "tpm_limit", "max_concurrent", "spend_limit_nano"):
+            if key in body:
+                updates[key] = _opt_int(body, key)
+        if body.get("spend_limit_usd") is not None:
+            raw = body["spend_limit_usd"]
+            if isinstance(raw, str):
+                if raw.strip():
+                    try:
+                        updates["spend_limit_nano"] = parse_usd_to_nano(raw)
+                    except MoneyError as exc:
+                        raise WebError(400, str(exc)) from exc
+                else:
+                    updates["spend_limit_nano"] = None
+        if "allowed_models" in body:
+            allowed = body["allowed_models"]
+            if allowed is None:
+                updates["allowed_models"] = None
+            elif isinstance(allowed, list):
+                updates["allowed_models"] = [str(x).strip() for x in allowed if str(x).strip()]
+            else:
+                raise WebError(400, "allowed_models must be a list of model slugs")
+        store.admin_update_api_key(staff["user"]["id"], key_id, updates)
+        return {"ok": True}
+
+    @app.delete("/admin/api/keys/{key_id}")
+    def admin_revoke_key(key_id: int, request: Request) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        store.admin_revoke_api_key(staff["user"]["id"], key_id)
+        return {"ok": True}
+
+    @app.post("/admin/api/export")
+    def admin_export(request: Request, payload: Any = Body(default=None)) -> JSONResponse:
+        staff = require_staff(request, store, True)
+        body = _mapping(payload, allow_empty=True)
+        include_secrets = _opt_bool(body, "include_secrets", False)
+        if include_secrets and staff["user"]["role"] != "admin":
+            raise WebError(403, "admin privileges required to export provider secrets")
+        bundle = store.export_config_bundle(include_secrets)
+        return JSONResponse(
+            content=bundle,
+            headers={
+                "Content-Disposition": f'attachment; filename="ostium-config-{int(bundle["exported_at"])}.json"'
+            },
+        )
+
+    @app.post("/admin/api/import")
+    def admin_import(request: Request, payload: Any = Body(...)) -> dict[str, Any]:
+        admin = require_admin(request, store, True)
+        body = _mapping(payload)
+        bundle = body.get("bundle")
+        mode = body.get("mode") if isinstance(body.get("mode"), str) else "dry_run"
+        return store.import_config_bundle(
+            admin["user"]["id"], bundle, mode, client_ip(request)
+        )
+
+    @app.get("/admin/api/settings")
+    def admin_get_settings(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return _settings_display(store.get_all_settings())
+
+    @app.post("/admin/api/settings")
+    def admin_update_settings(
+        request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        admin = require_admin(request, store, True)
+        body = _mapping(payload)
+        pairs: list[tuple[str, str]] = []
+        changed_default_markup = False
+
+        for key in (
+            "signup_enabled",
+            "public_models_endpoint",
+            "shadow_billing_enabled",
+            "affinity_enabled",
+            "auto_price_sync_enabled",
+        ):
+            if key in body and body[key] is not None:
+                pairs.append((key, "true" if _opt_bool(body, key, False) else "false"))
+        if body.get("affinity_ttl_sec") is not None:
+            pairs.append(("affinity_ttl_sec", str(max(_opt_int(body, "affinity_ttl_sec") or 60, 60))))
+        if body.get("auto_price_sync_interval_sec") is not None:
+            pairs.append(
+                (
+                    "auto_price_sync_interval_sec",
+                    str(max(_opt_int(body, "auto_price_sync_interval_sec") or 60, 60)),
+                )
+            )
+        if body.get("min_output_floor") is not None:
+            pairs.append(("min_output_floor", str(max(_opt_int(body, "min_output_floor") or 1, 1))))
+        if body.get("trial_credit_nano") is not None:
+            pairs.append(("trial_credit_nano", str(max(_opt_int(body, "trial_credit_nano") or 0, 0))))
+        if isinstance(body.get("trial_credit_usd"), str) and body["trial_credit_usd"].strip():
+            try:
+                pairs.append(("trial_credit_nano", str(parse_usd_to_nano(body["trial_credit_usd"]))))
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+
+        default_bps: int | None = None
+        if body.get("default_markup_bps") is not None:
+            try:
+                default_bps = int(body["default_markup_bps"])
+            except (TypeError, ValueError) as exc:
+                raise WebError(400, "default_markup_bps must be an integer") from exc
+            if default_bps < 0:
+                raise WebError(400, "markup_bps cannot be negative")
+        elif isinstance(body.get("default_markup_percent"), str) and body[
+            "default_markup_percent"
+        ].strip():
+            try:
+                default_bps = parse_percent_to_bps(body["default_markup_percent"].strip())
+            except MoneyError as exc:
+                raise WebError(400, str(exc)) from exc
+        if default_bps is not None:
+            pairs.append(("default_markup_bps", str(default_bps)))
+            changed_default_markup = True
+
+        for direct_key, ppm_key, setting_key in (
+            (
+                "default_fixed_input_nano",
+                "default_fixed_input_per_million",
+                "default_fixed_input_nano",
+            ),
+            (
+                "default_fixed_output_nano",
+                "default_fixed_output_per_million",
+                "default_fixed_output_nano",
+            ),
+            (
+                "default_fixed_cached_input_nano",
+                "default_fixed_cached_input_per_million",
+                "default_fixed_cached_input_nano",
+            ),
+            (
+                "default_fixed_cache_write_nano",
+                "default_fixed_cache_write_per_million",
+                "default_fixed_cache_write_nano",
+            ),
+        ):
+            if body.get(direct_key) is not None or body.get(ppm_key) is not None:
+                val = _resolve_fixed_bucket(body.get(direct_key), body.get(ppm_key))
+                if val is not None:
+                    pairs.append((setting_key, str(val)))
+                    changed_default_markup = True
+
+        if pairs:
+            store.update_settings(admin["user"]["id"], pairs, client_ip(request))
+
+        reprice = None
+        if changed_default_markup:
+            reprice = store.recompute_auto_markup_prices(admin["user"]["id"])
+        return {
+            "ok": True,
+            "settings": store.get_all_settings(),
+            "reprice": reprice,
+        }
+
+    @app.get("/admin/api/audit-log")
+    def admin_audit_log(request: Request) -> dict[str, Any]:
+        require_staff(request, store, False)
+        return {"data": store.list_audit_logs(100)}
+
+    return app

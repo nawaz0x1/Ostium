@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ostium-web"
+version = "0.2.0a0"
+description = "Ostium control-plane web application (FastAPI + Jinja2)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "jinja2>=3.1,<4.0",
+    "cryptography>=43,<47",
+    "argon2-cffi>=23,<26",
+    "requests>=2.31,<3.0",
+]
+
+[project.scripts]
+ostium-web = "ostium_web.main:run"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ostium_web*"]
+
+[tool.setuptools.package-data]
+ostium_web = ["templates/*.html", "static/*"]

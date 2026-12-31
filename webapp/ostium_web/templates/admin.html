@@ -1,0 +1,1038 @@
+{% extends "base.html" %}
+{% block title %}Admin Console — Ostium{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Ostium Control Room</h1>
+    <p class="card-sub">
+      Signed in as <strong>{{ staff.email }}</strong>
+      <span class="badge badge-role">{{ staff.role }}</span>
+    </p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/app">User Dashboard</a>
+    <a class="btn btn-ghost" href="/">Public Catalog</a>
+  </div>
+</div>
+
+<div class="staff-note">
+  <strong>Access:</strong>
+  Maintainers manage providers, price sync, catalog &amp; markup, targets, users, credits and API keys.
+  {% if is_admin %}Admins additionally control global settings, staff roles, user status, and config import/export.{% else %}Only admins can edit global settings, import config, change staff roles, or suspend users.{% endif %}
+  Every mutation is recorded in the audit log.
+</div>
+
+<div class="admin-layout">
+  <nav class="admin-nav" aria-label="Admin sections">
+    <button type="button" class="admin-tab active" data-tab="overview">Overview</button>
+    <button type="button" class="admin-tab" data-tab="providers">Providers</button>
+    <button type="button" class="admin-tab" data-tab="upstream-models">Upstream Models</button>
+    <button type="button" class="admin-tab" data-tab="public-models">Public Models</button>
+    <button type="button" class="admin-tab" data-tab="users">Users</button>
+    <button type="button" class="admin-tab" data-tab="api-keys">API Keys</button>
+    <button type="button" class="admin-tab" data-tab="settings">Settings &amp; Pricing</button>
+    <button type="button" class="admin-tab" data-tab="import-export">Import / Export</button>
+    <button type="button" class="admin-tab" data-tab="audit">Audit Log</button>
+  </nav>
+
+  <div class="admin-panels">
+    <!-- OVERVIEW -->
+    <section id="panel-overview" class="admin-panel active">
+      <div class="grid stats">
+        <div class="card stat-card"><div class="stat-label">Users</div><div class="stat-value">{{ overview.total_users }}</div><div class="stat-sub">Registered accounts</div></div>
+        <div class="card stat-card"><div class="stat-label">Requests</div><div class="stat-value">{{ overview.total_requests }}</div><div class="stat-sub">Billed usage events</div></div>
+        <div class="card stat-card"><div class="stat-label">Revenue</div><div class="stat-value">${{ overview.total_charge_nano|usd }}</div><div class="stat-sub">Total wallet charges</div></div>
+        <div class="card stat-card"><div class="stat-label">Upstream Cost</div><div class="stat-value">${{ overview.total_cost_nano|usd }}</div><div class="stat-sub">Margin: <strong>${{ overview.total_margin_nano|usd }}</strong></div></div>
+        <div class="card stat-card"><div class="stat-label">Tokens</div><div class="stat-value">{{ overview.total_tokens }}</div><div class="stat-sub">Cached: {{ overview.cached_input_tokens }}</div></div>
+        <div class="card stat-card"><div class="stat-label">Providers</div><div class="stat-value">{{ providers|length }}</div><div class="stat-sub">{{ models|length }} public · {{ provider_models|length }} upstream models</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Provider Health</h2><p class="card-sub">Live connectivity status from the last test call to each upstream <code>/models</code> endpoint.</p></div>
+          <button class="btn btn-sm" type="button" onclick="testAllProviders()">Test All Providers</button>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Provider</th><th>Base URL</th><th>Status</th><th>Last checked</th><th>Message</th></tr></thead>
+          <tbody>
+          {% for p in providers %}
+            <tr>
+              <td><strong>{{ p.name }}</strong><div class="stat-sub"><code>{{ p.slug }}</code> · ID {{ p.id }}</div></td>
+              <td><code>{{ p.base_url }}</code></td>
+              <td>
+                {% if p.health %}
+                  {% if p.health.alive %}<span class="badge badge-ok">Alive</span>{% else %}<span class="badge badge-warn">Unreachable</span>{% endif %}
+                  <div class="stat-sub">HTTP {{ p.health.status if p.health.status is not none else '—' }}{% if p.health.latency_ms is not none %} · {{ p.health.latency_ms|round(1) }} ms{% endif %}</div>
+                {% else %}<span class="badge badge-muted">Not tested</span>{% endif %}
+              </td>
+              <td class="num">{{ p.health.checked_at|ts if p.health else '—' }}</td>
+              <td class="stat-sub"><span title="{{ p.health.message if p.health else '' }}">{{ p.health.message if p.health else 'Click Test to check reachability.' }}</span></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5" class="empty">No providers yet.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- PROVIDERS -->
+    <section id="panel-providers" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Upstream Providers</h2><p class="card-sub">OpenAI-compatible upstream endpoints. API keys are encrypted at rest with AES-256-GCM and never returned.</p></div>
+          <div class="row-actions"><button class="btn btn-sm" type="button" onclick="openAddProviderModal()">+ Add Provider</button><button class="btn btn-sm btn-dark" type="button" onclick="syncAllProviders()">Sync All &amp; Reprice</button></div>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>ID</th><th>Name / Slug</th><th>Base URL</th><th>Status</th><th>Health</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for p in providers %}
+            <tr>
+              <td class="num">{{ p.id }}</td>
+              <td><strong>{{ p.name }}</strong><div class="stat-sub"><code>{{ p.slug }}</code></div></td>
+              <td><code>{{ p.base_url }}</code><div class="stat-sub">timeout {{ p.timeout_ms }} ms · stream_usage {{ 'on' if p.stream_usage else 'off' }}</div></td>
+              <td>{% if p.enabled %}<span class="badge badge-ok">Enabled</span>{% else %}<span class="badge badge-muted">Disabled</span>{% endif %}</td>
+              <td>
+                {% if p.health %}
+                  {% if p.health.alive %}<span class="badge badge-ok">Alive</span>{% else %}<span class="badge badge-warn">Down</span>{% endif %}
+                  <div class="stat-sub">{{ p.health.status if p.health.status is not none else '—' }}{% if p.health.latency_ms is not none %} · {{ p.health.latency_ms|round(1) }} ms{% endif %}</div>
+                {% else %}<span class="badge badge-muted">Untested</span>{% endif %}
+              </td>
+              <td>
+                <div class="row-actions">
+                  <button class="btn btn-sm" type="button" onclick="testProvider({{ p.id }})">Test</button>
+                  <button class="btn btn-sm btn-dark" type="button" onclick="syncProvider({{ p.id }})">Sync /models</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="editProvider({{ p.id }})">Edit</button>
+                  <button class="btn btn-sm btn-danger" type="button" onclick="deleteProvider({{ p.id }})">Delete</button>
+                </div>
+              </td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6" class="empty">No providers configured. Add one to import upstream models and prices.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+        <pre id="syncReport" class="notice-dark" hidden></pre>
+      </div>
+    </section>
+
+    <!-- UPSTREAM MODELS -->
+    <section id="panel-upstream-models" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Upstream Models &amp; Costs</h2><p class="card-sub">Costs imported from provider <code>/models</code> or set manually. Manual costs survive future syncs.</p></div>
+          <button class="btn btn-sm" type="button" onclick="openAddProviderModelModal()">+ Add Manual Model</button>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>ID</th><th>Provider</th><th>Upstream Model</th><th>Context / Output</th><th>Input /1M</th><th>Output /1M</th><th>Cached /1M</th><th>Source</th><th>Enabled</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for pm in provider_models %}
+            <tr>
+              <td class="num">{{ pm.id }}</td>
+              <td><strong>{{ pm.provider_name }}</strong><div class="stat-sub"><code>{{ pm.provider_slug }}</code></div></td>
+              <td><code>{{ pm.upstream_model_id }}</code></td>
+              <td class="num">{{ pm.context_length or '—' }}<div class="stat-sub">out: {{ pm.max_output_tokens or '—' }}</div></td>
+              <td class="num">${{ pm.cost.input_nano|rate }}</td>
+              <td class="num">${{ pm.cost.output_nano|rate }}</td>
+              <td class="num">${{ pm.cost.cached_input_nano|rate }}</td>
+              <td><span class="badge {{ 'badge-auto' if pm.cost_source == 'synced' else 'badge-manual' }}">{{ pm.cost_source }}</span></td>
+              <td>{% if pm.enabled %}<span class="badge badge-ok">Yes</span>{% else %}<span class="badge badge-muted">No</span>{% endif %}</td>
+              <td><div class="row-actions">
+                <button class="btn btn-sm btn-ghost" type="button" onclick="editProviderModel({{ pm.id }})">Edit Cost</button>
+                <button class="btn btn-sm btn-danger" type="button" onclick="deleteProviderModel({{ pm.id }})">Delete</button>
+              </div></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="10" class="empty">No upstream models yet. Add a provider and run Sync /models.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- PUBLIC MODELS -->
+    <section id="panel-public-models" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Public Models, Routing &amp; Pricing</h2><p class="card-sub">Select any model to edit metadata, percentage + fixed-point markup, manual prices, targets and visibility.</p></div>
+          <button class="btn btn-sm" type="button" onclick="openAddModelModal()">+ Add Public Model</button>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>ID</th><th>Model</th><th>Pricing Mode</th><th>Sell In / Out / Cached (per 1M)</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for m in models %}
+            <tr>
+              <td class="num">{{ m.id }}</td>
+              <td><strong>{{ m.display_name }}</strong><div class="stat-sub"><code>{{ m.slug }}</code>{% if m.description %} · {{ m.description }}{% endif %}</div></td>
+              <td>
+                <div class="badge-stack">
+                  {% if m.auto_markup_enabled %}
+                    <span class="badge badge-auto">AUTO +{{ (m.markup_bps if m.markup_bps is not none else raw_settings.default_markup_bps|int)|bps_pct }}% ({{ m.auto_price_basis }})</span>
+                    {% if m.fixed_markup.input_nano is not none or m.fixed_markup.output_nano is not none or m.fixed_markup.cached_input_nano is not none %}
+                      <span class="badge-fixed">fixed in/out/cached ${{ (m.fixed_markup.input_nano|rate) if m.fixed_markup.input_nano is not none else settings.default_fixed_input_per_million }} / ${{ (m.fixed_markup.output_nano|rate) if m.fixed_markup.output_nano is not none else settings.default_fixed_output_per_million }} / ${{ (m.fixed_markup.cached_input_nano|rate) if m.fixed_markup.cached_input_nano is not none else settings.default_fixed_cached_input_per_million }}</span>
+                    {% elif settings.default_fixed_input_nano|int or settings.default_fixed_output_nano|int or settings.default_fixed_cached_input_nano|int %}
+                      <span class="badge-fixed">fixed in/out/cached ${{ settings.default_fixed_input_per_million }} / ${{ settings.default_fixed_output_per_million }} / ${{ settings.default_fixed_cached_input_per_million }}</span>
+                    {% endif %}
+                  {% else %}<span class="badge badge-manual">MANUAL</span>{% endif %}
+                  {% if m.has_margin_warning %}<span class="badge badge-warn">SELL &lt; COST</span>{% endif %}
+                </div>
+              </td>
+              <td class="num">${{ m.current_sell.input_nano|rate }} / ${{ m.current_sell.output_nano|rate }} / ${{ m.current_sell.cached_input_nano|rate }}</td>
+              <td>{% if m.enabled %}<span class="badge badge-ok">Public</span>{% else %}<span class="badge badge-muted">Hidden</span>{% endif %}<div class="stat-sub">{{ targets_by_model[m.id]|length }} target(s)</div></td>
+              <td>
+                <div class="row-actions">
+                  <button class="btn btn-sm" type="button" onclick="editModel({{ m.id }})">Edit Model</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="editMarkup({{ m.id }})">Auto-Markup</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="editManualPrice({{ m.id }})">Manual Price</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="toggleModelVisibility({{ m.id }}, {{ 'false' if m.enabled else 'true' }})">{{ 'Hide' if m.enabled else 'Publish' }}</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="clearAffinity({{ m.id }})">Clear Affinity</button>
+                </div>
+              </td>
+            </tr>
+            <tr class="sub-row">
+              <td></td>
+              <td colspan="5">
+                <div class="target-list">
+                  <strong>Targets:</strong>
+                  {% for t in targets_by_model[m.id] %}
+                    <span class="target-chip">
+                      #{{ t.id }} {{ t.provider_name }} / <code>{{ t.upstream_model_id }}</code>
+                      (weight {{ t.weight }}, priority {{ t.priority }}, {{ 'on' if t.enabled else 'off' }})
+                      <button class="btn btn-sm btn-danger" type="button" onclick="deleteTarget({{ m.id }}, {{ t.id }})">Remove</button>
+                    </span>
+                  {% else %}
+                    <em>No targets yet — add one below.</em>
+                  {% endfor %}
+                  <button class="btn btn-sm" type="button" onclick="linkTarget({{ m.id }})">+ Link Target</button>
+                </div>
+              </td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6" class="empty">No public models yet. Add one and link an upstream model target.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- USERS -->
+    <section id="panel-users" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>All Users</h2><p class="card-sub">Full user control: wallet credits, roles, account status, email, notes, and personal API keys.</p></div>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>ID</th><th>Email</th><th>Role</th><th>Status</th><th>Balance</th><th>Lifetime Topped / Spent</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for u in users %}
+            <tr>
+              <td class="num">{{ u.id }}</td>
+              <td><strong>{{ u.email }}</strong>{% if u.email_verified_at %}<div class="stat-sub">Verified {{ u.email_verified_at|ts }}</div>{% else %}<div class="stat-sub">Unverified</div>{% endif %}</td>
+              <td><span class="badge {{ 'badge-warn' if u.role == 'admin' else 'badge-info' if u.role == 'maintainer' else 'badge-muted' }}">{{ u.role }}</span></td>
+              <td>{% if u.status == 'active' %}<span class="badge badge-ok">Active</span>{% else %}<span class="badge badge-warn">{{ u.status }}</span>{% endif %}</td>
+              <td class="num">${{ u.available_nano|usd }}<div class="stat-sub">reserved ${{ u.reserved_nano|usd }}</div></td>
+              <td class="num">${{ u.lifetime_topped_up_nano|usd }}<div class="stat-sub">spent ${{ u.lifetime_spent_nano|usd }}</div></td>
+              <td><div class="row-actions">
+                <button class="btn btn-sm" type="button" onclick="openCreditsModal({{ u.id }})">Credits</button>
+                <button class="btn btn-sm btn-ghost" type="button" onclick="openSetBalanceModal({{ u.id }})">Set Balance</button>
+                {% if is_admin %}<button class="btn btn-sm btn-ghost" type="button" onclick="openRoleModal({{ u.id }})">Role</button>{% endif %}
+                {% if is_admin or u.role != 'admin' %}<button class="btn btn-sm btn-ghost" type="button" onclick="openStatusModal({{ u.id }}, '{{ 'suspended' if u.status == 'active' else 'active' }}')">{{ 'Suspend' if u.status == 'active' else 'Activate' }}</button>{% endif %}
+                <button class="btn btn-sm btn-ghost" type="button" onclick="openEmailModal({{ u.id }})">Email</button>
+                <button class="btn btn-sm btn-ghost" type="button" onclick="openNotesModal({{ u.id }})">Notes ({{ notes_by_user[u.id]|length }})</button>
+                <button class="btn btn-sm btn-dark" type="button" onclick="openCreateUserKeyModal({{ u.id }})">+ API Key</button>
+              </div></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="7" class="empty">No users.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- API KEYS -->
+    <section id="panel-api-keys" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>All API Keys &amp; Request Limits</h2><p class="card-sub">Edit per-key RPM/TPM/concurrency limits, spend caps, model allowlists, expiry, and enabled state.</p></div>
+          <button class="btn btn-sm" type="button" onclick="openCreateAnyKeyModal()">+ Create API Key</button>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>ID</th><th>User</th><th>Name / Prefix</th><th>Status</th><th>Limits</th><th>Spent / Cap</th><th>Last Used</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for k in api_keys %}
+            <tr>
+              <td class="num">{{ k.id }}</td>
+              <td>{{ k.user_email }}<div class="stat-sub">user #{{ k.user_id }}</div></td>
+              <td><strong>{{ k.name }}</strong><div class="stat-sub"><code>{{ k.key_prefix }}…</code></div></td>
+              <td>
+                {% if k.revoked_at %}<span class="badge badge-warn">Revoked</span>
+                {% elif k.enabled %}<span class="badge badge-ok">Enabled</span>
+                {% else %}<span class="badge badge-muted">Disabled</span>{% endif %}
+                {% if k.expires_at %}<div class="stat-sub">expires {{ k.expires_at|ts }}</div>{% endif %}
+              </td>
+              <td class="stat-sub">
+                RPM: {{ k.rpm_limit if k.rpm_limit is not none else '∞' }} ·
+                TPM: {{ k.tpm_limit if k.tpm_limit is not none else '∞' }} ·
+                Concurrency: {{ k.max_concurrent if k.max_concurrent is not none else '∞' }}
+                {% if k.allowed_models %}<div>Models: {{ k.allowed_models|join(', ') }}</div>{% endif %}
+              </td>
+              <td class="num">${{ k.spent_nano|usd }}{% if k.spend_limit_nano is not none %}<div class="stat-sub">cap ${{ k.spend_limit_nano|usd }}</div>{% endif %}</td>
+              <td class="num">{{ k.last_used_at|ts if k.last_used_at else '—' }}</td>
+              <td><div class="row-actions">
+                <button class="btn btn-sm btn-ghost" type="button" onclick="openEditKeyModal({{ k.id }})">Edit Limits</button>
+                {% if not k.revoked_at %}<button class="btn btn-sm btn-danger" type="button" onclick="revokeKey({{ k.id }})">Revoke</button>{% endif %}
+              </div></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="8" class="empty">No API keys yet.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="panel-settings" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Global Settings &amp; Default Pricing</h2><p class="card-sub">Defaults applied to auto-markup models and gateway behavior. {% if not is_admin %}Only admins can change these values.{% endif %}</p></div>
+          {% if not is_admin %}<span class="badge badge-muted">Read-only (admin only)</span>{% endif %}
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="setAutoSync">Auto price sync</label><label class="check-field"><input id="setAutoSync" type="checkbox" {% if settings.auto_price_sync_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Periodic upstream /models sync</label></div>
+          <div class="field"><label for="setInterval">Sync interval (sec, min 60)</label><input id="setInterval" type="number" min="60" value="{{ settings.auto_price_sync_interval_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setMarkupPct">Default markup (%)</label><input id="setMarkupPct" type="text" value="{{ settings.default_markup_percent }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixIn">Default fixed input ($/1M)</label><input id="setFixIn" type="text" value="{{ settings.default_fixed_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixOut">Default fixed output ($/1M)</label><input id="setFixOut" type="text" value="{{ settings.default_fixed_output_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixCache">Default fixed cached ($/1M)</label><input id="setFixCache" type="text" value="{{ settings.default_fixed_cached_input_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setFixWrite">Default fixed cache-write ($/1M)</label><input id="setFixWrite" type="text" value="{{ settings.default_fixed_cache_write_per_million }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setSignup">Signups</label><label class="check-field"><input id="setSignup" type="checkbox" {% if settings.signup_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Allow new signups</label></div>
+          <div class="field"><label for="setPublicModels">Public /v1/models</label><label class="check-field"><input id="setPublicModels" type="checkbox" {% if settings.public_models_endpoint == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Catalog public without key</label></div>
+          <div class="field"><label for="setShadow">Shadow billing</label><label class="check-field"><input id="setShadow" type="checkbox" {% if settings.shadow_billing_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Meter without wallet deduction</label></div>
+          <div class="field"><label for="setAffinity">Cache affinity</label><label class="check-field"><input id="setAffinity" type="checkbox" {% if settings.affinity_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Sticky conversation routing</label></div>
+          <div class="field"><label for="setAffinityTtl">Affinity TTL (sec)</label><input id="setAffinityTtl" type="number" min="60" value="{{ settings.affinity_ttl_sec or '3600' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setMinFloor">Min output token floor</label><input id="setMinFloor" type="number" min="1" value="{{ settings.min_output_floor or '16' }}" {% if not is_admin %}disabled{% endif %}></div>
+          <div class="field"><label for="setTrialUsd">Trial credit (USD)</label><input id="setTrialUsd" type="text" value="{{ settings.trial_credit_usd or '0' }}" {% if not is_admin %}disabled{% endif %}></div>
+        </div>
+        <div class="row-actions">
+          {% if is_admin %}<button class="btn" type="button" onclick="saveAllSettings()">Save Global Settings</button>{% endif %}
+          <button class="btn btn-dark" type="button" onclick="syncAllProviders()">Sync All Providers &amp; Reprice Now</button>
+        </div>
+        <p class="hint">Changing default markup or fixed add-ons immediately recalculates every model with automatic markup enabled (models with explicit overrides keep their own values).</p>
+      </div>
+    </section>
+
+    <!-- IMPORT / EXPORT -->
+    <section id="panel-import-export" class="admin-panel">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Export &amp; Import Configuration</h2><p class="card-sub">Portable <code>ostium.config.v1</code> JSON bundle containing settings, providers, provider models/costs, public models, price history, and routing targets.</p></div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" type="button" onclick="exportConfig(false)">Export Config JSON</button>
+          {% if is_admin %}<button class="btn btn-dark" type="button" onclick="exportConfig(true)">Export Config + Provider Keys (Admin)</button>{% endif %}
+        </div>
+        <p class="hint">Exports never include user accounts, password hashes, session tokens, or API-key hashes. Provider API keys are excluded unless you explicitly request the admin secrets export.</p>
+        <div class="form-block">
+          <h3>Import Bundle</h3>
+          <div class="form-grid">
+            <div class="field wide"><label for="importFile">Select JSON bundle</label><input id="importFile" type="file" accept=".json,application/json" onchange="loadImportFile(this)"></div>
+            <div class="field"><label for="importMode">Mode</label>
+              <select id="importMode">
+                <option value="dry_run">Dry run (preview only)</option>
+                <option value="merge">Merge (upsert, keep unrelated)</option>
+                <option value="replace_config">Replace config (disable absent)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px"><label for="importText">Bundle JSON</label><textarea id="importText" rows="10" placeholder="Paste exported ostium.config.v1 JSON here…"></textarea></div>
+          <div class="row-actions">
+            {% if is_admin %}<button class="btn btn-dark" type="button" onclick="runImport()">Run Import</button>{% else %}<span class="badge badge-muted">Admin-only import</span>{% endif %}
+          </div>
+          <pre id="importResult" class="notice-dark" hidden></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- AUDIT -->
+    <section id="panel-audit" class="admin-panel">
+      <div class="card">
+        <div class="card-head"><div><h2>Audit Log</h2><p class="card-sub">Append-only record of provider, pricing, catalog, user, key, credit and import/export actions.</p></div></div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
+          <tbody>
+          {% for l in audit_logs %}
+            <tr>
+              <td class="num">{{ l.created_at|ts }}</td>
+              <td><code>{{ l.action }}</code></td>
+              <td>{{ l.admin_email }}</td>
+              <td>{{ l.target_type or '—' }}{% if l.target_id %} #{{ l.target_id }}{% endif %}</td>
+              <td class="stat-sub"><span title="{{ l.details or '' }}">{{ (l.details or '')[:180] }}{% if l.details and l.details|length > 180 %}…{% endif %}</span></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5" class="empty">No audit entries yet.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<dialog id="formModal" class="modal" aria-labelledby="modalTitle">
+  <form id="modalForm" method="dialog">
+    <div class="modal-head"><h3 id="modalTitle">Edit</h3><button type="button" class="btn btn-sm btn-ghost" onclick="closeModal()" aria-label="Close">✕</button></div>
+    <div id="modalFields" class="form-grid modal-grid"></div>
+    <p id="modalError" class="alert alert-error" hidden></p>
+    <div class="row-actions">
+      <button type="submit" class="btn btn-dark" id="modalSubmit">Save</button>
+      <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="secretModal" class="modal" aria-labelledby="secretTitle">
+  <div class="modal-head"><h3 id="secretTitle">API Key</h3><button type="button" class="btn btn-sm btn-ghost" onclick="closeSecretModal()" aria-label="Close">✕</button></div>
+  <p id="secretNote" class="card-sub"></p>
+  <div class="secret-box" style="margin-top:10px">
+    <div class="secret-row"><code id="secretValue" class="secret-value"></code><button class="btn" type="button" onclick="copySecret()">Copy</button></div>
+  </div>
+  <div class="row-actions"><button type="button" class="btn btn-dark" onclick="closeSecretModal()">Done</button></div>
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script id="admin-data" type="application/json">{{ admin_data | tojson }}</script>
+<script>
+const ADMIN = JSON.parse(document.getElementById('admin-data').textContent);
+
+// ── Tabs ──
+document.querySelectorAll('.admin-tab').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.admin-tab').forEach((t) => t.classList.remove('active'));
+    document.querySelectorAll('.admin-panel').forEach((p) => p.classList.remove('active'));
+    tab.classList.add('active');
+    const panel = document.getElementById('panel-' + tab.dataset.tab);
+    if (panel) panel.classList.add('active');
+  });
+});
+
+// ── Helpers ──
+function fmtRate(nano) {
+  const n = Number(nano || 0);
+  if (!Number.isFinite(n)) return '0';
+  const whole = Math.trunc(n / 1000);
+  const frac = Math.abs(n % 1000);
+  if (frac === 0) return String(whole);
+  return String(whole) + '.' + String(frac).padStart(3, '0').replace(/0+$/, '');
+}
+function fmtUsd(nano) {
+  const n = Number(nano || 0);
+  const abs = Math.abs(n);
+  const whole = Math.floor(abs / 1e9);
+  const frac = abs % 1e9;
+  let s = String(whole);
+  if (frac !== 0) s += '.' + String(frac).padStart(9, '0').replace(/0+$/, '');
+  return (n < 0 ? '-' : '') + s;
+}
+function fmtPctFromBps(bps) {
+  const n = Number(bps || 0);
+  const whole = Math.trunc(n / 100);
+  const frac = Math.abs(n % 100).toString().padStart(2, '0');
+  return whole + '.' + frac;
+}
+function findProvider(id) { return (ADMIN.providers || []).find((p) => Number(p.id) === Number(id)); }
+function findProviderModel(id) { return (ADMIN.provider_models || []).find((p) => Number(p.id) === Number(id)); }
+function findModel(id) { return (ADMIN.models || []).find((m) => Number(m.id) === Number(id)); }
+function findUser(id) { return (ADMIN.users || []).find((u) => Number(u.id) === Number(id)); }
+function findKey(id) { return (ADMIN.api_keys || []).find((k) => Number(k.id) === Number(id)); }
+
+// ── Generic modal form ──
+let modalOnSubmit = null;
+function closeModal() {
+  const modal = document.getElementById('formModal');
+  if (modal.open) modal.close();
+}
+function makeField(f) {
+  const wrap = document.createElement('div');
+  wrap.className = 'field' + (f.wide ? ' wide' : '');
+  if (f.type === 'checkbox') {
+    wrap.className += ' check-field';
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.id = 'mf_' + f.name; input.checked = Boolean(f.value);
+    input.disabled = Boolean(f.disabled);
+    const span = document.createElement('span');
+    span.textContent = f.label;
+    label.appendChild(input); label.appendChild(span);
+    wrap.appendChild(label);
+    return wrap;
+  }
+  const label = document.createElement('label');
+  label.htmlFor = 'mf_' + f.name;
+  label.textContent = f.label;
+  wrap.appendChild(label);
+  let input;
+  if (f.type === 'select') {
+    input = document.createElement('select');
+    (f.options || []).forEach((opt) => {
+      const el = document.createElement('option');
+      el.value = String(opt.value);
+      el.textContent = opt.label;
+      if (String(opt.value) === String(f.value)) el.selected = true;
+      input.appendChild(el);
+    });
+  } else if (f.type === 'textarea') {
+    input = document.createElement('textarea');
+    input.rows = f.rows || 4;
+    input.value = f.value === undefined || f.value === null ? '' : String(f.value);
+  } else {
+    input = document.createElement('input');
+    input.type = f.type === 'number' ? 'number' : f.type === 'password' ? 'password' : 'text';
+    if (f.min !== undefined) input.min = String(f.min);
+    if (f.max !== undefined) input.max = String(f.max);
+    if (f.step !== undefined) input.step = String(f.step);
+    if (f.placeholder) input.placeholder = f.placeholder;
+    input.value = f.value === undefined || f.value === null ? '' : String(f.value);
+  }
+  input.id = 'mf_' + f.name;
+  input.name = f.name;
+  if (f.disabled) input.disabled = true;
+  if (f.required) input.required = true;
+  wrap.appendChild(input);
+  if (f.hint) {
+    const hint = document.createElement('div');
+    hint.className = 'stat-sub';
+    hint.textContent = f.hint;
+    wrap.appendChild(hint);
+  }
+  return wrap;
+}
+function openFormModal(cfg) {
+  const modal = document.getElementById('formModal');
+  document.getElementById('modalTitle').textContent = cfg.title || 'Edit';
+  const fieldsBox = document.getElementById('modalFields');
+  fieldsBox.innerHTML = '';
+  (cfg.fields || []).forEach((f) => fieldsBox.appendChild(makeField(f)));
+  const errBox = document.getElementById('modalError');
+  errBox.hidden = true; errBox.textContent = '';
+  document.getElementById('modalSubmit').textContent = cfg.submitText || 'Save';
+  modalOnSubmit = cfg.onSubmit;
+  modal.showModal();
+}
+document.getElementById('modalForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!modalOnSubmit) return;
+  const payload = {};
+  document.querySelectorAll('#modalFields [id^="mf_"]').forEach((el) => {
+    const name = el.id.slice(3);
+    if (el.type === 'checkbox') payload[name] = el.checked;
+    else if (el.type === 'number') payload[name] = el.value === '' ? null : Number(el.value);
+    else payload[name] = el.value;
+  });
+  const btn = document.getElementById('modalSubmit');
+  btn.disabled = true;
+  try {
+    const res = await modalOnSubmit(payload);
+    if (res === null || res === false) return;
+    closeModal();
+    if (res && res._secret) { showSecret(res._secret, res._title || 'API Key created', res._note || 'Copy this secret now — it is shown only once.'); return; }
+    if (res && res._noReload) return;
+    window.location.reload();
+  } catch (err) {
+    const box = document.getElementById('modalError');
+    box.hidden = false; box.textContent = (err && err.message) || 'Request failed';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ── Secret modal ──
+function showSecret(secret, title, note) {
+  document.getElementById('secretTitle').textContent = title || 'API Key';
+  document.getElementById('secretNote').textContent = note || '';
+  document.getElementById('secretValue').textContent = secret;
+  document.getElementById('secretModal').showModal();
+}
+function closeSecretModal() { const m = document.getElementById('secretModal'); if (m.open) m.close(); }
+async function copySecret() {
+  const val = document.getElementById('secretValue').textContent;
+  if (await copyText(val)) alert('Copied to clipboard.');
+}
+
+// ── API helper that throws (for modal error display) ──
+async function apiCall(url, payload, method) {
+  const upper = String(method || 'POST').toUpperCase();
+  const headers = { 'Content-Type': 'application/json' };
+  if (upper !== 'GET') headers['X-CSRF-Token'] = getCookie('ostium_csrf');
+  const opts = { method: upper, headers, credentials: 'same-origin' };
+  if (upper !== 'GET' && upper !== 'HEAD') opts.body = JSON.stringify(payload === undefined || payload === null ? {} : payload);
+  const res = await fetch(url, opts);
+  const raw = await res.text();
+  let data = {};
+  if (raw) { try { data = JSON.parse(raw); } catch (e) { data = { raw }; } }
+  if (!res.ok) throw new Error(data.error || data.detail || res.statusText || ('HTTP ' + res.status));
+  return data;
+}
+
+// ── Providers ──
+function showSyncReport(report) {
+  const box = document.getElementById('syncReport');
+  if (!box) return;
+  box.hidden = false;
+  box.textContent = JSON.stringify(report, null, 2);
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+async function testProvider(id) {
+  try {
+    const res = await apiCall('/admin/api/providers/' + id + '/test', {}, 'POST');
+    alert(res.message || (res.ok ? 'Provider is alive.' : 'Provider unreachable.'));
+    window.location.reload();
+  } catch (err) { alert(err.message); }
+}
+async function testAllProviders() {
+  for (const p of (ADMIN.providers || [])) {
+    try { await apiCall('/admin/api/providers/' + p.id + '/test', {}, 'POST'); } catch (err) { console.error(err); }
+  }
+  window.location.reload();
+}
+async function syncProvider(id) {
+  try {
+    const rep = await apiCall('/admin/api/providers/' + id + '/sync', {}, 'POST');
+    showSyncReport(rep);
+    alert('Synced ' + (rep.costs_synced || 0) + ' model costs; repriced ' + (rep.reprice ? rep.reprice.models_repriced : 0) + ' public models.');
+    window.location.reload();
+  } catch (err) { alert(err.message); }
+}
+async function syncAllProviders() {
+  try {
+    const rep = await apiCall('/admin/api/pricing/sync-all', {}, 'POST');
+    showSyncReport(rep);
+  } catch (err) { alert(err.message); }
+}
+function openAddProviderModal() {
+  openFormModal({
+    title: 'Add Upstream Provider',
+    submitText: 'Create Provider',
+    fields: [
+      { name: 'name', label: 'Name', required: true, placeholder: 'Relace' },
+      { name: 'slug', label: 'Slug', required: true, placeholder: 'relace' },
+      { name: 'base_url', label: 'Base URL', wide: true, required: true, placeholder: 'https://models.relace.ai/v1' },
+      { name: 'api_key', label: 'API Key', required: true, type: 'password' },
+      { name: 'timeout_ms', label: 'Timeout (ms)', type: 'number', value: 180000, min: 1000 },
+      { name: 'stream_usage', label: 'Request stream usage', type: 'checkbox', value: true },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/providers', p, 'POST'),
+  });
+}
+function editProvider(id) {
+  const p = findProvider(id);
+  if (!p) return;
+  openFormModal({
+    title: 'Edit Provider #' + id,
+    fields: [
+      { name: 'name', label: 'Name', value: p.name, required: true },
+      { name: 'slug', label: 'Slug', value: p.slug, required: true },
+      { name: 'base_url', label: 'Base URL', wide: true, value: p.base_url, required: true },
+      { name: 'api_key', label: 'Replace API Key (leave blank to keep)', type: 'password', placeholder: 'Enter new key to replace' },
+      { name: 'timeout_ms', label: 'Timeout (ms)', type: 'number', value: p.timeout_ms, min: 1000 },
+      { name: 'stream_usage', label: 'Request stream usage', type: 'checkbox', value: p.stream_usage },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: p.enabled },
+    ],
+    onSubmit: (payload) => {
+      if (!payload.api_key) delete payload.api_key;
+      return apiCall('/admin/api/providers/' + id, payload, 'PUT');
+    },
+  });
+}
+async function deleteProvider(id) {
+  const p = findProvider(id);
+  if (!confirm('Delete provider ' + (p ? p.name : id) + '? Only unused providers can be deleted — disable rather than delete if it has models.')) return;
+  try { await apiCall('/admin/api/providers/' + id, {}, 'DELETE'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Upstream models ──
+function openAddProviderModelModal() {
+  const opts = (ADMIN.providers || []).map((p) => ({ value: p.id, label: p.id + ' — ' + p.slug }));
+  openFormModal({
+    title: 'Add Manual Upstream Model',
+    submitText: 'Save Model Cost',
+    fields: [
+      { name: 'provider_id', label: 'Provider', type: 'select', options: opts, required: true },
+      { name: 'upstream_model_id', label: 'Upstream model ID', required: true, placeholder: 'deepseek-ai/DeepSeek-V4.1-Flash' },
+      { name: 'cost_input_per_million', label: 'Cost input ($/1M)', value: '0' },
+      { name: 'cost_output_per_million', label: 'Cost output ($/1M)', value: '0' },
+      { name: 'cost_cached_input_per_million', label: 'Cost cached input ($/1M)', value: '0' },
+      { name: 'cost_cache_write_per_million', label: 'Cost cache write ($/1M)', value: '0' },
+      { name: 'context_length', label: 'Context length', type: 'number', min: 1 },
+      { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1 },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/provider-models', p, 'POST'),
+  });
+}
+function editProviderModel(id) {
+  const pm = findProviderModel(id);
+  if (!pm) return;
+  openFormModal({
+    title: 'Edit Upstream Cost #' + id,
+    fields: [
+      { name: 'provider', label: 'Provider', value: pm.provider_slug + ' / ' + pm.upstream_model_id, disabled: true },
+      { name: 'cost_input_per_million', label: 'Cost input ($/1M)', value: fmtRate(pm.cost.input_nano) },
+      { name: 'cost_output_per_million', label: 'Cost output ($/1M)', value: fmtRate(pm.cost.output_nano) },
+      { name: 'cost_cached_input_per_million', label: 'Cost cached input ($/1M)', value: fmtRate(pm.cost.cached_input_nano) },
+      { name: 'cost_cache_write_per_million', label: 'Cost cache write ($/1M)', value: fmtRate(pm.cost.cache_write_nano) },
+      { name: 'context_length', label: 'Context length', type: 'number', min: 1, value: pm.context_length },
+      { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1, value: pm.max_output_tokens },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: pm.enabled },
+    ],
+    onSubmit: (p) => {
+      delete p.provider;
+      return apiCall('/admin/api/provider-models/' + id, p, 'PUT');
+    },
+  });
+}
+async function deleteProviderModel(id) {
+  if (!confirm('Delete upstream model cost #' + id + '? Remove targets referencing it first.')) return;
+  try { await apiCall('/admin/api/provider-models/' + id, {}, 'DELETE'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Public models ──
+function openAddModelModal() {
+  const s = ADMIN.settings || {};
+  openFormModal({
+    title: 'Add Public Model',
+    submitText: 'Create Model',
+    fields: [
+      { name: 'slug', label: 'Public slug', required: true, placeholder: 'deepseek-v4.1-flash' },
+      { name: 'display_name', label: 'Display name', required: true },
+      { name: 'description', label: 'Description', wide: true },
+      { name: 'context_length', label: 'Context length', type: 'number', min: 1 },
+      { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1 },
+      { name: 'auto_markup_enabled', label: 'Automatic markup (percentage + fixed)', type: 'checkbox', value: true },
+      { name: 'markup_percent', label: 'Markup (%)', value: s.default_markup_percent || '50' },
+      { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: s.default_fixed_input_per_million || '0' },
+      { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: s.default_fixed_output_per_million || '0' },
+      { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: s.default_fixed_cached_input_per_million || '0' },
+      { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+      { name: 'enabled', label: 'Publish on /v1/models', type: 'checkbox', value: true },
+      { name: 'sort_order', label: 'Sort order', type: 'number', value: 0 },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models', p, 'POST'),
+  });
+}
+function editModel(id) {
+  const m = findModel(id);
+  if (!m) return;
+  const fixed = m.fixed_markup || {};
+  const s = ADMIN.settings || {};
+  openFormModal({
+    title: 'Edit Public Model #' + id + ' — ' + m.slug,
+    fields: [
+      { name: 'display_name', label: 'Display name', value: m.display_name, required: true },
+      { name: 'description', label: 'Description', wide: true, value: m.description || '' },
+      { name: 'context_length', label: 'Context length', type: 'number', min: 1, value: m.context_length },
+      { name: 'max_output_tokens', label: 'Max output tokens', type: 'number', min: 1, value: m.max_output_tokens },
+      { name: 'auto_markup_enabled', label: 'Automatic markup enabled', type: 'checkbox', value: m.auto_markup_enabled },
+      { name: 'markup_percent', label: 'Markup (%) override (blank = global default)', value: m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : '' },
+      { name: 'fixed_input_per_million', label: 'Fixed input override ($/1M, blank = global)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : '' },
+      { name: 'fixed_output_per_million', label: 'Fixed output override ($/1M, blank = global)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : '' },
+      { name: 'fixed_cached_input_per_million', label: 'Fixed cached override ($/1M, blank = global)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '' },
+      { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+      { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: m.enabled },
+      { name: 'sort_order', label: 'Sort order', type: 'number', value: m.sort_order },
+    ],
+    onSubmit: (p) => {
+      if (!p.markup_percent) delete p.markup_percent;
+      if (!p.fixed_input_per_million) delete p.fixed_input_per_million;
+      if (!p.fixed_output_per_million) delete p.fixed_output_per_million;
+      if (!p.fixed_cached_input_per_million) delete p.fixed_cached_input_per_million;
+      return apiCall('/admin/api/models/' + id, p, 'PUT');
+    },
+  });
+}
+function editMarkup(id) {
+  const m = findModel(id);
+  if (!m) return;
+  const fixed = m.fixed_markup || {};
+  const s = ADMIN.settings || {};
+  const pct = m.markup_bps !== null && m.markup_bps !== undefined ? fmtPctFromBps(m.markup_bps) : (s.default_markup_percent || '50');
+  openFormModal({
+    title: 'Auto-Markup — ' + m.slug,
+    submitText: 'Save & Reprice',
+    fields: [
+      { name: 'auto_markup_enabled', label: 'Enable automatic markup', type: 'checkbox', value: true },
+      { name: 'markup_percent', label: 'Percentage markup (%)', value: pct },
+      { name: 'fixed_input_per_million', label: 'Fixed input add-on ($/1M)', value: fixed.input_nano !== null && fixed.input_nano !== undefined ? fmtRate(fixed.input_nano) : (s.default_fixed_input_per_million || '0') },
+      { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: fixed.output_nano !== null && fixed.output_nano !== undefined ? fmtRate(fixed.output_nano) : (s.default_fixed_output_per_million || '0') },
+      { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : (s.default_fixed_cached_input_per_million || '0') },
+      { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/auto-markup', { ...p, auto_markup_enabled: true }, 'POST'),
+  });
+}
+function editManualPrice(id) {
+  const m = findModel(id);
+  if (!m) return;
+  const sell = m.current_sell || {};
+  openFormModal({
+    title: 'Set Manual Price — ' + m.slug,
+    submitText: 'Set Manual Price',
+    fields: [
+      { name: 'input_per_million', label: 'Sell input ($/1M)', value: fmtRate(sell.input_nano), required: true },
+      { name: 'output_per_million', label: 'Sell output ($/1M)', value: fmtRate(sell.output_nano), required: true },
+      { name: 'cached_input_per_million', label: 'Sell cached input ($/1M)', value: fmtRate(sell.cached_input_nano) },
+      { name: 'cache_write_per_million', label: 'Sell cache write ($/1M)', value: fmtRate(sell.cache_write_nano) },
+      { name: 'disable_auto_markup', label: 'Disable automatic markup', type: 'checkbox', value: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models/' + id + '/price', p, 'POST'),
+  });
+}
+async function toggleModelVisibility(id, enabled) {
+  try {
+    if (enabled) await apiCall('/admin/api/models/' + id + '/enable', {}, 'POST');
+    else await apiCall('/admin/api/models/' + id, {}, 'DELETE');
+    window.location.reload();
+  } catch (err) { alert(err.message); }
+}
+async function clearAffinity(id) {
+  if (!confirm('Clear all sticky cache-affinity bindings for this model?')) return;
+  try { const r = await apiCall('/admin/api/models/' + id + '/clear-affinity', {}, 'POST'); alert('Cleared ' + (r.deleted || 0) + ' binding(s).'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+function linkTarget(modelId) {
+  const model = findModel(modelId);
+  const opts = (ADMIN.provider_models || []).map((pm) => ({ value: pm.id, label: pm.id + ' — ' + pm.provider_slug + ' / ' + pm.upstream_model_id + ' (in $' + fmtRate(pm.cost.input_nano) + ' / out $' + fmtRate(pm.cost.output_nano) + ')' }));
+  if (!opts.length) { alert('No upstream models available. Sync a provider first.'); return; }
+  openFormModal({
+    title: 'Link Target — ' + (model ? model.slug : modelId),
+    submitText: 'Link & Reprice',
+    fields: [
+      { name: 'provider_model_id', label: 'Upstream model', type: 'select', options: opts, wide: true, required: true },
+      { name: 'weight', label: 'Weight (0–100)', type: 'number', value: 100, min: 0, max: 100 },
+      { name: 'priority', label: 'Priority (higher first)', type: 'number', value: 0 },
+      { name: 'enabled', label: 'Enabled', type: 'checkbox', value: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/models/' + modelId + '/targets', p, 'POST'),
+  });
+}
+async function deleteTarget(modelId, targetId) {
+  if (!confirm('Remove target #' + targetId + ' and reprice?')) return;
+  try { await apiCall('/admin/api/models/' + modelId + '/targets/' + targetId, {}, 'DELETE'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Users & credits ──
+function openCreditsModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: 'Adjust Credits — ' + u.email,
+    submitText: 'Apply Credit Entry',
+    fields: [
+      { name: 'amount_usd', label: 'Amount USD (positive add, negative deduct)', value: '10.00', required: true },
+      { name: 'kind', label: 'Entry kind', type: 'select', value: 'topup', options: [{ value: 'topup', label: 'Top-up' }, { value: 'adjustment', label: 'Adjustment' }, { value: 'refund', label: 'Refund' }, { value: 'promo', label: 'Promo' }] },
+      { name: 'reason', label: 'Reason (required, audited)', wide: true, required: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/credits', p, 'POST'),
+  });
+}
+function openSetBalanceModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  const total = (Number(u.available_nano || 0) + Number(u.reserved_nano || 0)) / 1e9;
+  openFormModal({
+    title: 'Set Exact Balance — ' + u.email,
+    submitText: 'Set Balance',
+    fields: [
+      { name: 'set_balance_usd', label: 'Target total balance (USD)', value: String(total), required: true, hint: 'Implemented as an audited ledger adjustment for the difference.' },
+      { name: 'reason', label: 'Reason (required, audited)', wide: true, required: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/credits', p, 'POST'),
+  });
+}
+function openRoleModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: 'Change Role — ' + u.email,
+    fields: [
+      { name: 'role', label: 'Role', type: 'select', value: u.role, options: [{ value: 'user', label: 'User' }, { value: 'maintainer', label: 'Maintainer' }, { value: 'admin', label: 'Admin' }] },
+      { name: 'reason', label: 'Reason (required)', wide: true, required: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/role', p, 'POST'),
+  });
+}
+function openStatusModal(userId, newStatus) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: (newStatus === 'active' ? 'Activate' : 'Suspend') + ' User — ' + u.email,
+    submitText: newStatus === 'active' ? 'Activate Account' : 'Suspend Account',
+    fields: [
+      { name: 'status', label: 'New status', value: newStatus, disabled: true },
+      { name: 'reason', label: 'Reason (required)', wide: true, required: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/status', { status: newStatus, reason: p.reason }, 'POST'),
+  });
+}
+function openEmailModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: 'Change Email — ' + u.email,
+    fields: [{ name: 'email', label: 'New email', wide: true, value: u.email, required: true, hint: 'User will be marked unverified and signed out.' }],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/email', p, 'POST'),
+  });
+}
+function openNotesModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  const notes = (ADMIN.notes_by_user || {})[String(userId)] || (ADMIN.notes_by_user || {})[userId] || [];
+  const box = document.getElementById('formModal');
+  // use form modal with fields: existing notes read-only text + new note textarea
+  openFormModal({
+    title: 'User Notes — ' + u.email,
+    submitText: 'Add Note',
+    fields: [
+      { name: 'existing', label: 'Previous notes', type: 'textarea', rows: 5, value: notes.map((n) => '[' + n.created_at + '] ' + n.author_email + ': ' + n.note).join('\n') || 'No notes yet.', disabled: true, wide: true },
+      { name: 'note', label: 'New internal note', type: 'textarea', rows: 3, wide: true, required: true },
+    ],
+    onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/notes', { note: p.note }, 'POST'),
+  });
+}
+
+// ── API keys ──
+function keyLimitFields(k) {
+  return [
+    { name: 'name', label: 'Key name', value: k.name, required: true },
+    { name: 'enabled', label: 'Enabled', type: 'checkbox', value: k.enabled },
+    { name: 'expires_at', label: 'Expires at (unix epoch, blank = never)', type: 'number', value: k.expires_at },
+    { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0, value: k.rpm_limit },
+    { name: 'tpm_limit', label: 'Tokens / minute limit', type: 'number', min: 0, value: k.tpm_limit },
+    { name: 'max_concurrent', label: 'Max concurrent streams', type: 'number', min: 0, value: k.max_concurrent },
+    { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD)', value: k.spend_limit_nano !== null && k.spend_limit_nano !== undefined ? fmtUsd(k.spend_limit_nano) : '' },
+    { name: 'allowed_models', label: 'Allowed model slugs (comma-separated, blank = all)', wide: true, value: (k.allowed_models || []).join(', ') },
+  ];
+}
+function openEditKeyModal(keyId) {
+  const k = findKey(keyId); if (!k) return;
+  openFormModal({
+    title: 'Edit API Key #' + keyId + ' — ' + k.user_email,
+    fields: keyLimitFields(k),
+    onSubmit: (p) => {
+      if (p.expires_at) {
+        // convert unix seconds if user typed ms? keep seconds as documented
+      } else { p.expires_at = null; }
+      p.allowed_models = p.allowed_models.trim() ? p.allowed_models.split(',').map((s) => s.trim()).filter(Boolean) : null;
+      if (p.spend_limit_usd === '') delete p.spend_limit_usd;
+      return apiCall('/admin/api/keys/' + keyId, p, 'PUT');
+    },
+  });
+}
+function openCreateUserKeyModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: 'Create API Key — ' + u.email,
+    submitText: 'Create Key',
+    fields: [
+      { name: 'name', label: 'Key name', value: 'Default Key' },
+      { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0 },
+      { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD, optional)' },
+      { name: 'allowed_models', label: 'Allowed model slugs (comma-separated, blank = all)', wide: true },
+    ],
+    onSubmit: async (p) => {
+      p.allowed_models = p.allowed_models.trim() ? p.allowed_models.split(',').map((s) => s.trim()).filter(Boolean) : null;
+      if (!p.spend_limit_usd.trim()) delete p.spend_limit_usd;
+      const res = await apiCall('/admin/api/users/' + userId + '/keys', p, 'POST');
+      return { _secret: res.secret, _title: 'API Key for ' + u.email, _note: 'Copy this secret now — it is shown only once.' };
+    },
+  });
+}
+function openCreateAnyKeyModal() {
+  const opts = (ADMIN.users || []).map((u) => ({ value: u.id, label: u.id + ' — ' + u.email }));
+  openFormModal({
+    title: 'Create API Key',
+    submitText: 'Create Key',
+    fields: [
+      { name: 'user_id', label: 'User', type: 'select', options: opts, required: true, wide: true },
+      { name: 'name', label: 'Key name', value: 'Default Key' },
+      { name: 'rpm_limit', label: 'Requests / minute limit', type: 'number', min: 0 },
+      { name: 'spend_limit_usd', label: 'Lifetime spend cap (USD, optional)' },
+      { name: 'allowed_models', label: 'Allowed model slugs (comma-separated)', wide: true },
+    ],
+    onSubmit: async (p) => {
+      const uid = p.user_id; delete p.user_id;
+      p.allowed_models = p.allowed_models.trim() ? p.allowed_models.split(',').map((s) => s.trim()).filter(Boolean) : null;
+      if (!p.spend_limit_usd.trim()) delete p.spend_limit_usd;
+      const res = await apiCall('/admin/api/users/' + uid + '/keys', p, 'POST');
+      return { _secret: res.secret, _title: 'API Key created', _note: 'Copy this secret now — it is shown only once.' };
+    },
+  });
+}
+async function revokeKey(keyId) {
+  if (!confirm('Revoke API key #' + keyId + '? This cannot be undone.')) return;
+  try { await apiCall('/admin/api/keys/' + keyId, {}, 'DELETE'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Settings ──
+async function saveAllSettings() {
+  const payload = {
+    auto_price_sync_enabled: document.getElementById('setAutoSync').checked,
+    auto_price_sync_interval_sec: parseInt(document.getElementById('setInterval').value || '3600', 10),
+    default_markup_percent: document.getElementById('setMarkupPct').value.trim(),
+    default_fixed_input_per_million: document.getElementById('setFixIn').value.trim() || '0',
+    default_fixed_output_per_million: document.getElementById('setFixOut').value.trim() || '0',
+    default_fixed_cached_input_per_million: document.getElementById('setFixCache').value.trim() || '0',
+    default_fixed_cache_write_per_million: document.getElementById('setFixWrite').value.trim() || '0',
+    signup_enabled: document.getElementById('setSignup').checked,
+    public_models_endpoint: document.getElementById('setPublicModels').checked,
+    shadow_billing_enabled: document.getElementById('setShadow').checked,
+    affinity_enabled: document.getElementById('setAffinity').checked,
+    affinity_ttl_sec: parseInt(document.getElementById('setAffinityTtl').value || '3600', 10),
+    min_output_floor: parseInt(document.getElementById('setMinFloor').value || '16', 10),
+    trial_credit_usd: document.getElementById('setTrialUsd').value.trim() || '0',
+  };
+  try { await apiCall('/admin/api/settings', payload, 'POST'); window.location.reload(); }
+  catch (err) { alert(err.message); }
+}
+
+// ── Export / Import ──
+async function exportConfig(includeSecrets) {
+  try {
+    const data = await apiCall('/admin/api/export', { include_secrets: Boolean(includeSecrets) }, 'POST');
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'ostium-config-' + Math.floor(Date.now() / 1000) + (includeSecrets ? '-with-secrets' : '') + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (err) { alert(err.message); }
+}
+function loadImportFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { document.getElementById('importText').value = String(reader.result || ''); };
+  reader.readAsText(file);
+}
+async function runImport() {
+  const text = document.getElementById('importText').value.trim();
+  if (!text) { alert('Paste or select a bundle JSON first.'); return; }
+  let bundle;
+  try { bundle = JSON.parse(text); } catch (e) { alert('Invalid JSON: ' + e.message); return; }
+  const mode = document.getElementById('importMode').value;
+  if (mode !== 'dry_run' && !confirm('Apply import in mode "' + mode + '"? This mutates settings and catalog (audited).')) return;
+  try {
+    const res = await apiCall('/admin/api/import', { bundle: bundle, mode: mode }, 'POST');
+    const box = document.getElementById('importResult');
+    box.hidden = false;
+    box.textContent = JSON.stringify(res, null, 2);
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (mode !== 'dry_run') alert('Import completed.');
+  } catch (err) {
+    const box = document.getElementById('importResult');
+    box.hidden = false; box.textContent = 'Import failed: ' + err.message;
+    alert(err.message);
+  }
+}
+</script>
+{% endblock %}

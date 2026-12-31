@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{% block title %}{{ page_title or 'Ostium — LLM API Gateway' }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="/" aria-label="Ostium home">
+        <span class="brand-mark" aria-hidden="true">O</span>
+        <span class="brand-text">Ostium</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a class="nav-link" href="/">Catalog</a>
+        <a class="nav-link" href="/app">Dashboard</a>
+        {% if current_user and current_user.role in ['admin', 'maintainer'] %}
+          <a class="nav-link" href="/admin">Admin</a>
+        {% endif %}
+      </nav>
+
+      <div class="nav-auth">
+        {% if current_user %}
+          <span class="nav-user">
+            <span class="nav-email" title="{{ current_user.email }}">{{ current_user.email }}</span>
+            <span class="badge badge-role">{{ current_user.role }}</span>
+          </span>
+          <button class="btn btn-sm btn-dark" type="button" onclick="logout()">Sign Out</button>
+        {% else %}
+          <a class="btn btn-sm btn-ghost" href="/#auth">Sign In</a>
+          <a class="btn btn-sm" href="/#signup">Sign Up</a>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="wrap page">
+    {% if flash is defined and flash %}
+      <div class="alert alert-ok" role="status">{{ flash }}</div>
+    {% endif %}
+    {% if flash_error is defined and flash_error %}
+      <div class="alert alert-error" role="alert">{{ flash_error }}</div>
+    {% endif %}
+    {% if error is defined and error %}
+      <div class="alert alert-error" role="alert">{{ error }}</div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span><strong>OSTIUM</strong> · OpenAI-compatible LLM gateway · exact nano-USD billing</span>
+      <span class="footer-links">
+        <a href="/">Catalog</a>
+        <a href="/app">Dashboard</a>
+      </span>
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

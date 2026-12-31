@@ -1,0 +1,277 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Ostium{% endblock %}
+
+{% block content %}
+{% set totals = namespace(tokens=0, cached=0) %}
+{% for row in usage %}
+  {% set totals.tokens = totals.tokens + (row.input_tokens or 0) + (row.output_tokens or 0) %}
+  {% set totals.cached = totals.cached + (row.cached_input_tokens or 0) %}
+{% endfor %}
+
+<div class="page-head">
+  <div>
+    <h1>Your Dashboard</h1>
+    <p class="card-sub">
+      Signed in as <strong>{{ user.email }}</strong>
+      <span class="badge badge-role">{{ user.role }}</span>
+    </p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/">View Catalog</a>
+    {% if user.role in ['admin', 'maintainer'] %}
+      <a class="btn btn-dark" href="/admin">Admin Console</a>
+    {% endif %}
+    <button class="btn btn-dark" type="button" onclick="logout()">Sign Out</button>
+  </div>
+</div>
+
+<div class="grid stats">
+  <div class="card stat-card">
+    <div class="stat-label">Available Balance</div>
+    <div class="stat-value">${{ wallet.available_nano|usd }}</div>
+    <div class="stat-sub">Lifetime topped up: ${{ wallet.lifetime_topped_up_nano|usd }}</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Reserved</div>
+    <div class="stat-value">${{ wallet.reserved_nano|usd }}</div>
+    <div class="stat-sub">Held against in-flight requests</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Lifetime Spend</div>
+    <div class="stat-value">${{ wallet.lifetime_spent_nano|usd }}</div>
+    <div class="stat-sub">Settled usage charges</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-label">Total Requests / Tokens</div>
+    <div class="stat-value">{{ usage|length }}</div>
+    <div class="stat-sub">{{ totals.tokens }} tokens · {{ totals.cached }} cached input</div>
+  </div>
+</div>
+
+<section class="card section-anchor" id="api-keys" aria-labelledby="keys-heading">
+  <div class="card-head">
+    <div>
+      <h2 id="keys-heading">API Keys</h2>
+      <p class="card-sub">Create keys for the gateway at <code>/v1</code>. Keys are shown once at creation, then stored hashed.</p>
+    </div>
+    <span class="badge badge-manual">{{ keys|length }} key{% if keys|length != 1 %}s{% endif %}</span>
+  </div>
+
+  <div id="newKeyBox" class="secret-box" hidden>
+    <div class="secret-head">
+      <strong>New API key created</strong>
+      <span class="badge badge-warn">Shown once</span>
+    </div>
+    <div class="secret-row">
+      <code id="newKeyVal" class="secret-value"></code>
+      <button class="btn btn-sm" id="copyKeyBtn" type="button" onclick="copyNewKey()">Copy</button>
+    </div>
+    <p class="secret-note">Copy and store this secret securely now. It will not be displayed again.</p>
+  </div>
+
+  <div class="form-grid">
+    <div class="field">
+      <label for="keyName">Key name</label>
+      <input id="keyName" type="text" placeholder="e.g. Claude Code" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="keyRpm">RPM limit (optional)</label>
+      <input id="keyRpm" type="number" min="1" step="1" placeholder="Unlimited" inputmode="numeric">
+    </div>
+    <div class="field">
+      <label for="keySpendLimit">Spend limit USD (optional)</label>
+      <input id="keySpendLimit" type="text" inputmode="decimal" placeholder="e.g. 25.00" autocomplete="off">
+    </div>
+    <div class="field wide">
+      <label for="keyModels">Model allowlist (optional, comma-separated)</label>
+      <input id="keyModels" type="text" placeholder="model-slug-1, model-slug-2" autocomplete="off">
+    </div>
+  </div>
+  <div class="row-actions">
+    <button class="btn" type="button" onclick="createKey()">+ Create API Key</button>
+  </div>
+  <p class="hint">
+    Leave optional fields blank for no limit. The secret is returned only once by the API —
+    the table below lists existing keys by prefix.
+  </p>
+
+  <div class="table-wrap" style="margin-top:14px">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Name</th>
+          <th scope="col">Prefix</th>
+          <th scope="col">Status</th>
+          <th scope="col">Spend</th>
+          <th scope="col">Created</th>
+          <th scope="col">Last Used</th>
+          <th scope="col">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for k in keys %}
+          <tr>
+            <td><strong>{{ k.name }}</strong></td>
+            <td><code>{{ k.key_prefix }}••••</code></td>
+            <td>
+              {% if k.revoked_at %}
+                <span class="badge badge-danger">Revoked</span>
+              {% elif k.enabled %}
+                <span class="badge badge-ok">Active</span>
+              {% else %}
+                <span class="badge badge-muted">Disabled</span>
+              {% endif %}
+            </td>
+            <td class="num">${{ k.spent_nano|usd }}</td>
+            <td class="num">{% if k.created_at %}{{ k.created_at|ts }}{% else %}—{% endif %}</td>
+            <td class="num">{% if k.last_used_at %}{{ k.last_used_at|ts }}{% else %}—{% endif %}</td>
+            <td>
+              {% if not k.revoked_at %}
+                <button class="btn btn-sm btn-danger" type="button" onclick="revokeKey({{ k.id }})">Revoke</button>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="7" class="empty">No API keys yet. Create one above to start calling the gateway.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card section-anchor" id="recent-requests" aria-labelledby="requests-heading">
+  <div class="card-head">
+    <div>
+      <h2 id="requests-heading">Recent Requests</h2>
+      <p class="card-sub">Latest usage events billed to your wallet, including token counts, latency, and routing affinity.</p>
+    </div>
+    <span class="badge badge-manual">{{ usage|length }} event{% if usage|length != 1 %}s{% endif %}</span>
+  </div>
+
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Model</th>
+          <th scope="col">HTTP</th>
+          <th scope="col">Input</th>
+          <th scope="col">Cached</th>
+          <th scope="col">Output</th>
+          <th scope="col">Charge</th>
+          <th scope="col">Latency</th>
+          <th scope="col">Affinity</th>
+          <th scope="col">Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in usage %}
+          <tr>
+            <td><code>{{ row.model_slug }}</code></td>
+            <td>
+              {% if (row.status_code or 0) < 400 %}
+                <span class="badge badge-ok">{{ row.status_code }}</span>
+              {% else %}
+                <span class="badge badge-warn">{{ row.status_code }}</span>
+              {% endif %}
+            </td>
+            <td class="num">{{ row.input_tokens if row.input_tokens is not none else 0 }}</td>
+            <td class="num">{{ row.cached_input_tokens if row.cached_input_tokens is not none else 0 }}</td>
+            <td class="num">{{ row.output_tokens if row.output_tokens is not none else 0 }}</td>
+            <td class="num">${{ row.charge_nano|usd }}</td>
+            <td class="num">
+              {% if row.latency_ms is not none %}{{ row.latency_ms }} ms{% else %}—{% endif %}
+            </td>
+            <td>
+              {% if row.affinity_status %}
+                <span class="badge badge-info">{{ row.affinity_status }}</span>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+            <td class="num">{% if row.created_at %}{{ row.created_at|ts }}{% else %}—{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="9" class="empty">No API requests recorded yet. Create a key and send your first completion.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let newKeySecret = '';
+
+function extractCreatedSecret(data) {
+  if (!data) return '';
+  if (typeof data.secret === 'string' && data.secret) return data.secret;
+  if (typeof data.raw_key === 'string' && data.raw_key) return data.raw_key;
+  if (typeof data.api_key === 'string' && data.api_key.startsWith('sk-')) return data.api_key;
+  if (data.data && typeof data.data.secret === 'string') return data.data.secret;
+  if (data.key && typeof data.key.secret === 'string') return data.key.secret;
+  return '';
+}
+
+async function createKey() {
+  const nameEl = document.getElementById('keyName');
+  const rpmEl = document.getElementById('keyRpm');
+  const spendEl = document.getElementById('keySpendLimit');
+  const modelsEl = document.getElementById('keyModels');
+  const name = (nameEl.value || '').trim() || 'Default Key';
+  const rpmRaw = (rpmEl.value || '').trim();
+  const spendRaw = (spendEl.value || '').trim();
+  const allowed = (modelsEl.value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+
+  const payload = { name: name };
+  if (rpmRaw) {
+    const rpm = parseInt(rpmRaw, 10);
+    if (isNaN(rpm) || rpm <= 0) { alert('RPM limit must be a positive whole number.'); return; }
+    payload.rpm_limit = rpm;
+  }
+  if (spendRaw) payload.spend_limit_usd = spendRaw;
+  if (allowed.length) payload.allowed_models = allowed;
+
+  const data = await apiPost('/api/keys', payload);
+  if (!data) return;
+  const secret = extractCreatedSecret(data);
+  if (!secret) {
+    alert('Key created, but the server did not return a secret. Check the keys table.');
+    return;
+  }
+  newKeySecret = secret;
+  const box = document.getElementById('newKeyBox');
+  const val = document.getElementById('newKeyVal');
+  const copyBtn = document.getElementById('copyKeyBtn');
+  val.textContent = secret;
+  copyBtn.textContent = 'Copy';
+  box.hidden = false;
+  nameEl.value = '';
+  rpmEl.value = '';
+  spendEl.value = '';
+  modelsEl.value = '';
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function revokeKey(id) {
+  if (!confirm('Revoke this API key? Requests using it will be rejected immediately.')) return;
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id), {}, 'DELETE');
+  if (data) window.location.reload();
+}
+
+async function copyNewKey() {
+  if (!newKeySecret) return;
+  const ok = await copyText(newKeySecret);
+  const btn = document.getElementById('copyKeyBtn');
+  if (!btn) return;
+  btn.textContent = ok ? 'Copied!' : 'Copy failed';
+  setTimeout(function () { btn.textContent = 'Copy'; }, 1600);
+}
+</script>
+{% endblock %}

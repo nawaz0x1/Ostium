@@ -1,0 +1,226 @@
+{% extends "base.html" %}
+{% block title %}Ostium — OpenAI-Compatible LLM Gateway{% endblock %}
+
+{% block content %}
+<section class="hero">
+  <div class="hero-copy">
+    <span class="eyebrow">OpenAI-compatible · live pricing · exact nano-USD billing</span>
+    <h1>Every model.<br>Live pricing.<br><span class="hl">One gateway.</span></h1>
+    <p class="lead">
+      Ostium is a drop-in OpenAI-compatible LLM gateway with a live model catalog,
+      transparent per-token pricing, streaming responses, and exact integer billing.
+      Point your existing SDK at <code>/v1</code> and switch models without changing code.
+    </p>
+    <div class="hero-cta">
+      {% if current_user %}
+        <a class="btn btn-dark" href="/app">Open Dashboard</a>
+        <a class="btn" href="#catalog">Browse Models</a>
+      {% else %}
+        <a class="btn btn-dark" href="#auth">Get API Access</a>
+        <a class="btn" href="#catalog">Browse Models</a>
+      {% endif %}
+    </div>
+    <ul class="hero-points">
+      <li>Drop-in <code>POST /v1/chat/completions</code></li>
+      <li>Streaming SSE + sticky cache-affinity routing</li>
+      <li>Automatic upstream price checks &amp; markup</li>
+      <li>Machine-readable <code>GET /v1/models</code></li>
+    </ul>
+  </div>
+
+  <div class="hero-terminal" aria-label="Quickstart example">
+    <div class="terminal-bar">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="terminal-title">quickstart.sh</span>
+    </div>
+<pre><code>curl https://api.yourdomain.com/v1/chat/completions \
+  -H "Authorization: Bearer sk-ost-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "your-model-slug",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "stream": true
+  }'</code></pre>
+    <div class="terminal-foot">GET /v1/models · live catalog &amp; pricing</div>
+  </div>
+</section>
+
+<section class="feature-grid" aria-label="Platform highlights">
+  <div class="feature">
+    <h3>OpenAI-compatible</h3>
+    <p>Use the SDKs and tools you already have. One base URL, one API key, every published model.</p>
+  </div>
+  <div class="feature">
+    <h3>Live Pricing</h3>
+    <p>Published rates are always shown up front per 1M tokens — input, output, and cached input.</p>
+  </div>
+  <div class="feature">
+    <h3>Exact Token Billing</h3>
+    <p>Integer nano-USD accounting with wallet holds and itemized usage on every request.</p>
+  </div>
+  <div class="feature">
+    <h3>Resilient Routing</h3>
+    <p>Pre-first-byte failover, weighted target routing, and sticky cache-affinity sessions.</p>
+  </div>
+</section>
+
+<section id="catalog" class="section section-anchor" aria-labelledby="catalog-heading">
+  <div class="section-head">
+    <div>
+      <h2 id="catalog-heading">Model Catalog</h2>
+      <p class="section-sub">
+        Publicly available models with live selling prices in USD per 1M tokens.
+        The same catalog is served at <code>GET /v1/models</code>.
+      </p>
+    </div>
+    <span class="badge badge-manual">{{ models|length }} model{% if models|length != 1 %}s{% endif %}</span>
+  </div>
+
+  <div class="card table-card">
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th scope="col">Model</th>
+            <th scope="col">Context</th>
+            <th scope="col">Max Output</th>
+            <th scope="col">Input / 1M</th>
+            <th scope="col">Output / 1M</th>
+            <th scope="col">Cached Input / 1M</th>
+            <th scope="col">Features</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for model in models %}
+            {% set slug = model.get('slug') or model.get('id') %}
+            {% set name = model.get('display_name') or model.get('name') or slug %}
+            {% set pm = model.get('pricing_per_million') or {} %}
+            {% set prompt_price = pm.get('prompt') %}
+            {% set completion_price = pm.get('completion') %}
+            {% set cache_price = pm.get('input_cache_read') %}
+            {% set feats = model.get('supported_features') or [] %}
+            {% set params = model.get('supported_parameters') or [] %}
+            <tr>
+              <td>
+                <div class="model-slug"><code>{{ slug }}</code></div>
+                <div class="model-name">{{ name }}</div>
+                {% if model.get('description') %}
+                  <p class="model-desc">{{ model.get('description') }}</p>
+                {% endif %}
+              </td>
+              <td class="num">
+                {% if model.get('context_length') is not none %}{{ model.get('context_length') }}{% else %}—{% endif %}
+              </td>
+              <td class="num">
+                {% if model.get('max_output_tokens') is not none %}{{ model.get('max_output_tokens') }}{% else %}—{% endif %}
+              </td>
+              <td class="num">
+                {% if prompt_price is not none and prompt_price != '' %}${{ prompt_price }}{% else %}—{% endif %}
+              </td>
+              <td class="num">
+                {% if completion_price is not none and completion_price != '' %}${{ completion_price }}{% else %}—{% endif %}
+              </td>
+              <td class="num">
+                {% if cache_price is not none and cache_price != '' %}${{ cache_price }}{% else %}—{% endif %}
+              </td>
+              <td>
+                {% if feats %}
+                  <div class="badge-row">
+                    {% for feat in feats %}<span class="badge badge-feat">{{ feat }}</span>{% endfor %}
+                  </div>
+                {% endif %}
+                {% if params %}
+                  <div class="model-params">Params: {{ params|join(', ') }}</div>
+                {% endif %}
+                {% if not feats and not params %}<span class="muted">—</span>{% endif %}
+              </td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="7" class="empty">
+                No public models are published yet. Check back soon, or sign in as staff to configure providers and models.
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="auth" class="section section-anchor" aria-labelledby="auth-heading">
+  <div class="section-head">
+    <div>
+      <h2 id="auth-heading">Get Started</h2>
+      <p class="section-sub">Sign in to manage API keys and balance, or create a new Ostium account.</p>
+    </div>
+  </div>
+
+  {% if current_user %}
+    <div class="card signed-in">
+      <div>
+        <h3>You're signed in</h3>
+        <p>Signed in as <strong>{{ current_user.email }}</strong> <span class="badge badge-role">{{ current_user.role }}</span></p>
+      </div>
+      <a class="btn btn-dark" href="/app">Open Dashboard</a>
+    </div>
+  {% else %}
+    <div class="auth-grid">
+      <div class="card auth-card">
+        <h3>Sign In</h3>
+        <p class="card-sub">Welcome back. Use the email and password for your Ostium account.</p>
+        <form onsubmit="return doAuth(event, '/auth/login')">
+          <div class="field">
+            <label for="loginEmail">Email</label>
+            <input id="loginEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+          </div>
+          <div class="field">
+            <label for="loginPw">Password</label>
+            <input id="loginPw" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+          </div>
+          <button class="btn btn-dark btn-block" type="submit">Sign In</button>
+        </form>
+      </div>
+
+      <div class="card auth-card" id="signup">
+        <h3>Create Account</h3>
+        <p class="card-sub">Start with a free account, then generate an API key from your dashboard.</p>
+        <form onsubmit="return doAuth(event, '/auth/signup')">
+          <div class="field">
+            <label for="signupEmail">Email</label>
+            <input id="signupEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+          </div>
+          <div class="field">
+            <label for="signupPw">Password (min 8 characters)</label>
+            <input id="signupPw" name="password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minlength="8" required>
+          </div>
+          <button class="btn btn-block" type="submit">Create Account</button>
+        </form>
+      </div>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function doAuth(event, path) {
+  if (event) event.preventDefault();
+  const form = event && event.target ? event.target : null;
+  if (!form) return false;
+  const emailEl = form.querySelector('input[type="email"]');
+  const pwEl = form.querySelector('input[type="password"]');
+  const email = emailEl ? emailEl.value.trim() : '';
+  const password = pwEl ? pwEl.value : '';
+  if (!email || !password) {
+    alert('Email and password are required.');
+    return false;
+  }
+  const data = await apiPost(path, { email: email, password: password });
+  if (data) {
+    window.location.href = '/app';
+  }
+  return false;
+}
+</script>
+{% endblock %}

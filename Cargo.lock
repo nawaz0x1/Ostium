@@ -1207,26 +1207,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ostium-web"
-version = "0.2.0-alpha.0"
-dependencies = [
- "axum",
- "http",
- "ostium-core",
- "ostium-gateway",
- "ostium-store",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
