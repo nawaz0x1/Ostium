@@ -19,6 +19,7 @@
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).
 > - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — **How everything works now** (design choices, request lifecycle, routing/affinity, billing, Python webapp layers, security, code map).
 > - [`docs/ADMIN_GUIDE.md`](docs/ADMIN_GUIDE.md) — **Every admin control explained** (users, credits, API keys/limits, providers/providers health, models/markup/targets, settings, export/import, audit).
+> - [`docs/SCREENSHOTS.md`](docs/SCREENSHOTS.md) — **UI tour & screenshots** of the landing page, user dashboard, `/docs` guide and every admin tab (also shown inline below).
 > - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — **OpenAI + Anthropic gateway endpoints and full control-plane JSON API** with curl examples.
 > - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Day-2 runbook, monitoring, backups/restore, live billing cutover, troubleshooting, incident checklist.
 > - [`docs/TESTING.md`](docs/TESTING.md) — Test commands, matrix and guidance for adding tests.
@@ -65,6 +66,9 @@
 ![Ostium docs and client setup guide](docs/screenshots/docs.png)
 
 **Admin control room (`/admin`)** — overview, profit breakdown, provider health, load balancing, users, keys, settings, import/export, audit
+
+> Full visual tour with every tab (Providers, Upstream Models, Import/Export, Audit Log, etc.):
+> [`docs/SCREENSHOTS.md`](docs/SCREENSHOTS.md).
 
 | Overview & profit breakdown | Public models & pricing |
 |---|---|
@@ -256,6 +260,7 @@ benchmarks/
 docs/
   SETUP.md                  # Step-by-step local + production setup and run guide
   DB_BENCHMARK.md           # SQLite read/write capacity benchmark methodology & sample results
+  SCREENSHOTS.md            # UI tour: banner + screenshots of every page/admin tab
   ARCHITECTURE.md           # Design choices, request lifecycle, routing, billing, security, code map
   ADMIN_GUIDE.md            # Every admin console feature + admin API cheat-sheet
   API_REFERENCE.md          # OpenAI + Anthropic gateway API and control-plane JSON API

@@ -1,5 +1,11 @@
 # Ostium Admin Guide — Controlling Everything
 
+<img src="banner.png" alt="Ostium — Rust gateway + Python control plane" width="100%">
+
+> Visual reference: [`SCREENSHOTS.md`](SCREENSHOTS.md) shows every admin tab (Overview, Providers,
+> Upstream Models, Public Models, Load Balancing, Users, API Keys, Settings, Import/Export, Audit Log)
+> with annotated screenshots.
+
 Open **`http://127.0.0.1:3001/admin`** (or `https://app.<domain>/admin`) and sign in as an `admin` or `maintainer`. The control room has left-hand tabs:
 
 `Overview · Providers · Upstream Models · Public Models · Load Balancing · Users · API Keys · Settings & Pricing · Import / Export · Audit Log`

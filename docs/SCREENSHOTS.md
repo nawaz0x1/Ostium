@@ -1,0 +1,116 @@
+# Ostium UI Tour & Screenshots
+
+<img src="banner.png" alt="Ostium — Rust gateway + Python control plane · OpenAI + Anthropic compatible" width="100%">
+
+This page is the visual tour of Ostium's public site, user dashboard, connect guide and admin
+control room. All screenshots are captured from a local instance running the shared SQLite WAL
+database (seeded with a demo user, providers, models, markup, API keys and sample usage).
+
+> Related docs: [`SETUP.md`](SETUP.md) for boot/reset commands and [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md)
+> for every admin control shown below.
+
+---
+
+## Public landing & priced catalog (`/`)
+
+![Ostium landing and public catalog](screenshots/landing.png)
+
+- Brutalist landing page with public model catalog, live sell prices per 1M tokens, context/output
+  limits and copyable API endpoints. Never reveals upstream providers, costs or margins.
+
+## User dashboard (`/app`)
+
+![Ostium user dashboard](screenshots/dashboard.png)
+
+- Balance and ledger summary, own API keys with **Copy** (encrypted copy-later), **Pause**/**Resume**
+  (resumable disable) and **Delete**, plus legacy-key **Link Existing Secret** / **Replace with
+  Copyable Key** options.
+- Recent requests include token breakdown, cache hits (`cached_input_tokens`), latency, affinity
+  status and spend.
+
+## Connect & setup guide (`/docs`)
+
+![Ostium docs and client setup guide](screenshots/docs.png)
+
+- Copyable snippets for `curl`, OpenAI SDK, Anthropic Messages SDK, Claude Code, Codex and OpenCode.
+- Model picker updates every snippet and shows live per-1M pricing.
+
+## Admin control room (`/admin`)
+
+### Overview, profit breakdown & provider health
+
+![Admin overview with profit breakdown](screenshots/admin-overview.png)
+
+- Revenue vs upstream cost vs profit by model and provider, request/token volume, and provider
+  health at a glance.
+
+### Providers
+
+![Admin providers](screenshots/admin-providers.png)
+
+- Add/edit/delete upstream providers, encrypted API keys, base URLs, priority, enabled/sync flags,
+  connectivity checks and manual **Sync /models** + reprice.
+
+### Upstream models (provider costs)
+
+![Admin upstream models](screenshots/admin-upstream-models.png)
+
+- Synced or manually overridden per-token costs per provider/model (input, output, cached input,
+  cache write), auto-link state and public-model binding.
+
+### Public models, pricing & markup
+
+![Admin public models, pricing and auto-markup](screenshots/admin-models.png)
+
+- Create/edit public model slugs and display metadata, bind provider targets, toggle percentage and
+  fixed-point markup globally or per model, override manual prices, or re-enable auto markup.
+- Percentage markup accepts fraction shorthand in the UI (`0.2` = 20%), with a live percent preview
+  and explicit `%` syntax for fractional values (`0.2%`).
+
+### Load balancing, sticky sessions & effective share
+
+![Admin load balancing and sticky cache affinity](screenshots/admin-load-balancing.png)
+
+- Weighted routing across active targets with effective traffic share, sticky cache-affinity
+  sessions and target enable/disable controls.
+
+### Users, credits, roles & notes
+
+![Admin users, credits and roles](screenshots/admin-users.png)
+
+- Search/filter users, adjust credits (with ledger entry), change roles under the last-admin guard,
+  enable/disable accounts, edit admin notes and view per-user usage.
+
+### API keys & request limits
+
+![Admin API keys and request limits](screenshots/admin-api-keys.png)
+
+- All users' keys with prefix, status (active / **Paused / Disabled** / revoked), RPM limit, spend
+  limit, allowed models, last used time and edit/revoke controls.
+
+### Settings, markup toggles & sync schedule
+
+![Admin settings and scheduled sync](screenshots/admin-settings.png)
+
+- Global percentage/fixed markup toggles and defaults, auto price sync enable/disable, interval or
+  daily UTC `HH:MM` schedule, shadow/live billing status and other system settings.
+
+### Import / export
+
+![Admin import and export configuration](screenshots/admin-import-export.png)
+
+- Export `ostium.config.v1` JSON and import with dry-run/merge/replace options and audit logging.
+
+### Audit log
+
+![Admin audit log](screenshots/admin-audit.png)
+
+- Append-only admin activity trail: actor, action, target, timestamp and non-secret details.
+
+---
+
+## Demo data note
+
+The dedicated screenshot instance uses a temporary seeded SQLite database (`/tmp`) and demo users;
+it never touches the live `data/ostium.db`. Re-capture screenshots against any running instance by
+signing in and visiting the pages above at 1440px viewport width.
