@@ -618,6 +618,47 @@ class AdminFeaturesTest(unittest.TestCase):
             f"/api/keys/{legacy_id}/reveal", json={}, headers={"X-CSRF-Token": u_csrf}
         )
         self.assertEqual(r.status_code, 404)
+        # Link existing secret: wrong secret rejected, exact old secret attaches encrypted copy.
+        r = user.post(
+            f"/api/keys/{legacy_id}/attach-secret",
+            json={"secret": "sk-ost-wrong"},
+            headers={"X-CSRF-Token": u_csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+        r = user.post(
+            f"/api/keys/{legacy_id}/attach-secret",
+            json={"secret": "sk-ost-legacy"},
+            headers={"X-CSRF-Token": u_csrf},
+        )
+        self.assertEqual(r.status_code, 200)
+        r = user.post(
+            f"/api/keys/{legacy_id}/reveal", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["secret"], "sk-ost-legacy")
+
+        # Replace a legacy key creates a copyable clone and pauses the old one.
+        with sqlite3.connect(self.db_path) as conn:
+            legacy_hash2 = hashlib.sha256(b"sk-ost-legacy2").hexdigest()
+            cur = conn.execute(
+                "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, rpm_limit, created_at) "
+                "VALUES (?, 'Legacy Two', 'sk-ost-leg2', ?, 1, 123, ?)",
+                (uid, legacy_hash2, int(time.time())),
+            )
+            legacy2_id = cur.lastrowid
+            conn.commit()
+        r = user.post(
+            f"/api/keys/{legacy2_id}/replace", json={}, headers={"X-CSRF-Token": u_csrf}
+        )
+        self.assertEqual(r.status_code, 200)
+        clone = r.json()
+        self.assertTrue(clone["secret"].startswith("sk-ost-"))
+        self.assertEqual(clone["key"]["rpm_limit"], 123)
+        self.assertEqual(clone["key"]["name"], "Legacy Two")
+        keys = {k["id"]: k for k in user.get("/api/keys").json()["data"]}
+        self.assertFalse(keys[legacy2_id]["enabled"])
+        self.assertIsNone(keys[legacy2_id]["revoked_at"])
+        self.assertTrue(keys[clone["key"]["id"]]["secret_stored"])
 
     def test_logout_csrf_import_validation_and_export_redaction(self) -> None:
         # Logout without CSRF must fail; with CSRF succeeds and clears cookies.

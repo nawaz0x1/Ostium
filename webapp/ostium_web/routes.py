@@ -645,6 +645,23 @@ def create_app(config: Config | None = None) -> FastAPI:
         store.delete_user_api_key(auth["user"]["id"], key_id)
         return {"ok": True}
 
+    @app.post("/api/keys/{key_id}/attach-secret")
+    def api_attach_key_secret(
+        key_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        """Links an existing raw secret to a legacy hash-only key after SHA-256 verification."""
+        auth = require_user(request, store, True)
+        body = _mapping(payload)
+        store.attach_api_key_secret(auth["user"]["id"], key_id, _require_str(body, "secret"))
+        return {"ok": True}
+
+    @app.post("/api/keys/{key_id}/replace")
+    def api_replace_key(key_id: int, request: Request) -> dict[str, Any]:
+        """Creates a new copyable key with the same settings and pauses the old legacy key."""
+        auth = require_user(request, store, True)
+        meta, secret = store.replace_api_key_with_copyable(auth["user"]["id"], key_id)
+        return {"key": meta, "secret": secret}
+
     @app.post("/api/keys/{key_id}/reveal")
     def api_reveal_key(key_id: int, request: Request) -> dict[str, Any]:
         """Returns the decrypted secret for the owner's own key (CSRF-protected, no-store)."""

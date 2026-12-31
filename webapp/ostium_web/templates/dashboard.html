@@ -124,6 +124,7 @@
               {% else %}
                 <span class="badge badge-warn">Paused</span>
               {% endif %}
+              {% if not k.secret_stored and not k.revoked_at %}<div class="stat-sub" title="Only the SHA-256 hash was stored when this key was created; copy is impossible until you link its existing secret or replace it.">Legacy key — secret not stored</div>{% endif %}
             </td>
             <td class="num">${{ k.spent_nano|usd }}</td>
             <td class="num">{% if k.created_at %}{{ k.created_at|ts }}{% else %}—{% endif %}</td>
@@ -132,6 +133,9 @@
               <div class="row-actions">
                 {% if not k.revoked_at and k.secret_stored %}
                   <button class="btn btn-sm" type="button" id="copyKeyBtn_{{ k.id }}" onclick="copyExistingKey({{ k.id }})" aria-label="Copy API key" title="Copy full key"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg> Copy</button>
+                {% elif not k.revoked_at %}
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="linkExistingSecret({{ k.id }})" title="Paste this legacy key's old secret to enable Copy (verified against its stored hash)">🔗 Link Existing Secret</button>
+                  <button class="btn btn-sm btn-ghost" type="button" onclick="replaceLegacyKey({{ k.id }})" title="Create a new copyable key with the same limits and pause this legacy key">↻ Replace with Copyable Key</button>
                 {% endif %}
                 {% if not k.revoked_at %}
                   {% if k.enabled %}
@@ -307,6 +311,30 @@ async function copyExistingKey(id) {
   const box = document.getElementById('newKeyBox');
   box.hidden = false;
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function linkExistingSecret(id) {
+  const secret = prompt('Paste the existing secret (sk-ost-...) for this legacy key. It will be verified against the stored hash and encrypted so you can Copy it later.');
+  if (secret === null) return;
+  const trimmed = secret.trim();
+  if (!trimmed) { alert('Secret is required.'); return; }
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id) + '/attach-secret', { secret: trimmed });
+  if (data) {
+    alert('Secret verified and stored encrypted — the Copy button is now available for this key.');
+    window.location.reload();
+  }
+}
+
+async function replaceLegacyKey(id) {
+  if (!confirm('Create a new copyable key with the same name and limits, and pause this legacy key?')) return;
+  const data = await apiPost('/api/keys/' + encodeURIComponent(id) + '/replace', {});
+  if (!data || !data.secret) return;
+  newKeySecret = data.secret;
+  document.getElementById('newKeyVal').textContent = data.secret;
+  document.getElementById('newKeyBox').hidden = false;
+  document.getElementById('newKeyBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  alert('Replacement key created and the old legacy key was paused. Copy the new key above (it is also stored encrypted, so you can Copy it later).');
+  window.location.reload();
 }
 
 async function deleteKey(id) {

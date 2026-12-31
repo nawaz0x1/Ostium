@@ -844,6 +844,100 @@ class Store:
                     raise not_found("API key not found")
                 raise forbidden("Revoked API keys cannot be resumed; create a new key")
 
+    def attach_api_key_secret(self, user_id: int, key_id: int, raw_secret: str) -> None:
+        """Enables copy-later for a legacy hash-only key by verifying and encrypting its secret.
+
+        The user supplies the old raw secret; we verify SHA-256(raw_secret) equals the stored
+        `api_keys.key_hash` before encrypting it into `api_key_secrets`. A mismatch is rejected
+        without storing anything.
+        """
+        clean = raw_secret.strip()
+        if not clean:
+            raise validation("secret is required")
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, key_hash, revoked_at FROM api_keys WHERE id = ? AND user_id = ?",
+                (key_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise not_found("API key not found")
+            if row["revoked_at"] is not None:
+                raise forbidden("Revoked API keys cannot be linked; create a new key")
+            if sha256_hex(clean) != row["key_hash"]:
+                raise validation("provided secret does not match this API key")
+            encrypted = self.enc_key.encrypt(clean)
+        with self.db.connect() as conn, transaction(conn):
+            conn.execute(
+                "INSERT INTO api_key_secrets (api_key_id, secret_enc, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(api_key_id) DO UPDATE SET secret_enc = excluded.secret_enc, "
+                "created_at = excluded.created_at",
+                (key_id, sqlite3.Binary(encrypted), unix_now()),
+            )
+
+    def replace_api_key_with_copyable(self, user_id: int, key_id: int) -> tuple[dict[str, Any], str]:
+        """Creates a new copyable key with the same settings as a legacy key and pauses the old one."""
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            old = conn.execute(
+                "SELECT id, name, rpm_limit, spend_limit_nano, allowed_model_ids, revoked_at "
+                "FROM api_keys WHERE id = ? AND user_id = ?",
+                (key_id, user_id),
+            ).fetchone()
+            if old is None:
+                raise not_found("API key not found")
+            if old["revoked_at"] is not None:
+                raise forbidden("Revoked API keys cannot be replaced; create a new key")
+            raw_secret, prefix, key_hash = generate_api_key()
+            encrypted_secret = self.enc_key.encrypt(raw_secret)
+            cur = conn.execute(
+                "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
+                "allowed_model_ids, rpm_limit, spend_limit_nano, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                (
+                    user_id,
+                    old["name"],
+                    prefix,
+                    key_hash,
+                    old["allowed_model_ids"],
+                    old["rpm_limit"],
+                    old["spend_limit_nano"],
+                    now,
+                ),
+            )
+            new_key_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO api_key_secrets (api_key_id, secret_enc, created_at) VALUES (?, ?, ?)",
+                (new_key_id, sqlite3.Binary(encrypted_secret), now),
+            )
+            # Pause the replaced legacy key so it no longer duplicates active credentials.
+            conn.execute(
+                "UPDATE api_keys SET enabled = 0 WHERE id = ? AND user_id = ?",
+                (key_id, user_id),
+            )
+        allowed = None
+        if old["allowed_model_ids"]:
+            try:
+                allowed = json.loads(old["allowed_model_ids"])
+            except json.JSONDecodeError:
+                allowed = None
+        meta = {
+            "id": new_key_id,
+            "user_id": user_id,
+            "name": old["name"],
+            "key_prefix": prefix,
+            "enabled": True,
+            "expires_at": None,
+            "allowed_models": allowed,
+            "rpm_limit": old["rpm_limit"],
+            "spend_limit_nano": old["spend_limit_nano"],
+            "spent_nano": 0,
+            "last_used_at": None,
+            "created_at": now,
+            "revoked_at": None,
+            "secret_stored": True,
+        }
+        return meta, raw_secret
+
     def reveal_api_key(self, user_id: int, key_id: int) -> str:
         """Returns the raw secret of an API key owned by `user_id` (decrypted from encrypted storage).
 
