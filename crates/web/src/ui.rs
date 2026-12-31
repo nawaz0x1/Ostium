@@ -95,10 +95,17 @@ async function apiPost(url, payload, method = 'POST') {
 }
 "#;
 
-pub fn render_landing_page(models: &[PublicModelObject], current_user: Option<&UserRecord>) -> String {
+pub fn render_landing_page(
+    models: &[PublicModelObject],
+    current_user: Option<&UserRecord>,
+) -> String {
     let mut rows = String::new();
     for m in models {
-        let cache_read = m.pricing_per_million.input_cache_read.as_deref().unwrap_or("—");
+        let cache_read = m
+            .pricing_per_million
+            .input_cache_read
+            .as_deref()
+            .unwrap_or("—");
         rows.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td><td>${}</td><td>${}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&m.id),
@@ -118,7 +125,11 @@ pub fn render_landing_page(models: &[PublicModelObject], current_user: Option<&U
             "<span>Signed in as <b>{}</b> ({})</span> <a class=\"btn\" href=\"/app\">Dashboard</a>{}",
             escape_html(&u.email),
             u.role.as_str(),
-            if u.role.is_staff() { " <a class=\"btn\" href=\"/admin\">Admin</a>" } else { "" }
+            if u.role.is_staff() {
+                " <a class=\"btn\" href=\"/admin\">Admin</a>"
+            } else {
+                ""
+            }
         ),
         None => "<a class=\"btn\" href=\"#auth\">Sign In / Sign Up</a>".to_string(),
     };
@@ -381,7 +392,11 @@ pub fn render_admin_console(
     } else {
         format!(
             "<p>Global Auto-Price Sync: <b>{}</b> · Interval: <b>{}s</b> · Default Markup: <b>+{}%</b> + Fixed <b>${} / ${} / ${} per 1M</b> (Admin-only to edit) <button onclick=\"syncAllProviders()\">Sync All Providers Now</button></p>",
-            if auto_sync_enabled { "ENABLED" } else { "DISABLED" },
+            if auto_sync_enabled {
+                "ENABLED"
+            } else {
+                "DISABLED"
+            },
             auto_sync_interval_sec,
             default_markup_pct,
             def_fix_in,

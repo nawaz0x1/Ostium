@@ -25,7 +25,9 @@ pub enum MoneyError {
 }
 
 /// An amount of USD in nano-USD (1e-9 USD), stored as a signed `i64`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct NanoUsd(pub i64);
 
@@ -106,7 +108,9 @@ pub fn parse_usd_to_nano(input: &str) -> Result<i64, MoneyError> {
     let mut frac: i128 = if frac_str.is_empty() {
         0
     } else {
-        frac_str.parse::<i128>().map_err(|_| MoneyError::OutOfRange)?
+        frac_str
+            .parse::<i128>()
+            .map_err(|_| MoneyError::OutOfRange)?
     };
     for _ in frac_str.len()..9 {
         frac *= 10;

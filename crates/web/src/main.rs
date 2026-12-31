@@ -38,8 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Ok(admin_email), Ok(admin_pw)) = (
         std::env::var("OSTIUM_ADMIN_EMAIL"),
         std::env::var("OSTIUM_ADMIN_PASSWORD"),
-    )
-        && !admin_email.trim().is_empty()
+    ) && !admin_email.trim().is_empty()
         && !admin_pw.is_empty()
     {
         let seeded = store.seed_admin_if_needed(&admin_email, &admin_pw).await?;

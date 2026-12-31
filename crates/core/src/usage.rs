@@ -339,7 +339,9 @@ mod tests {
 
         // Without usage chunk -> estimates
         let mut acc2 = SseUsageAccumulator::new();
-        acc2.feed_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"12345678\"}}]}\n\ndata: [DONE]\n\n");
+        acc2.feed_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"12345678\"}}]}\n\ndata: [DONE]\n\n",
+        );
         let (u2, _) = acc2.finalize(40);
         assert!(u2.estimated);
         assert_eq!(u2.input_tokens, 10);

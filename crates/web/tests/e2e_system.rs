@@ -51,7 +51,10 @@ async fn mock_chat_handler(
             .into_response();
     }
 
-    let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if is_stream {
         let sse = format!(
             "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"hello from {}\"}}}}]}}\n\n\
@@ -60,12 +63,7 @@ async fn mock_chat_handler(
              data: [DONE]\n\n",
             st.name
         );
-        (
-            StatusCode::OK,
-            [("content-type", "text/event-stream")],
-            sse,
-        )
-            .into_response()
+        (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
     } else {
         (
             StatusCode::OK,
@@ -213,9 +211,9 @@ async fn e2e_auto_price_check_percentage_markup_affinity_and_failover() {
             true,
             Some(5000), // +50% markup
             ModelFixedMarkupOverrides {
-                input_nano: Some(40),        // +$0.04 / 1M
-                output_nano: Some(150),      // +$0.15 / 1M
-                cached_input_nano: Some(5),  // +$0.005 / 1M
+                input_nano: Some(40),       // +$0.04 / 1M
+                output_nano: Some(150),     // +$0.15 / 1M
+                cached_input_nano: Some(5), // +$0.005 / 1M
                 cache_write_nano: None,
             },
             AutoPriceBasis::Max,
@@ -241,7 +239,11 @@ async fn e2e_auto_price_check_percentage_markup_affinity_and_failover() {
     // Max cost = (120, 500, 20) nano
     // * 1.50   = (180, 750, 30) nano
     // + fixed  = (180+40, 750+150, 30+5) = (220, 900, 35) nano = ($0.22, $0.9, $0.035 per 1M)
-    let models_res = http.get(format!("{gw_url}/v1/models")).send().await.unwrap();
+    let models_res = http
+        .get(format!("{gw_url}/v1/models"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(models_res.status(), StatusCode::OK);
     let etag1 = models_res
         .headers()
@@ -258,8 +260,14 @@ async fn e2e_auto_price_check_percentage_markup_affinity_and_failover() {
         models_body["data"][0]["pricing"]["input_cache_read"],
         "0.000000035"
     );
-    assert_eq!(models_body["data"][0]["pricing_per_million"]["prompt"], "0.22");
-    assert_eq!(models_body["data"][0]["pricing_per_million"]["completion"], "0.9");
+    assert_eq!(
+        models_body["data"][0]["pricing_per_million"]["prompt"],
+        "0.22"
+    );
+    assert_eq!(
+        models_body["data"][0]["pricing_per_million"]["completion"],
+        "0.9"
+    );
     // Ensure zero provider leakage
     let raw_models_str = models_body.to_string();
     assert!(!raw_models_str.contains("prov-a"));

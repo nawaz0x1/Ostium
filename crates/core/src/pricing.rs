@@ -16,7 +16,9 @@ pub enum PricingError {
     NegativeFixedMarkup(i64),
     #[error("numeric overflow during pricing calculation")]
     Overflow,
-    #[error("insufficient balance: required at least {required_nano} nano-USD, available {available_nano} nano-USD")]
+    #[error(
+        "insufficient balance: required at least {required_nano} nano-USD, available {available_nano} nano-USD"
+    )]
     InsufficientBalance {
         available_nano: i64,
         required_nano: i64,
@@ -143,7 +145,8 @@ pub fn plan_hold(
     let base_prompt_nano = i128::from(prompt_est_tokens) * i128::from(sell.input_nano.max(0))
         + i128::from(cfg.fixed_buffer_nano.max(0));
     let floor_tokens = cfg.min_output_floor.min(capped_max.max(1));
-    let min_required = base_prompt_nano + i128::from(floor_tokens) * i128::from(sell.output_nano.max(0));
+    let min_required =
+        base_prompt_nano + i128::from(floor_tokens) * i128::from(sell.output_nano.max(0));
     let min_required_i64 = i64::try_from(min_required).map_err(|_| PricingError::Overflow)?;
 
     if available_nano <= 0 || i128::from(available_nano) < min_required {
@@ -157,13 +160,13 @@ pub fn plan_hold(
         capped_max
     } else {
         let remaining_for_output = i128::from(available_nano) - base_prompt_nano;
-        let affordable = u64::try_from(remaining_for_output / i128::from(sell.output_nano))
-            .unwrap_or(u64::MAX);
+        let affordable =
+            u64::try_from(remaining_for_output / i128::from(sell.output_nano)).unwrap_or(u64::MAX);
         capped_max.min(affordable)
     };
 
-    let raw_hold = base_prompt_nano
-        + i128::from(effective_max_tokens) * i128::from(sell.output_nano.max(0));
+    let raw_hold =
+        base_prompt_nano + i128::from(effective_max_tokens) * i128::from(sell.output_nano.max(0));
     let capped_hold = raw_hold.min(i128::from(cfg.max_hold_per_request_nano));
     let hold_nano = i64::try_from(capped_hold)
         .map_err(|_| PricingError::Overflow)?
@@ -312,7 +315,10 @@ pub fn apply_hybrid_markup_bucket(
 }
 
 /// Applies `markup_bps` (with zero fixed add-on) to all four token buckets of a `TokenRates`.
-pub fn apply_markup_to_rates(base: &TokenRates, markup_bps: i64) -> Result<TokenRates, PricingError> {
+pub fn apply_markup_to_rates(
+    base: &TokenRates,
+    markup_bps: i64,
+) -> Result<TokenRates, PricingError> {
     apply_markup_policy_to_rates(base, &AutoMarkupPolicy::pct_only(markup_bps))
 }
 
@@ -364,8 +370,16 @@ pub fn compute_auto_markup_rates(
 
     let base = match basis {
         AutoPriceBasis::Max => TokenRates {
-            input_nano: active.iter().map(|t| t.cost.input_nano.max(0)).max().unwrap_or(0),
-            output_nano: active.iter().map(|t| t.cost.output_nano.max(0)).max().unwrap_or(0),
+            input_nano: active
+                .iter()
+                .map(|t| t.cost.input_nano.max(0))
+                .max()
+                .unwrap_or(0),
+            output_nano: active
+                .iter()
+                .map(|t| t.cost.output_nano.max(0))
+                .max()
+                .unwrap_or(0),
             cached_input_nano: active
                 .iter()
                 .map(|t| t.cost.cached_input_nano.max(0))
@@ -463,11 +477,24 @@ pub fn extract_upstream_model_rates(item: &Value) -> Option<TokenRates> {
     let obj = item.as_object()?;
 
     if let Some(pricing) = obj.get("pricing").and_then(|v| v.as_object()) {
-        let input = first_rate(pricing, &["prompt", "input", "input_cost_per_token"], json_val_to_rate_per_token);
-        let output = first_rate(pricing, &["completion", "output", "output_cost_per_token"], json_val_to_rate_per_token);
+        let input = first_rate(
+            pricing,
+            &["prompt", "input", "input_cost_per_token"],
+            json_val_to_rate_per_token,
+        );
+        let output = first_rate(
+            pricing,
+            &["completion", "output", "output_cost_per_token"],
+            json_val_to_rate_per_token,
+        );
         let cached = first_rate(
             pricing,
-            &["input_cache_read", "cached_input", "cache_read", "prompt_cache_read"],
+            &[
+                "input_cache_read",
+                "cached_input",
+                "cache_read",
+                "prompt_cache_read",
+            ],
             json_val_to_rate_per_token,
         );
         let cache_write = first_rate(
@@ -519,7 +546,10 @@ pub fn extract_upstream_model_rates(item: &Value) -> Option<TokenRates> {
         );
         let flat_write = first_rate(
             obj,
-            &["cache_creation_input_token_cost", "cache_write_cost_per_token"],
+            &[
+                "cache_creation_input_token_cost",
+                "cache_write_cost_per_token",
+            ],
             json_val_to_rate_per_token,
         );
         return Some(TokenRates {
@@ -607,15 +637,15 @@ mod tests {
             estimated: false,
         };
         let sell = TokenRates {
-            input_nano: 200,        // $0.20 / 1M
-            output_nano: 800,       // $0.80 / 1M
-            cached_input_nano: 20,  // $0.02 / 1M
+            input_nano: 200,       // $0.20 / 1M
+            output_nano: 800,      // $0.80 / 1M
+            cached_input_nano: 20, // $0.02 / 1M
             cache_write_nano: 0,
         };
         let cost = TokenRates {
-            input_nano: 100,        // $0.10 / 1M
-            output_nano: 400,       // $0.40 / 1M
-            cached_input_nano: 2,   // $0.002 / 1M
+            input_nano: 100,      // $0.10 / 1M
+            output_nano: 400,     // $0.40 / 1M
+            cached_input_nano: 2, // $0.002 / 1M
             cache_write_nano: 0,
         };
         let q = compute_settlement(&usage, &sell, &cost).unwrap();
@@ -741,7 +771,7 @@ mod tests {
             weighted,
             AutoMarkupDecision::Updated(TokenRates {
                 input_nano: 132,
-                output_nano: 510, // (400*75 + 500*25)/100 = 425 * 1.2 = 510
+                output_nano: 510,      // (400*75 + 500*25)/100 = 425 * 1.2 = 510
                 cached_input_nano: 16, // (10*75 + 20*25)/100 = 12.5 -> 13 * 1.2 = 15.6 -> 16
                 cache_write_nano: 0,
             })

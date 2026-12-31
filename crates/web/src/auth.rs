@@ -42,7 +42,12 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-pub fn attach_session_cookies(headers: &mut HeaderMap, session_token: &str, csrf_token: &str, secure: bool) {
+pub fn attach_session_cookies(
+    headers: &mut HeaderMap,
+    session_token: &str,
+    csrf_token: &str,
+    secure: bool,
+) {
     let sec_flag = if secure { "; Secure" } else { "" };
     let sess_cookie = format!(
         "{SESSION_COOKIE_NAME}={session_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SEC}{sec_flag}"

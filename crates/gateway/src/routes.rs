@@ -66,7 +66,10 @@ fn openai_error_response(
 
 /// Extracts `sk-ost-...` from `Authorization: Bearer ...` or `x-api-key`.
 fn extract_api_key_header(headers: &HeaderMap) -> Option<&str> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = auth.trim();
         if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
             let tok = trimmed[7..].trim();
@@ -126,10 +129,7 @@ async fn handle_health(State(state): State<GatewayState>) -> impl IntoResponse {
 ///
 /// Works without an API key by default (`settings.public_models_endpoint = true`), honors
 /// `If-None-Match` -> `304 Not Modified`, and never reveals upstream providers, costs, or margins.
-async fn handle_list_models(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_list_models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let request_id = generate_request_id();
     let snap = state
         .refresh_catalog_if_needed()
@@ -151,8 +151,12 @@ async fn handle_list_models(
         }
     }
 
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-        && inm.split(',').any(|tag| tag.trim() == snap.public_etag || tag.trim() == "*")
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm
+            .split(',')
+            .any(|tag| tag.trim() == snap.public_etag || tag.trim() == "*")
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         insert_models_cache_headers(resp.headers_mut(), &snap.public_etag, &request_id);
@@ -207,7 +211,9 @@ async fn handle_retrieve_model(
         );
     };
 
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
         && inm.split(',').any(|tag| tag.trim() == snap.public_etag)
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
@@ -445,7 +451,10 @@ async fn handle_chat_completions(
     for (attempt_idx, target) in routing_plan.ordered_targets.iter().enumerate() {
         let mut upstream_json = body_json.clone();
         if let Some(obj) = upstream_json.as_object_mut() {
-            obj.insert("model".into(), Value::String(target.upstream_model_id.clone()));
+            obj.insert(
+                "model".into(),
+                Value::String(target.upstream_model_id.clone()),
+            );
             if is_stream && target.stream_usage && !obj.contains_key("stream_options") {
                 obj.insert("stream_options".into(), json!({ "include_usage": true }));
             }
@@ -561,8 +570,7 @@ async fn handle_chat_completions(
             };
 
             let latency_ms = started_instant.elapsed().as_millis() as i64;
-            let (usage, finish_reason) =
-                extract_openai_response_usage(raw_body.len(), &resp_bytes);
+            let (usage, finish_reason) = extract_openai_response_usage(raw_body.len(), &resp_bytes);
             let quote = compute_settlement(&usage, &sell_rates, &cost_rates).unwrap_or_default();
 
             let ev = UsageEventInput {
@@ -728,7 +736,12 @@ async fn handle_chat_completions(
 /// Attaches public Ostium response headers (§3).
 ///
 /// Security note: Deliberately omits any upstream provider header (`X-Gateway-Provider` is gone).
-fn attach_ostium_headers(headers: &mut HeaderMap, request_id: &str, model_slug: &str, latency_ms: i64) {
+fn attach_ostium_headers(
+    headers: &mut HeaderMap,
+    request_id: &str,
+    model_slug: &str,
+    latency_ms: i64,
+) {
     if let Ok(v) = HeaderValue::from_str(request_id) {
         headers.insert("X-Ostium-Request-Id", v);
     }

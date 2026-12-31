@@ -49,7 +49,10 @@ pub fn extract_session_fingerprint(
     explicit_session_header: Option<&str>,
     body: &Value,
 ) -> Option<SessionFingerprint> {
-    if let Some(hdr) = explicit_session_header.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(hdr) = explicit_session_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Some(SessionFingerprint {
             kind: FingerprintKind::ExplicitHeader,
             value_hash: sha256_hex(&[b"hdr", hdr.as_bytes()]),

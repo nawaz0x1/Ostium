@@ -26,8 +26,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{
-    SESSION_TTL_SEC, attach_session_cookies, clear_session_cookies, extract_cookie, require_admin,
-    require_staff, require_user, web_json_error, SESSION_COOKIE_NAME,
+    SESSION_COOKIE_NAME, SESSION_TTL_SEC, attach_session_cookies, clear_session_cookies,
+    extract_cookie, require_admin, require_staff, require_user, web_json_error,
 };
 use crate::ui::{render_admin_console, render_landing_page, render_user_dashboard};
 
@@ -107,10 +107,7 @@ pub fn build_web_router(state: WebState) -> Router {
             "/admin/api/users/{id}/credits",
             post(handle_admin_adjust_credits),
         )
-        .route(
-            "/admin/api/users/{id}/role",
-            post(handle_admin_change_role),
-        )
+        .route("/admin/api/users/{id}/role", post(handle_admin_change_role))
         .route(
             "/admin/api/settings",
             get(handle_admin_get_settings).post(handle_admin_update_settings),
@@ -200,7 +197,11 @@ async fn handle_signup(
         Err(e) => return map_store_error(e),
     };
 
-    if let Ok(verify_tok) = state.store.create_email_token(user.id, "verify", 86_400).await {
+    if let Ok(verify_tok) = state
+        .store
+        .create_email_token(user.id, "verify", 86_400)
+        .await
+    {
         tracing::info!(
             email = %user.email,
             verify_path = %format!("/auth/verify?token={verify_tok}"),
@@ -225,7 +226,12 @@ async fn handle_signup(
         })),
     )
         .into_response();
-    attach_session_cookies(resp.headers_mut(), &sess_tok, &csrf_tok, state.secure_cookies);
+    attach_session_cookies(
+        resp.headers_mut(),
+        &sess_tok,
+        &csrf_tok,
+        state.secure_cookies,
+    );
     resp
 }
 
@@ -233,7 +239,11 @@ async fn handle_login(
     State(state): State<WebState>,
     axum::Json(req): axum::Json<AuthRequest>,
 ) -> Response {
-    let user = match state.store.authenticate_user(&req.email, &req.password).await {
+    let user = match state
+        .store
+        .authenticate_user(&req.email, &req.password)
+        .await
+    {
         Ok(u) => u,
         Err(e) => return map_store_error(e),
     };
@@ -253,7 +263,12 @@ async fn handle_login(
         })),
     )
         .into_response();
-    attach_session_cookies(resp.headers_mut(), &sess_tok, &csrf_tok, state.secure_cookies);
+    attach_session_cookies(
+        resp.headers_mut(),
+        &sess_tok,
+        &csrf_tok,
+        state.secure_cookies,
+    );
     resp
 }
 
@@ -1038,14 +1053,17 @@ async fn handle_admin_get_settings(
     if let Some(bps_str) = settings.get("default_markup_bps")
         && let Ok(bps) = bps_str.parse::<i64>()
     {
-        settings.insert(
-            "default_markup_percent".into(),
-            format_bps_as_percent(bps),
-        );
+        settings.insert("default_markup_percent".into(), format_bps_as_percent(bps));
     }
     for (nano_key, ppm_key) in [
-        ("default_fixed_input_nano", "default_fixed_input_per_million"),
-        ("default_fixed_output_nano", "default_fixed_output_per_million"),
+        (
+            "default_fixed_input_nano",
+            "default_fixed_input_per_million",
+        ),
+        (
+            "default_fixed_output_nano",
+            "default_fixed_output_per_million",
+        ),
         (
             "default_fixed_cached_input_nano",
             "default_fixed_cached_input_per_million",
@@ -1119,9 +1137,10 @@ async fn handle_admin_update_settings(
     if let Some(v) = req.auto_price_sync_interval_sec {
         pairs.push(("auto_price_sync_interval_sec", v.max(60).to_string()));
     }
-    if let Some(bps) =
-        resolve_markup_bps(req.default_markup_bps, req.default_markup_percent.as_deref())?
-    {
+    if let Some(bps) = resolve_markup_bps(
+        req.default_markup_bps,
+        req.default_markup_percent.as_deref(),
+    )? {
         pairs.push(("default_markup_bps", bps.to_string()));
         changed_default_markup = true;
     }

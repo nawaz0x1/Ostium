@@ -147,7 +147,8 @@ impl OstiumStore {
             "settings.update",
             Some("settings"),
             None,
-            &json!({ "keys": updates.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>() }).to_string(),
+            &json!({ "keys": updates.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>() })
+                .to_string(),
             ip,
             now,
         )
@@ -509,12 +510,11 @@ impl OstiumStore {
         let mut tx = self.pool.begin().await?;
         let now = unix_now();
 
-        let actor_row =
-            sqlx::query("SELECT role, status FROM users WHERE id = ?")
-                .bind(actor_admin_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| StoreError::Unauthorized("actor not found".into()))?;
+        let actor_row = sqlx::query("SELECT role, status FROM users WHERE id = ?")
+            .bind(actor_admin_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::Unauthorized("actor not found".into()))?;
         let actor_role = Role::parse(&actor_row.get::<String, _>("role")).unwrap_or(Role::User);
         let actor_status: String = actor_row.get("status");
         if !actor_role.is_admin() || actor_status != "active" {
@@ -848,7 +848,9 @@ impl OstiumStore {
             return Err(StoreError::Unauthorized("API key has been revoked".into()));
         }
         if enabled == 0 || user_status != "active" {
-            return Err(StoreError::Forbidden("API key or account is disabled".into()));
+            return Err(StoreError::Forbidden(
+                "API key or account is disabled".into(),
+            ));
         }
         if let Some(exp) = expires_at
             && exp <= now
@@ -1018,7 +1020,9 @@ impl OstiumStore {
     ) -> Result<i64, StoreError> {
         let upstream_model_id = upstream_model_id.trim();
         if upstream_model_id.is_empty() {
-            return Err(StoreError::Validation("upstream_model_id is required".into()));
+            return Err(StoreError::Validation(
+                "upstream_model_id is required".into(),
+            ));
         }
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
@@ -1391,7 +1395,10 @@ impl OstiumStore {
         Ok(())
     }
 
-    pub async fn list_model_targets(&self, model_id: i64) -> Result<Vec<ModelTargetView>, StoreError> {
+    pub async fn list_model_targets(
+        &self,
+        model_id: i64,
+    ) -> Result<Vec<ModelTargetView>, StoreError> {
         let rows = sqlx::query(
             "SELECT mt.id, mt.model_id, mt.provider_model_id, pm.provider_id, p.name AS provider_name,
                     pm.upstream_model_id, mt.weight, mt.priority, mt.enabled,
@@ -1841,8 +1848,9 @@ impl OstiumStore {
                 cache_write_nano: pr.get("cache_write_nano"),
             });
 
-            let decision = compute_auto_markup_rates(&targets, basis, &policy, existing_sell, false)
-                .map_err(|e| StoreError::Validation(e.to_string()))?;
+            let decision =
+                compute_auto_markup_rates(&targets, basis, &policy, existing_sell, false)
+                    .map_err(|e| StoreError::Validation(e.to_string()))?;
 
             match decision {
                 AutoMarkupDecision::Updated(new_sell) => {
@@ -1922,8 +1930,8 @@ impl OstiumStore {
             affinity_enabled: parse_bool("affinity_enabled", true),
             affinity_ttl_sec: parse_i64("affinity_ttl_sec", 3600).max(60),
             auto_price_sync_enabled: parse_bool("auto_price_sync_enabled", false),
-            auto_price_sync_interval_sec: parse_i64("auto_price_sync_interval_sec", 3600)
-                .max(60) as u64,
+            auto_price_sync_interval_sec: parse_i64("auto_price_sync_interval_sec", 3600).max(60)
+                as u64,
             default_markup_bps: parse_i64("default_markup_bps", 5000).max(0),
             default_fixed_nano: TokenRates {
                 input_nano: parse_i64("default_fixed_input_nano", 0).max(0),
@@ -2056,8 +2064,8 @@ impl OstiumStore {
         }
 
         let public_list = PublicModelsListResponse::new(public_objects);
-        let public_list_json =
-            serde_json::to_string(&public_list).unwrap_or_else(|_| "{\"object\":\"list\",\"data\":[]}".into());
+        let public_list_json = serde_json::to_string(&public_list)
+            .unwrap_or_else(|_| "{\"object\":\"list\",\"data\":[]}".into());
         let public_etag =
             compute_models_etag(settings.catalog_version, public_list_json.as_bytes());
 
@@ -2444,7 +2452,14 @@ mod tests {
 
         // Wallet + ledger invariant check: available + reserved == SUM(ledger_entries)
         let w = store
-            .adjust_user_credits(user2.id, demoted.id, 5_000_000_000, "topup", "initial $5", None)
+            .adjust_user_credits(
+                user2.id,
+                demoted.id,
+                5_000_000_000,
+                "topup",
+                "initial $5",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(w.available_nano, 5_000_000_000);
