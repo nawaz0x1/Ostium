@@ -1,9 +1,15 @@
 //! `ostium-gateway` binary entrypoint (`api.<domain>` data-plane HTTP server).
 //!
 //! Environment variables:
-//! - `OSTIUM_DATABASE_URL`: SQLite URL (default: `sqlite://data/ostium.db`)
+//! - `OSTIUM_DATABASE_URL`: SQLite URL (default `sqlite://data/ostium.db`)
 //! - `OSTIUM_ENCRYPTION_KEY`: 32-byte master key for decrypting provider API keys
-//! - `OSTIUM_GATEWAY_BIND`: socket address to listen on (default: `127.0.0.1:3000`)
+//! - `OSTIUM_GATEWAY_BIND`: socket address to listen on (default `127.0.0.1:3000`)
+//! - `RUST_LOG`: tracing filter (`debug` for verbose logs)
+//!
+//! Startup steps: init tracing → open shared store (runs embedded SQL migrations, including
+//! `0002_control_plane.sql`) → load initial `CatalogSnapshot` → spawn background catalog-version
+//! poller (2 s) and auto price-sync loop → bind Axum router with 8 MB body cap → graceful shutdown
+//! on Ctrl+C (drains active connections).
 
 use std::net::SocketAddr;
 

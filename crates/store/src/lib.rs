@@ -1,5 +1,19 @@
 //! Ostium SQLite persistence layer, migrations, role guards, catalog snapshot loader,
 //! and automatic provider price sync + percentage-markup repricing engine.
+//!
+//! # Section Map (search for these headings)
+//! - Settings & catalog version (bump on any gateway-visible catalog change)
+//! - Identity: users, sessions, email tokens, last-admin-guarded role changes
+//! - Wallets & audited credit adjustments (ledger invariant in one transaction)
+//! - API keys (hashed secrets, RPM/TPM/concurrency/spend/model allowlist fields)
+//! - Providers & provider models (AES-256-GCM encrypted keys; synced vs manual costs)
+//! - Public catalog, targets, manual prices & auto-markup repricing
+//! - Affinity bindings, usage metering/settlement & admin overview/audit reads
+//! - Catalog snapshot loader (read model consumed by Rust gateway; Python mirrors admin views)
+//!
+//! Python control-plane parity lives in `webapp/ostium_web/store.py`; both apply the same
+//! `migrations/*.sql` and must keep encryption/password hashing/money/HTML contracts identical
+//! (see `docs/WEBAPP_TRANSITION.md`).
 
 pub mod crypto;
 pub mod models;
@@ -1068,7 +1082,8 @@ impl OstiumStore {
         .fetch_one(&mut *tx)
         .await?;
 
-        // Recompute any auto-markup public models targeting this provider_model!
+        // Auto-link slug-matching models without targets, then recompute auto-markup prices.
+        let _ = Self::auto_link_matching_targets_tx(&mut tx, now, None).await?;
         let _ = Self::recompute_auto_markup_prices_tx(&mut tx, Some(actor_staff_id), now).await?;
         Self::bump_catalog_version_tx(&mut tx, now).await?;
         tx.commit().await?;
@@ -1202,6 +1217,11 @@ impl OstiumStore {
             .await?;
         }
 
+        Self::auto_link_matching_targets_tx(&mut tx, now, Some(model_id)).await?;
+        if auto_markup_enabled && initial_sell_rates.is_none() {
+            let _ =
+                Self::recompute_auto_markup_prices_tx(&mut tx, Some(actor_staff_id), now).await?;
+        }
         Self::bump_catalog_version_tx(&mut tx, now).await?;
         Self::insert_audit_tx(
             &mut tx,
@@ -1682,6 +1702,7 @@ impl OstiumStore {
             }
         }
 
+        let _ = Self::auto_link_matching_targets_tx(&mut tx, now, None).await?;
         let reprice = Self::recompute_auto_markup_prices_tx(&mut tx, actor_staff_id, now).await?;
         if any_provider_cost_changed || reprice.models_repriced > 0 {
             Self::bump_catalog_version_tx(&mut tx, now).await?;
@@ -1720,6 +1741,55 @@ impl OstiumStore {
         })
     }
 
+    /// Auto-links public models that have no targets yet to enabled upstream models whose
+    /// `upstream_model_id` equals the public model slug (case-insensitive), weight 100.
+    async fn auto_link_matching_targets_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        now: i64,
+        only_model_id: Option<i64>,
+    ) -> Result<u64, StoreError> {
+        let models = if let Some(id) = only_model_id {
+            sqlx::query("SELECT id, slug FROM models WHERE id = ?")
+                .bind(id)
+                .fetch_all(&mut **tx)
+                .await?
+        } else {
+            sqlx::query(
+                "SELECT m.id, m.slug FROM models m WHERE m.enabled = 1
+                 AND NOT EXISTS (SELECT 1 FROM model_targets mt WHERE mt.model_id = m.id)",
+            )
+            .fetch_all(&mut **tx)
+            .await?
+        };
+        let mut linked = 0u64;
+        for m in models {
+            let model_id: i64 = m.get("id");
+            let slug: String = m.get("slug");
+            let pms = sqlx::query(
+                "SELECT pm.id FROM provider_models pm JOIN providers p ON p.id = pm.provider_id
+                 WHERE pm.enabled = 1 AND p.enabled = 1 AND lower(pm.upstream_model_id) = lower(?)",
+            )
+            .bind(&slug)
+            .fetch_all(&mut **tx)
+            .await?;
+            for pm in pms {
+                let pm_id: i64 = pm.get("id");
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO model_targets
+                        (model_id, provider_model_id, weight, priority, enabled, created_at)
+                     VALUES (?, ?, 100, 0, 1, ?)",
+                )
+                .bind(model_id)
+                .bind(pm_id)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+                linked += res.rows_affected();
+            }
+        }
+        Ok(linked)
+    }
+
     /// Standalone entry point to recompute selling prices for all `auto_markup_enabled = 1` models.
     pub async fn recompute_auto_markup_prices(
         &self,
@@ -1747,7 +1817,9 @@ impl OstiumStore {
                 'default_fixed_input_nano',
                 'default_fixed_output_nano',
                 'default_fixed_cached_input_nano',
-                'default_fixed_cache_write_nano'
+                'default_fixed_cache_write_nano',
+                'percentage_markup_enabled',
+                'fixed_markup_enabled'
              )",
         )
         .fetch_all(&mut **tx)
@@ -1764,6 +1836,19 @@ impl OstiumStore {
                 .max(0)
         };
 
+        let get_s_bool = |k: &str, def: bool| -> bool {
+            smap.get(k)
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(def)
+        };
+        let global_pct_enabled = get_s_bool("percentage_markup_enabled", true);
+        let global_fixed_enabled = get_s_bool("fixed_markup_enabled", true);
+
         let default_markup_bps = get_s_i64("default_markup_bps", 5000); // 50.00% default
         let default_fixed = TokenRates {
             input_nano: get_s_i64("default_fixed_input_nano", 0),
@@ -1773,11 +1858,15 @@ impl OstiumStore {
         };
 
         let models = sqlx::query(
-            "SELECT id, slug, markup_bps,
-                    fixed_markup_input_nano, fixed_markup_output_nano,
-                    fixed_markup_cached_input_nano, fixed_markup_cache_write_nano,
-                    auto_price_basis
-             FROM models WHERE auto_markup_enabled = 1 ORDER BY id ASC",
+            "SELECT m.id, m.slug, m.markup_bps,
+                    m.fixed_markup_input_nano, m.fixed_markup_output_nano,
+                    m.fixed_markup_cached_input_nano, m.fixed_markup_cache_write_nano,
+                    m.auto_price_basis,
+                    COALESCE(t.percentage_enabled, 1) AS percentage_enabled,
+                    COALESCE(t.fixed_enabled, 1) AS fixed_enabled
+             FROM models m
+             LEFT JOIN model_markup_toggles t ON t.model_id = m.id
+             WHERE m.auto_markup_enabled = 1 ORDER BY m.id ASC",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -1791,14 +1880,24 @@ impl OstiumStore {
             let model_id: i64 = m.get("id");
             let slug: String = m.get("slug");
             let override_bps: Option<i64> = m.get("markup_bps");
-            let effective_bps = override_bps.unwrap_or(default_markup_bps).max(0);
+            let model_pct_enabled: i64 = m.get("percentage_enabled");
+            let model_fixed_enabled: i64 = m.get("fixed_enabled");
+            let effective_bps = if global_pct_enabled && model_pct_enabled != 0 {
+                override_bps.unwrap_or(default_markup_bps).max(0)
+            } else {
+                0
+            };
             let overrides = ModelFixedMarkupOverrides {
                 input_nano: m.get("fixed_markup_input_nano"),
                 output_nano: m.get("fixed_markup_output_nano"),
                 cached_input_nano: m.get("fixed_markup_cached_input_nano"),
                 cache_write_nano: m.get("fixed_markup_cache_write_nano"),
             };
-            let effective_fixed = overrides.resolve_with_defaults(&default_fixed);
+            let effective_fixed = if global_fixed_enabled && model_fixed_enabled != 0 {
+                overrides.resolve_with_defaults(&default_fixed)
+            } else {
+                TokenRates::ZERO
+            };
             let policy = AutoMarkupPolicy {
                 markup_bps: effective_bps,
                 fixed_nano: effective_fixed,
@@ -1934,6 +2033,16 @@ impl OstiumStore {
             auto_price_sync_enabled: parse_bool("auto_price_sync_enabled", false),
             auto_price_sync_interval_sec: parse_i64("auto_price_sync_interval_sec", 3600).max(60)
                 as u64,
+            auto_price_sync_mode: settings_map
+                .get("auto_price_sync_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s == "daily" || s == "interval")
+                .unwrap_or_else(|| "interval".to_string()),
+            auto_price_sync_time: settings_map
+                .get("auto_price_sync_time")
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.len() == 5 && s.as_bytes()[2] == b':')
+                .unwrap_or_else(|| "03:00".to_string()),
             default_markup_bps: parse_i64("default_markup_bps", 5000).max(0),
             default_fixed_nano: TokenRates {
                 input_nano: parse_i64("default_fixed_input_nano", 0).max(0),

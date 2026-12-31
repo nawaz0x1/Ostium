@@ -5,8 +5,10 @@
 //! * [`usage`] — OpenAI / Anthropic usage parsing, SSE stream accumulation, and token estimation
 //! * [`affinity`] — cache-affinity session fingerprints and weighted rendezvous routing
 //! * [`catalog`] — public RedPill-style `/v1/models` representation and ETag generation
+//! * [`anthropic`] — Anthropic Messages request/response/SSE translation and count_tokens estimate
 
 pub mod affinity;
+pub mod anthropic;
 pub mod catalog;
 pub mod money;
 pub mod pricing;

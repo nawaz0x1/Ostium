@@ -160,9 +160,12 @@ impl GatewayState {
 
     /// Spawns background maintenance tasks:
     /// 1. Catalog version watcher (polls `settings.catalog_version` every 2 s).
-    /// 2. Automatic upstream provider `/models` price sync + percentage markup loop (§6.8),
-    ///    which runs whenever `settings.auto_price_sync_enabled` is `true` at the configured
-    ///    `auto_price_sync_interval_sec`.
+    /// 2. Automatic upstream provider `/models` price sync + auto-markup loop (§6.8):
+    ///    - `auto_price_sync_mode = "interval"`: every `auto_price_sync_interval_sec` (min 60 s).
+    ///    - `auto_price_sync_mode = "daily"`: once per UTC day when current UTC time reaches
+    ///      `auto_price_sync_time` (`HH:MM`). Changing the scheduled time triggers a fresh run
+    ///      because the run key includes `(day, scheduled_minutes)`.
+    ///    - Ticks every 10 s and uses the latest hot-swapped `CatalogSnapshot` settings.
     pub fn spawn_background_tasks(&self) {
         let state_for_catalog = self.clone();
         tokio::spawn(async move {
@@ -178,6 +181,7 @@ impl GatewayState {
         let state_for_sync = self.clone();
         tokio::spawn(async move {
             let mut last_sync: Option<Instant> = None;
+            let mut last_daily_key: Option<(i64, u32)> = None;
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
             loop {
                 ticker.tick().await;
@@ -185,10 +189,27 @@ impl GatewayState {
                 if !snap.settings.auto_price_sync_enabled {
                     continue;
                 }
-                let interval = Duration::from_secs(snap.settings.auto_price_sync_interval_sec);
-                let due = match last_sync {
-                    None => true,
-                    Some(prev) => prev.elapsed() >= interval,
+                let now_unix = unix_now();
+                let due = if snap.settings.auto_price_sync_mode == "daily" {
+                    let sched_minutes =
+                        parse_hhmm_minutes(&snap.settings.auto_price_sync_time).unwrap_or(3 * 60);
+                    let Some(current_minutes) = utc_minutes_of_day(now_unix) else {
+                        continue;
+                    };
+                    let day = now_unix.div_euclid(86_400);
+                    let key = (day, sched_minutes);
+                    if current_minutes >= sched_minutes && last_daily_key != Some(key) {
+                        last_daily_key = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let interval = Duration::from_secs(snap.settings.auto_price_sync_interval_sec);
+                    match last_sync {
+                        None => true,
+                        Some(prev) => prev.elapsed() >= interval,
+                    }
                 };
                 if due {
                     last_sync = Some(Instant::now());
@@ -563,4 +584,76 @@ fn weighted_shuffle(pool: &mut Vec<CatalogTargetRuntime>) -> Vec<CatalogTargetRu
         out.push(pool.remove(chosen_idx));
     }
     out
+}
+
+/// Parses a UTC `HH:MM` schedule string into minutes since midnight.
+fn parse_hhmm_minutes(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+/// Returns UTC minutes since midnight for a unix timestamp.
+fn utc_minutes_of_day(unix_secs: i64) -> Option<u32> {
+    if unix_secs < 0 {
+        return None;
+    }
+    Some(((unix_secs % 86_400) / 60) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ostium_store::crypto::EncryptionKey;
+
+    async fn test_state() -> GatewayState {
+        let enc = EncryptionKey::from_secret_str("state-test-key").unwrap();
+        let store = OstiumStore::connect("sqlite::memory:", enc).await.unwrap();
+        GatewayState::new(store).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn enforces_tpm_rpm_and_concurrency_limits() {
+        let state = test_state().await;
+
+        // No limits configured => always allowed.
+        assert!(state.check_tpm_limit(1, None, 1_000).await);
+        assert!(state.check_rpm_limit(1, None).await);
+
+        // TPM: 1-token budget rejects any estimated prompt usage.
+        assert!(!state.check_tpm_limit(2, Some(1), 100).await);
+        // TPM: a 500-token budget allows five 100-token requests per minute, rejects the sixth.
+        for _ in 0..5 {
+            assert!(state.check_tpm_limit(3, Some(500), 100).await);
+        }
+        assert!(!state.check_tpm_limit(3, Some(500), 100).await);
+
+        // RPM: limit of 1 allows one request per minute window.
+        assert!(state.check_rpm_limit(4, Some(1)).await);
+        assert!(!state.check_rpm_limit(4, Some(1)).await);
+
+        // max_concurrent: one guard at a time; dropping releases the slot.
+        let guard = state.acquire_concurrency(5, Some(1)).unwrap();
+        assert!(guard.is_some());
+        assert!(state.acquire_concurrency(5, Some(1)).is_err());
+        drop(guard);
+        assert!(state.acquire_concurrency(5, Some(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn parses_daily_sync_schedule_times() {
+        assert_eq!(parse_hhmm_minutes("00:00"), Some(0));
+        assert_eq!(parse_hhmm_minutes("03:15"), Some(195));
+        assert_eq!(parse_hhmm_minutes("23:59"), Some(1439));
+        assert_eq!(parse_hhmm_minutes("24:00"), None);
+        assert_eq!(parse_hhmm_minutes("12:60"), None);
+        assert_eq!(parse_hhmm_minutes("bad"), None);
+        // Unix 0 => 00:00 UTC; 3600 => 01:00 UTC.
+        assert_eq!(utc_minutes_of_day(0), Some(0));
+        assert_eq!(utc_minutes_of_day(3600), Some(60));
+    }
 }

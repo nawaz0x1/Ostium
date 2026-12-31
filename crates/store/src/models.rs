@@ -257,6 +257,10 @@ pub struct RuntimeSettings {
     pub affinity_ttl_sec: i64,
     pub auto_price_sync_enabled: bool,
     pub auto_price_sync_interval_sec: u64,
+    /// `"interval"` (every N seconds) or `"daily"` (at `auto_price_sync_time` UTC).
+    pub auto_price_sync_mode: String,
+    /// Daily schedule in `HH:MM` UTC when `auto_price_sync_mode == "daily"`.
+    pub auto_price_sync_time: String,
     pub default_markup_bps: i64,
     pub default_fixed_nano: TokenRates,
     pub min_output_floor: u64,

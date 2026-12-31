@@ -1,5 +1,17 @@
 //! Pricing, charge/cost/margin settlement math, balance holds, upstream `/models`
-//! price extraction, and automatic percentage-markup computation.
+//! price extraction, and automatic percentage + fixed-point markup computation.
+//!
+//! # Section Map
+//! - `TokenRates` / `compute_settlement`: per-bucket integer cost, charge and margin math.
+//! - `plan_hold`: conservative balance hold + affordable `max_tokens` clamp (402 policy).
+//! - `AutoPriceBasis` / `AutoMarkupPolicy` / `compute_auto_markup_rates`: Max/Weighted target
+//!   aggregation, round-half-up percentage markup + fixed per-bucket add-ons, missing-cost guard.
+//! - `extract_upstream_model_rates` / `parse_upstream_models_payload`: RedPill/OpenRouter,
+//!   `pricing_per_million`, LiteLLM, and Relace modality-array parsing (`input_modalities[].pricing[]`).
+//!
+//! Python parity: `webapp/ostium_web/pricing.py`; gateway sync: `crates/gateway/src/sync.rs`,
+//! `webapp/ostium_web/sync.py`; store repricing: `crates/store/src/lib.rs`,
+//! `webapp/ostium_web/store.py`. Tests: `crates/core/src/pricing.rs` + `webapp/tests/test_core_units.py`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

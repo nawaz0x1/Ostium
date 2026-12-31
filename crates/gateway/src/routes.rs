@@ -2,7 +2,19 @@
 //! - `GET /health`
 //! - `GET /v1/models` and `GET /v1/models/{*slug}` (RedPill-style priced catalog + `ETag` / `304`, §3.1)
 //! - `POST /v1/chat/completions` (OpenAI JSON + SSE streaming pass-through with keep-alives,
-//!   cache-affinity sticky routing, failover before first byte, and shadow/live settlement, §7.1).
+//!   cache-affinity sticky routing, failover before first byte, and shadow/live settlement, §7.1)
+//! - `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages compatibility,
+//!   translated through the same shared `proxy_chat` pipeline and `ApiFormat` response layer, §7.2).
+//!
+//! # Request pipeline (`proxy_chat`, numbered inline)
+//! auth → RPM/TPM/max-concurrent limits → JSON validation → model allowlist/spend cap → catalog
+//! snapshot lookup → live balance hold clamp (if shadow billing off) → session fingerprint +
+//! affinity routing → ordered target attempts with pre-first-byte failover/cooldown → response
+//! (OpenAI pass-through or Anthropic translation) → usage parsing/settlement → `usage_events`.
+//!
+//! Security: public errors/responses never contain upstream provider slugs, URLs, costs or margins.
+//! No prompt/completion content is logged or persisted. Only token counts, rate snapshots, latency,
+//! status, and keyed affinity hashes are stored.
 
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -15,6 +27,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use ostium_core::affinity::{AffinityStatus, extract_session_fingerprint};
+use ostium_core::anthropic::{
+    AnthropicSseTranslator, anthropic_to_openai, estimate_anthropic_input_tokens,
+    openai_to_anthropic,
+};
 use ostium_core::pricing::{HoldConfig, PricingError, compute_settlement, plan_hold};
 use ostium_core::usage::{
     SseUsageAccumulator, estimate_prompt_tokens_for_hold, extract_openai_response_usage,
@@ -36,8 +52,44 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         .route("/v1/models", get(handle_list_models))
         .route("/v1/models/{*slug}", get(handle_retrieve_model))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/messages", post(handle_messages))
+        .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(state)
+}
+
+/// Wire format of the response returned to the client.
+///
+/// Both formats share the same auth/routing/failover/metering pipeline; only request translation
+/// (Anthropic → OpenAI) and response translation (OpenAI → Anthropic, JSON + SSE) differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiFormat {
+    OpenAi,
+    Anthropic,
+}
+
+impl ApiFormat {
+    fn endpoint(self) -> &'static str {
+        match self {
+            ApiFormat::OpenAi => "/v1/chat/completions",
+            ApiFormat::Anthropic => "/v1/messages",
+        }
+    }
+}
+
+fn anthropic_error_type_for_status(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        402 => "invalid_request_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        s if s >= 500 => "api_error",
+        _ => "invalid_request_error",
+    }
 }
 
 /// Formats an OpenAI-compatible JSON error response (`{"error":{"message","type","code"}}`).
@@ -48,13 +100,41 @@ fn openai_error_response(
     message: &str,
     request_id: Option<&str>,
 ) -> Response {
-    let body = json!({
-        "error": {
-            "message": message,
-            "type": err_type,
-            "code": code,
-        }
-    });
+    api_error_response(
+        ApiFormat::OpenAi,
+        status,
+        err_type,
+        code,
+        message,
+        request_id,
+    )
+}
+
+/// Formats a format-aware error response (OpenAI or Anthropic error envelope).
+fn api_error_response(
+    format: ApiFormat,
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    message: &str,
+    request_id: Option<&str>,
+) -> Response {
+    let body = match format {
+        ApiFormat::OpenAi => json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "code": code,
+            }
+        }),
+        ApiFormat::Anthropic => json!({
+            "type": "error",
+            "error": {
+                "type": anthropic_error_type_for_status(status),
+                "message": message,
+            }
+        }),
+    };
     let mut resp = (status, axum::Json(body)).into_response();
     if let Some(req_id) = request_id
         && let Ok(val) = HeaderValue::from_str(req_id)
@@ -85,16 +165,18 @@ fn extract_api_key_header(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn store_auth_err_to_response(err: StoreError, request_id: &str) -> Response {
+fn store_auth_err_to_response(format: ApiFormat, err: StoreError, request_id: &str) -> Response {
     match err {
-        StoreError::Unauthorized(msg) => openai_error_response(
+        StoreError::Unauthorized(msg) => api_error_response(
+            format,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
             &msg,
             Some(request_id),
         ),
-        StoreError::Forbidden(msg) => openai_error_response(
+        StoreError::Forbidden(msg) => api_error_response(
+            format,
             StatusCode::FORBIDDEN,
             "permission_error",
             "key_disabled",
@@ -103,7 +185,8 @@ fn store_auth_err_to_response(err: StoreError, request_id: &str) -> Response {
         ),
         other => {
             tracing::error!("store error during auth: {other}");
-            openai_error_response(
+            api_error_response(
+                format,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "internal_error",
@@ -147,7 +230,7 @@ async fn handle_list_models(State(state): State<GatewayState>, headers: HeaderMa
             );
         };
         if let Err(e) = state.authenticate_key(raw_key).await {
-            return store_auth_err_to_response(e, &request_id);
+            return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id);
         }
     }
 
@@ -197,7 +280,7 @@ async fn handle_retrieve_model(
             );
         };
         if let Err(e) = state.authenticate_key(raw_key).await {
-            return store_auth_err_to_response(e, &request_id);
+            return store_auth_err_to_response(ApiFormat::OpenAi, e, &request_id);
         }
     }
 
@@ -249,20 +332,162 @@ fn should_cooldown_on_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
-/// `POST /v1/chat/completions` — OpenAI chat completions proxy with cache-affinity routing,
-/// pre-first-byte failover, streaming SSE pass-through + keep-alives, and usage metering (§7.1).
+/// `POST /v1/chat/completions` — OpenAI chat completions proxy.
 async fn handle_chat_completions(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
+    proxy_chat(state, headers, raw_body, ApiFormat::OpenAi).await
+}
+
+/// `POST /v1/messages` — Anthropic Messages compatibility endpoint (§7.2).
+///
+/// Translates the Anthropic request into an OpenAI chat-completions body and rejects malformed
+/// requests with Anthropic-shaped errors; response translation happens inside [`proxy_chat`].
+async fn handle_messages(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let request_id = generate_request_id();
+    let body_json: Value = match serde_json::from_slice::<Value>(&raw_body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return api_error_response(
+                ApiFormat::Anthropic,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                "Request body must be a valid JSON object",
+                Some(&request_id),
+            );
+        }
+    };
+    let Some(model_slug) = body_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return api_error_response(
+            ApiFormat::Anthropic,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_model",
+            "Field 'model' is required",
+            Some(&request_id),
+        );
+    };
+    let is_stream = body_json
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let translated = match anthropic_to_openai(&body_json, &model_slug, is_stream) {
+        Ok(v) => v,
+        Err(msg) => {
+            return api_error_response(
+                ApiFormat::Anthropic,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request",
+                &msg,
+                Some(&request_id),
+            );
+        }
+    };
+    let translated_bytes = match serde_json::to_vec(&translated) {
+        Ok(b) => Bytes::from(b),
+        Err(_) => {
+            return api_error_response(
+                ApiFormat::Anthropic,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request",
+                "Unable to encode translated request",
+                Some(&request_id),
+            );
+        }
+    };
+    proxy_chat(state, headers, translated_bytes, ApiFormat::Anthropic).await
+}
+
+/// `POST /v1/messages/count_tokens` — free input-token estimate (no upstream call, no balance hold).
+async fn handle_count_tokens(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let request_id = generate_request_id();
+    let Some(raw_key) = extract_api_key_header(&headers) else {
+        return api_error_response(
+            ApiFormat::Anthropic,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "missing_api_key",
+            "Missing API key in x-api-key or Authorization: Bearer header",
+            Some(&request_id),
+        );
+    };
+    if let Err(e) = state.authenticate_key(raw_key).await {
+        return store_auth_err_to_response(ApiFormat::Anthropic, e, &request_id);
+    }
+    let body_json: Value = match serde_json::from_slice::<Value>(&raw_body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return api_error_response(
+                ApiFormat::Anthropic,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                "Request body must be a valid JSON object",
+                Some(&request_id),
+            );
+        }
+    };
+    if let Err(msg) = anthropic_to_openai(&body_json, "count-only", false) {
+        return api_error_response(
+            ApiFormat::Anthropic,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_request",
+            &msg,
+            Some(&request_id),
+        );
+    }
+    let input_tokens = estimate_anthropic_input_tokens(&body_json);
+    let mut resp = (
+        StatusCode::OK,
+        axum::Json(json!({ "input_tokens": input_tokens })),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert("X-Ostium-Request-Id", v);
+    }
+    resp
+}
+
+/// Shared proxy pipeline for both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`.
+///
+/// Expects an OpenAI-format request body (Anthropic requests are translated before calling this).
+/// Handles auth, per-key limits, catalog lookup, live balance hold clamping, affinity routing,
+/// pre-first-byte failover, streaming translation/keep-alives, and usage metering.
+async fn proxy_chat(
+    state: GatewayState,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    format: ApiFormat,
+) -> Response {
     let started_instant = Instant::now();
     let created_at = unix_now();
     let request_id = generate_request_id();
+    let endpoint_path = format.endpoint();
 
     // 1. Authenticate API key
     let Some(raw_key) = extract_api_key_header(&headers) else {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "missing_api_key",
@@ -272,7 +497,7 @@ async fn handle_chat_completions(
     };
     let auth_key = match state.authenticate_key(raw_key).await {
         Ok(k) => k,
-        Err(e) => return store_auth_err_to_response(e, &request_id),
+        Err(e) => return store_auth_err_to_response(format, e, &request_id),
     };
 
     // 2. Per-key RPM / TPM / concurrency limits (admin-configured on API keys)
@@ -280,7 +505,8 @@ async fn handle_chat_completions(
         .check_rpm_limit(auth_key.key_id, auth_key.rpm_limit)
         .await
     {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",
@@ -293,7 +519,8 @@ async fn handle_chat_completions(
         .check_tpm_limit(auth_key.key_id, auth_key.tpm_limit, prompt_estimate as i64)
         .await
     {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",
@@ -305,7 +532,8 @@ async fn handle_chat_completions(
         match state.acquire_concurrency(auth_key.key_id, auth_key.max_concurrent) {
             Ok(guard) => guard,
             Err(_) => {
-                return openai_error_response(
+                return api_error_response(
+                    format,
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate_limit_error",
                     "rate_limit_exceeded",
@@ -319,7 +547,8 @@ async fn handle_chat_completions(
     let mut body_json: Value = match serde_json::from_slice::<Value>(&raw_body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return openai_error_response(
+            return api_error_response(
+                format,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "invalid_json",
@@ -336,7 +565,8 @@ async fn handle_chat_completions(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
     else {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "missing_model",
@@ -349,7 +579,8 @@ async fn handle_chat_completions(
     if let Some(allowed) = &auth_key.allowed_models
         && !allowed.iter().any(|m| m == &model_slug)
     {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::FORBIDDEN,
             "permission_error",
             "model_not_allowed",
@@ -360,7 +591,8 @@ async fn handle_chat_completions(
     if let Some(cap) = auth_key.spend_limit_nano
         && auth_key.spent_nano >= cap
     {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::FORBIDDEN,
             "permission_error",
             "key_spend_limit_exceeded",
@@ -376,7 +608,8 @@ async fn handle_chat_completions(
         .unwrap_or(state.snapshot().await);
 
     let Some(model) = snap.models_by_slug.get(&model_slug).cloned() else {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "model_not_found",
@@ -386,7 +619,8 @@ async fn handle_chat_completions(
     };
 
     if model.targets.is_empty() {
-        return openai_error_response(
+        return api_error_response(
+            format,
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             "no_healthy_provider",
@@ -401,7 +635,8 @@ async fn handle_chat_completions(
             Ok(w) => w,
             Err(e) => {
                 tracing::error!("failed to load wallet: {e}");
-                return openai_error_response(
+                return api_error_response(
+                    format,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     "wallet_error",
@@ -435,7 +670,8 @@ async fn handle_chat_completions(
                 }
             }
             Err(PricingError::InsufficientBalance { .. }) => {
-                return openai_error_response(
+                return api_error_response(
+                    format,
                     StatusCode::PAYMENT_REQUIRED,
                     "billing_error",
                     "insufficient_balance",
@@ -444,7 +680,8 @@ async fn handle_chat_completions(
                 );
             }
             Err(_) => {
-                return openai_error_response(
+                return api_error_response(
+                    format,
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "pricing_overflow",
@@ -539,6 +776,17 @@ async fn handle_chat_completions(
             }
             // Non-retryable client error (e.g. 400 / 422): relay without charging and without exposing provider
             let status_code = StatusCode::from_u16(up_status).unwrap_or(StatusCode::BAD_REQUEST);
+            if format == ApiFormat::Anthropic {
+                let msg = extract_upstream_error_message(&err_bytes);
+                return api_error_response(
+                    format,
+                    status_code,
+                    "invalid_request_error",
+                    "upstream_error",
+                    &msg,
+                    Some(&request_id),
+                );
+            }
             let mut client_resp = (
                 status_code,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -585,7 +833,8 @@ async fn handle_chat_completions(
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("error reading upstream response body: {e}");
-                    return openai_error_response(
+                    return api_error_response(
+                        format,
                         StatusCode::BAD_GATEWAY,
                         "upstream_error",
                         "upstream_read_failed",
@@ -608,7 +857,7 @@ async fn handle_chat_completions(
                 model_slug: model.slug.clone(),
                 provider_id: target.provider_id,
                 upstream_model_id: target.upstream_model_id.clone(),
-                endpoint: "/v1/chat/completions".into(),
+                endpoint: endpoint_path.into(),
                 stream: false,
                 status_code: 200,
                 finish_reason,
@@ -630,10 +879,21 @@ async fn handle_chat_completions(
                 tracing::error!("failed to record usage_event: {e}");
             }
 
+            let out_bytes = match format {
+                ApiFormat::OpenAi => resp_bytes,
+                ApiFormat::Anthropic => {
+                    let oa_json: Value = serde_json::from_slice(&resp_bytes).unwrap_or(Value::Null);
+                    let msg_id = format!("msg_{}", request_id.trim_start_matches("req_"));
+                    let anth = openai_to_anthropic(&oa_json, &model.slug, &msg_id);
+                    serde_json::to_vec(&anth)
+                        .map(Bytes::from)
+                        .unwrap_or_else(|_| Bytes::from_static(b"{}"))
+                }
+            };
             let mut out = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
-                resp_bytes,
+                out_bytes,
             )
                 .into_response();
             attach_ostium_headers(out.headers_mut(), &request_id, &model.slug, latency_ms);
@@ -657,6 +917,22 @@ async fn handle_chat_completions(
                 let _concurrency_guard = guard_for_task;
                 let mut byte_stream = resp.bytes_stream();
                 let mut acc = SseUsageAccumulator::new();
+                let mut anthropic_sse = if format == ApiFormat::Anthropic {
+                    Some(AnthropicSseTranslator::new(
+                        &model_slug_clone,
+                        &format!("msg_{}", req_id_clone.trim_start_matches("req_")),
+                        estimate_prompt_tokens_for_hold(req_len),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(tr) = anthropic_sse.as_mut() {
+                    let mut first = String::new();
+                    tr.start(&mut first);
+                    if !first.is_empty() {
+                        let _ = tx.send(Ok(Bytes::from(first))).await;
+                    }
+                }
                 let mut ttft_ms: Option<i64> = None;
                 let mut keepalive = tokio::time::interval(Duration::from_secs(15));
                 keepalive.tick().await; // consume immediate initial tick
@@ -671,7 +947,14 @@ async fn handle_chat_completions(
                                         ttft_ms = Some(started_instant.elapsed().as_millis() as i64);
                                     }
                                     acc.feed_chunk(&chunk);
-                                    if tx.send(Ok(chunk)).await.is_err() {
+                                    let out_chunk = if let Some(tr) = anthropic_sse.as_mut() {
+                                        let mut out = String::new();
+                                        tr.feed(&chunk, &mut out);
+                                        Bytes::from(out)
+                                    } else {
+                                        chunk
+                                    };
+                                    if tx.send(Ok(out_chunk)).await.is_err() {
                                         // Client disconnected mid-stream: settle tokens observed so far (§6.6)
                                         break;
                                     }
@@ -684,14 +967,26 @@ async fn handle_chat_completions(
                             }
                         }
                         _ = keepalive.tick() => {
-                            // Protocol-safe SSE comment keep-alive (§7.2); not billed or logged.
-                            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            // Protocol-safe keep-alive: OpenAI SSE comment or Anthropic `event: ping`.
+                            let frame: Bytes = if format == ApiFormat::Anthropic {
+                                Bytes::from_static(AnthropicSseTranslator::ping_frame())
+                            } else {
+                                Bytes::from_static(b": keepalive\n\n")
+                            };
+                            if tx.send(Ok(frame)).await.is_err() {
                                 break;
                             }
                         }
                     }
                 }
 
+                if let Some(tr) = anthropic_sse.as_mut() {
+                    let mut tail = String::new();
+                    tr.finish(&mut tail);
+                    if !tail.is_empty() {
+                        let _ = tx.send(Ok(Bytes::from(tail))).await;
+                    }
+                }
                 let latency_ms = started_instant.elapsed().as_millis() as i64;
                 let (usage, finish_reason) = acc.finalize(req_len);
                 let quote =
@@ -706,7 +1001,7 @@ async fn handle_chat_completions(
                     model_slug: model_slug_clone,
                     provider_id,
                     upstream_model_id,
-                    endpoint: "/v1/chat/completions".into(),
+                    endpoint: endpoint_path.into(),
                     stream: true,
                     status_code: 200,
                     finish_reason,
@@ -752,13 +1047,37 @@ async fn handle_chat_completions(
 
     // All targets failed before sending any bytes to the client -> 503 / 502 without leaking provider identity
     let _ = last_upstream_err;
-    openai_error_response(
+    api_error_response(
+        format,
         StatusCode::SERVICE_UNAVAILABLE,
         "server_error",
         "no_healthy_provider",
         "All upstream targets for this model are currently unavailable",
         Some(&request_id),
     )
+}
+
+/// Extracts a sanitized upstream error message from an OpenAI-style error body.
+fn extract_upstream_error_message(bytes: &Bytes) -> String {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return "Upstream rejected the request".to_string();
+    };
+    if let Some(m) = v
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .and_then(|m| m.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return m.to_string();
+    }
+    if let Some(m) = v
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return m.to_string();
+    }
+    "Upstream rejected the request".to_string()
 }
 
 /// Attaches public Ostium response headers (§3).

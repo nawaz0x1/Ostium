@@ -1,5 +1,14 @@
 //! Nano-USD integer money and percentage basis-point helpers.
 //!
+//! # Section Map
+//! - `NanoUsd` / `parse_usd_to_nano` / `format_nano_usd`: exact USD strings ↔ integer nano-USD.
+//! - `parse_rate_per_token` / `parse_price_per_million`: upstream/admin rates into nano/token.
+//! - `parse_percent_to_bps` / `format_bps_as_percent`: percentage markup ↔ basis points.
+//! - `format_rate_per_token` / `format_rate_per_million`: RedPill-style trimmed decimal strings.
+//!
+//! Python parity lives in `webapp/ostium_web/money.py`; never change rounding or formatting
+//! without updating both sides and their tests.
+//!
 //! All monetary values are stored as integer nano-USD: `1 USD = 1_000_000_000 nano`.
 //! Per-token rates are therefore exact integers for everyday LLM prices:
 //! `$0.14 / 1M tokens = 140 nano/token`, `$0.002 / 1M tokens = 2 nano/token`.
