@@ -9,6 +9,12 @@
     <p class="card-sub">Search available models and compare live selling prices per 1M tokens.</p>
   </div>
   <div class="row-actions">
+    <div class="model-view-controls">
+      <div class="segmented" role="group" aria-label="Model view">
+        <button type="button" class="seg-btn active" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
+        <button type="button" class="seg-btn" data-model-view="table" onclick="setModelView('table')">Table</button>
+      </div>
+    </div>
     {% if current_user %}
       <a class="btn" href="/app">Dashboard</a>
     {% else %}
@@ -36,7 +42,7 @@
   <div class="stat-sub" id="modelCount">Showing {{ models|length }} model{% if models|length != 1 %}s{% endif %}</div>
 </div>
 
-<div class="model-grid" id="modelGrid">
+<div class="model-grid" id="modelsGrid">
   {% for model in models %}
     {% set slug = model.get('slug') or model.get('id') %}
     {% set name = model.get('display_name') or model.get('name') or slug %}
@@ -71,24 +77,94 @@
     <div class="card empty">No public models are published yet. Check back soon.</div>
   {% endfor %}
 </div>
+<div class="card table-card model-table-view" id="modelsTableView" hidden>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Model</th>
+          <th scope="col">Context</th>
+          <th scope="col">Max Output</th>
+          <th scope="col">Input / 1M</th>
+          <th scope="col">Output / 1M</th>
+          <th scope="col">Cached / 1M</th>
+          <th scope="col">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for model in models %}
+          {% set slug = model.get('slug') or model.get('id') %}
+          {% set name = model.get('display_name') or model.get('name') or slug %}
+          {% set pm = model.get('pricing_per_million') or {} %}
+          {% set logo = model.get('logo_slug') or 'default' %}
+          {% set logoSrc = model.get('logo_url') or ('/static/logos/' ~ logo ~ '.svg') %}
+          <tr class="model-table-row" data-search="{{ (slug ~ ' ' ~ name ~ ' ' ~ (model.get('description') or '') ~ ' ' ~ (model.get('vendor') or ''))|lower }}">
+            <td>
+              <div class="model-table-cell">
+                <span class="model-logo model-logo-sm"><img src="{{ logoSrc }}" alt="{{ model.get('vendor') or 'Model' }} logo"></span>
+                <div>
+                  <strong>{{ name }}</strong>
+                  <div class="stat-sub"><span class="model-vendor">{{ model.get('vendor') or 'Model' }}</span> · <code>{{ slug }}</code></div>
+                </div>
+              </div>
+            </td>
+            <td class="num">{{ model.get('context_length')|short_tokens if model.get('context_length') is not none else '—' }}</td>
+            <td class="num">{{ model.get('max_output_tokens')|short_tokens if model.get('max_output_tokens') is not none else '—' }}</td>
+            <td class="num">${{ pm.get('prompt', '0') }}</td>
+            <td class="num">${{ pm.get('completion', '0') }}</td>
+            <td class="num">${{ pm.get('input_cache_read', '0') }}</td>
+            <td>
+              <div class="row-actions" style="margin-top:0">
+                <button type="button" class="btn btn-sm btn-ghost" onclick="copyText('{{ slug }}').then(function(ok){ if(ok) alert('Model ID copied: {{ slug }}'); })">Copy</button>
+                <a class="btn btn-sm" href="/docs">Use</a>
+              </div>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
 <div class="card empty" id="modelNoResults" hidden>No models match your search.</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
+function setModelView(view) {
+  const mode = view === 'table' ? 'table' : 'grid';
+  const grid = document.getElementById('modelsGrid');
+  const table = document.getElementById('modelsTableView');
+  if (grid) grid.hidden = mode === 'table';
+  if (table) table.hidden = mode === 'grid';
+  document.querySelectorAll('.seg-btn[data-model-view]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.modelView === mode);
+  });
+  try { localStorage.setItem('ostium-model-view', mode); } catch (e) { /* ignore */ }
+}
 function filterModels() {
   const q = (document.getElementById('modelSearch').value || '').trim().toLowerCase();
   const cards = Array.from(document.querySelectorAll('.model-card-searchable'));
+  const rows = Array.from(document.querySelectorAll('.model-table-row'));
   let shown = 0;
   cards.forEach((card) => {
     const match = !q || (card.dataset.search || '').includes(q);
     card.hidden = !match;
     if (match) shown += 1;
   });
+  rows.forEach((row) => {
+    row.hidden = Boolean(q && !(row.dataset.search || '').includes(q));
+  });
+  const total = cards.length;
   const count = document.getElementById('modelCount');
-  if (count) count.textContent = 'Showing ' + shown + ' model' + (shown === 1 ? '' : 's');
+  if (count) count.textContent = 'Showing ' + shown + ' of ' + total + ' model' + (total === 1 ? '' : 's');
   const none = document.getElementById('modelNoResults');
   if (none) none.hidden = shown !== 0 || cards.length === 0;
 }
+document.addEventListener('DOMContentLoaded', function () {
+  let saved = 'grid';
+  try { saved = localStorage.getItem('ostium-model-view') || 'grid'; } catch (e) { /* ignore */ }
+  setModelView(saved === 'table' ? 'table' : 'grid');
+  filterModels();
+});
 </script>
 {% endblock %}
