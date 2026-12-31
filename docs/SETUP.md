@@ -166,9 +166,14 @@ curl -s http://127.0.0.1:3000/health | jq .
 - **Stop the services:** press `Ctrl+C` in each terminal (both handle graceful shutdown).
 - **Reset a local dev database completely** (deletes users, providers, encrypted keys, wallets, usage):
   ```bash
+  ./run.sh stop                       # always stop processes before deleting DB files
   rm -f data/ostium.db data/ostium.db-shm data/ostium.db-wal
+  ./run.sh start                      # automatically creates a fresh DB, applies migrations, seeds admin
   ```
-  Then restart Step 3.3 (and keep the same `data/.enc_key`).
+  A fresh database is created automatically on the next boot by the shared SQL migrations; `./run.sh`
+  also re-seeds the initial admin from `OSTIUM_ADMIN_EMAIL`/`OSTIUM_ADMIN_PASSWORD` (defaults shown
+  above). Keep the same `data/.enc_key` (or let `run.sh` regenerate it if you don't need old encrypted
+  provider keys). Never delete DB files while the gateway or webapp is running.
 - **Optional one-file launcher:** write a local `data/dev.env` (the `data/` directory is git-ignored) and source it in both terminals:
   ```bash
   cat > data/dev.env <<EOF
