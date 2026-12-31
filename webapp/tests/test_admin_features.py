@@ -423,6 +423,116 @@ class AdminFeaturesTest(unittest.TestCase):
         self.assertEqual(me["wallet"]["available_nano"], 1_250_000_000)
         self.assertEqual(me["wallet"]["lifetime_topped_up_nano"], 0)
 
+    def test_auto_link_markup_toggles_and_daily_schedule_settings(self) -> None:
+        prov = self.post(
+            "/admin/api/providers",
+            {
+                "name": "Mock",
+                "slug": "mock",
+                "base_url": f"{self.mock_url}/v1",
+                "api_key": "sk-x",
+            },
+            status=201,
+        )
+        self.post(f"/admin/api/providers/{prov['id']}/sync")
+        # Create model with slug == upstream model id: auto-links target and prices immediately.
+        mid = self.post(
+            "/admin/api/models",
+            {
+                "slug": "up/model-a",
+                "display_name": "Auto-linked Model",
+                "auto_markup_enabled": True,
+                "markup_percent": "50",
+                "fixed_input_per_million": "0.10",
+                "fixed_output_per_million": "0.20",
+                "fixed_cached_input_per_million": "0.05",
+                "enabled": True,
+            },
+            status=201,
+        )["id"]
+        targets = self.client.get(f"/admin/api/models/{mid}/targets").json()["data"]
+        self.assertEqual(len(targets), 1)
+        model = self.client.get("/admin/api/models").json()["data"][0]
+        # 200*1.5+100=400; 800*1.5+200=1400; 20*1.5+50=80
+        self.assertEqual(model["current_sell"]["input_nano"], 400)
+        self.assertEqual(model["current_sell"]["output_nano"], 1400)
+        self.assertEqual(model["current_sell"]["cached_input_nano"], 80)
+        self.assertTrue(model["percentage_markup_enabled"])
+        self.assertTrue(model["fixed_markup_enabled"])
+
+        # Global toggle: disable percentage markup only (fixed still applies).
+        self.post("/admin/api/settings", {"percentage_markup_enabled": False})
+        model = self.client.get("/admin/api/models").json()["data"][0]
+        self.assertEqual(model["current_sell"]["input_nano"], 300)   # 200 + 100
+        self.assertEqual(model["current_sell"]["output_nano"], 1000)  # 800 + 200
+        self.assertEqual(model["current_sell"]["cached_input_nano"], 70)
+        # Re-enable percentage, disable fixed globally.
+        self.post(
+            "/admin/api/settings",
+            {"percentage_markup_enabled": True, "fixed_markup_enabled": False},
+        )
+        model = self.client.get("/admin/api/models").json()["data"][0]
+        self.assertEqual(model["current_sell"]["input_nano"], 300)
+        self.assertEqual(model["current_sell"]["output_nano"], 1200)
+        self.assertEqual(model["current_sell"]["cached_input_nano"], 30)
+        # Global fixed on; disable fixed for just this model.
+        self.post("/admin/api/settings", {"fixed_markup_enabled": True})
+        self.post(
+            f"/admin/api/models/{mid}/auto-markup",
+            {
+                "auto_markup_enabled": True,
+                "markup_percent": "50",
+                "fixed_input_per_million": "0.10",
+                "fixed_output_per_million": "0.20",
+                "fixed_cached_input_per_million": "0.05",
+                "percentage_markup_enabled": True,
+                "fixed_markup_enabled": False,
+            },
+        )
+        model = self.client.get("/admin/api/models").json()["data"][0]
+        self.assertFalse(model["fixed_markup_enabled"])
+        self.assertEqual(model["current_sell"]["input_nano"], 300)
+        self.assertEqual(model["current_sell"]["output_nano"], 1200)
+        # Disable percentage per model while fixed off -> raw cost.
+        self.post(
+            f"/admin/api/models/{mid}/auto-markup",
+            {
+                "auto_markup_enabled": True,
+                "percentage_markup_enabled": False,
+                "fixed_markup_enabled": False,
+                "markup_percent": "50",
+            },
+        )
+        model = self.client.get("/admin/api/models").json()["data"][0]
+        self.assertFalse(model["percentage_markup_enabled"])
+        self.assertEqual(model["current_sell"]["input_nano"], 200)
+        self.assertEqual(model["current_sell"]["output_nano"], 800)
+        self.assertEqual(model["current_sell"]["cached_input_nano"], 20)
+
+        # Daily schedule settings + validation.
+        res = self.post(
+            "/admin/api/settings",
+            {"auto_price_sync_enabled": True, "auto_price_sync_mode": "daily", "auto_price_sync_time": "04:30"},
+        )
+        self.assertTrue(res["ok"])
+        settings = self.client.get("/admin/api/settings").json()
+        self.assertEqual(settings["auto_price_sync_mode"], "daily")
+        self.assertEqual(settings["auto_price_sync_time"], "04:30")
+        for bad in (
+            {"auto_price_sync_mode": "hourly"},
+            {"auto_price_sync_time": "25:00"},
+            {"auto_price_sync_time": "noon"},
+        ):
+            r = self.client.post(
+                "/admin/api/settings", json=bad, headers={"X-CSRF-Token": self.csrf}
+            )
+            self.assertEqual(r.status_code, 400, bad)
+
+        # Route affinity summary endpoint works.
+        r = self.client.get("/admin/api/routing/affinity")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("total_active", r.json())
+
     def test_logout_csrf_import_validation_and_export_redaction(self) -> None:
         # Logout without CSRF must fail; with CSRF succeeds and clears cookies.
         u = TestClient(self.app)

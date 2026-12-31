@@ -527,6 +527,18 @@ class E2ESystemTest(unittest.TestCase):
         ov = self.client.get("/admin/api/overview").json()
         self.assertEqual(ov["stats"]["total_requests"], 2)
         self.assertEqual(ov["stats"]["total_charge_nano"], 51_950 + (4000 + 1040 + 20000))
+        # Profit breakdown: provider cost vs revenue vs profit per model and provider.
+        self.assertEqual(len(ov["profit_by_model"]), 1)
+        pm_row = ov["profit_by_model"][0]
+        self.assertEqual(pm_row["model_slug"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(pm_row["provider_cost_nano"], 25_300 + 12_160)
+        self.assertEqual(pm_row["revenue_nano"], 51_950 + 25_040)
+        self.assertEqual(pm_row["profit_nano"], (51_950 + 25_040) - (25_300 + 12_160))
+        self.assertEqual(len(ov["profit_by_provider"]), 1)
+        pp_row = ov["profit_by_provider"][0]
+        self.assertEqual(pp_row["provider_slug"], "relace-mock")
+        self.assertEqual(pp_row["requests"], 2)
+        self.assertGreater(pp_row["margin_bps"], 0)
         logs = self.client.get("/admin/api/audit-log").json()["data"]
         actions = [l["action"] for l in logs]
         self.assertIn("provider.create", actions)
