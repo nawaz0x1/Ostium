@@ -535,6 +535,13 @@ pub fn extract_upstream_model_rates(item: &Value) -> Option<TokenRates> {
         }
     }
 
+    // Relace / rich-modality schema:
+    // `input_modalities[].pricing[]` and `output_modalities[].pricing[]` arrays of
+    // `{"type": "prompt"|"cached_prompt"|"completion", "unit": "token", "cost_usd": "..."}`.
+    if let Some(rates) = extract_modality_array_rates(obj) {
+        return Some(rates);
+    }
+
     // LiteLLM / flat per-token fields on the model object itself
     let flat_in = first_rate(obj, &["input_cost_per_token"], json_val_to_rate_per_token);
     let flat_out = first_rate(obj, &["output_cost_per_token"], json_val_to_rate_per_token);
@@ -561,6 +568,125 @@ pub fn extract_upstream_model_rates(item: &Value) -> Option<TokenRates> {
     }
 
     None
+}
+
+/// Parses one Relace-style modality pricing entry (`{"type": "...", "unit": "token",
+/// "cost_usd": "0.0000001"}`) into nano-USD per token. If an upstream reports a per-million
+/// unit instead of per-token, it is converted via [`parse_price_per_million`].
+fn modality_pricing_entry_rate(entry: &Value) -> Option<i64> {
+    let obj = entry.as_object()?;
+    let cost_val = obj.get("cost_usd")?;
+    let unit = obj
+        .get("unit")
+        .and_then(|v| v.as_str())
+        .unwrap_or("token")
+        .to_ascii_lowercase();
+    let per_million = matches!(
+        unit.as_str(),
+        "1m" | "million" | "per_million" | "per_1m" | "usd_per_1m"
+    );
+    if per_million {
+        json_val_to_rate_per_million(cost_val)
+    } else {
+        json_val_to_rate_per_token(cost_val)
+    }
+}
+
+/// Extracts pricing from Relace-style `input_modalities[]` / `output_modalities[]` arrays
+/// whose entries carry a `pricing: [{type, unit, cost_usd}, ...]` list.
+///
+/// Supported pricing `type` values (lowercase):
+/// - input: `prompt`, `input`, `input_cache_read`, `cached_prompt`, `cache_read`
+/// - cached input: `cached_prompt`, `cached_input`, `cache_read`, `input_cache_read`
+/// - cache write: `cache_write`, `cache_creation`, `input_cache_write`
+/// - output: `completion`, `output`
+fn extract_modality_array_rates(obj: &serde_json::Map<String, Value>) -> Option<TokenRates> {
+    let mut input = None;
+    let mut output = None;
+    let mut cached = None;
+    let mut cache_write = None;
+
+    let mut visit_modalities = |key: &str, is_output: bool| {
+        let Some(items) = obj.get(key).and_then(|v| v.as_array()) else {
+            return;
+        };
+        for modality in items {
+            let Some(pricing) = modality.get("pricing").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for entry in pricing {
+                let Some(kind) = entry
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_ascii_lowercase)
+                else {
+                    continue;
+                };
+                let Some(rate) = modality_pricing_entry_rate(entry) else {
+                    continue;
+                };
+                match kind.as_str() {
+                    "prompt" | "input" if !is_output => {
+                        input = Some(input.map_or(rate, |old: i64| old.max(rate)));
+                    }
+                    "completion" | "output" if is_output => {
+                        output = Some(output.map_or(rate, |old: i64| old.max(rate)));
+                    }
+                    "cached_prompt" | "cached_input" | "cache_read" | "input_cache_read" => {
+                        cached = Some(cached.map_or(rate, |old: i64| old.max(rate)));
+                    }
+                    "cache_write" | "cache_creation" | "input_cache_write" => {
+                        cache_write = Some(cache_write.map_or(rate, |old: i64| old.max(rate)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    visit_modalities("input_modalities", false);
+    visit_modalities("output_modalities", true);
+
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(TokenRates {
+        input_nano: input.unwrap_or(0),
+        output_nano: output.unwrap_or(0),
+        cached_input_nano: cached.unwrap_or(0),
+        cache_write_nano: cache_write.unwrap_or(0),
+    })
+}
+
+/// Extracts the maximum context length from Relace-style
+/// `input_modalities[].supported_inputs.max_context_length.value` fields.
+fn extract_modality_context_length(obj: &serde_json::Map<String, Value>) -> Option<i64> {
+    let items = obj.get("input_modalities").and_then(|v| v.as_array())?;
+    items
+        .iter()
+        .filter_map(|m| {
+            m.get("supported_inputs")
+                .and_then(|si| si.get("max_context_length"))
+                .and_then(|mc| mc.get("value"))
+                .and_then(|v| v.as_i64())
+        })
+        .filter(|&v| v > 0)
+        .max()
+}
+
+/// Extracts the maximum output length from Relace-style
+/// `output_modalities[].max_length.value` fields.
+fn extract_modality_max_output_length(obj: &serde_json::Map<String, Value>) -> Option<i64> {
+    let items = obj.get("output_modalities").and_then(|v| v.as_array())?;
+    items
+        .iter()
+        .filter_map(|m| {
+            m.get("max_length")
+                .and_then(|ml| ml.get("value"))
+                .and_then(|v| v.as_i64())
+        })
+        .filter(|&v| v > 0)
+        .max()
 }
 
 /// Parses a `GET {base_url}/models` JSON payload (`{"data": [...]}` or `[...]`).
@@ -595,7 +721,8 @@ pub fn parse_upstream_models_payload(payload: &Value) -> Vec<UpstreamModelInfo> 
             .get("context_length")
             .or_else(|| obj.get("max_input_tokens"))
             .and_then(|v| v.as_i64())
-            .filter(|&n| n > 0);
+            .filter(|&n| n > 0)
+            .or_else(|| extract_modality_context_length(obj));
 
         let max_output_tokens = obj
             .get("max_output_length")
@@ -606,7 +733,8 @@ pub fn parse_upstream_models_payload(payload: &Value) -> Vec<UpstreamModelInfo> 
                     .and_then(|tp| tp.get("max_completion_tokens"))
             })
             .and_then(|v| v.as_i64())
-            .filter(|&n| n > 0);
+            .filter(|&n| n > 0)
+            .or_else(|| extract_modality_max_output_length(obj));
 
         out.push(UpstreamModelInfo {
             upstream_model_id: id.to_string(),
@@ -847,5 +975,54 @@ mod tests {
             })
         );
         assert_eq!(parsed[2].reported_cost, None);
+    }
+
+    #[test]
+    fn parses_relace_modality_pricing_payload() {
+        // Real Relace `/v1/models` shape: prices live inside input_modalities[].pricing[]
+        // and output_modalities[].pricing[] with `cost_usd` per token.
+        let payload = json!({
+            "object": "list",
+            "data": [{
+                "id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "name": "DeepSeek: DeepSeek V4.1 Flash 1214",
+                "input_modalities": [
+                    {
+                        "type": "text",
+                        "supported_inputs": {
+                            "max_context_length": { "value": 1048576, "unit": "token" }
+                        },
+                        "pricing": [
+                            { "type": "prompt", "unit": "token", "cost_usd": "0.0000001" },
+                            { "type": "cached_prompt", "unit": "token", "cost_usd": "0.000000002" }
+                        ]
+                    },
+                    { "type": "image" }
+                ],
+                "output_modalities": [{
+                    "type": "text",
+                    "max_length": { "value": 1048576, "unit": "token" },
+                    "pricing": [
+                        { "type": "completion", "unit": "token", "cost_usd": "0.0000004" }
+                    ]
+                }]
+            }]
+        });
+
+        let parsed = parse_upstream_models_payload(&payload);
+        assert_eq!(parsed.len(), 1);
+        let m = &parsed[0];
+        assert_eq!(m.upstream_model_id, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(m.context_length, Some(1_048_576));
+        assert_eq!(m.max_output_tokens, Some(1_048_576));
+        assert_eq!(
+            m.reported_cost,
+            Some(TokenRates {
+                input_nano: 100,
+                output_nano: 400,
+                cached_input_nano: 2,
+                cache_write_nano: 0,
+            })
+        );
     }
 }

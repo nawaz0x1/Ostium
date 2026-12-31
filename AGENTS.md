@@ -47,7 +47,7 @@ Ostium is split into **two independent deployable binaries** sharing one SQLite 
     - `auto_price_basis` (`'max'` default, or `'weighted'`).
 - **Execution pipeline**:
   1. `ostium_gateway::sync::sync_provider_prices_via_http` calls `GET {provider.base_url}/models` with the decrypted provider key.
-  2. `ostium_core::pricing::parse_upstream_models_payload` extracts per-token rates across RedPill/OpenRouter/Relace (`pricing.prompt`, `pricing.completion`, `pricing.input_cache_read`, `pricing.input_cache_write`), `pricing_per_million`, and LiteLLM (`input_cost_per_token`, etc.).
+  2. `ostium_core::pricing::parse_upstream_models_payload` extracts per-token rates across RedPill/OpenRouter/Relace (`pricing.prompt`, `pricing.completion`, `pricing.input_cache_read`, `pricing.input_cache_write`), Relace modality arrays (`input_modalities[].pricing[]` / `output_modalities[].pricing[]` with `{type: "prompt"|"cached_prompt"|"completion", unit: "token", cost_usd}`), `pricing_per_million`, and LiteLLM (`input_cost_per_token`, etc.).
   3. `OstiumStore::sync_provider_models_and_reprice` updates `provider_models` where `cost_source = 'synced'` (preserving manual overrides where `cost_source = 'manual'` unless `force_overwrite_manual = true`).
   4. `OstiumStore::recompute_auto_markup_prices_tx` evaluates every public model with `auto_markup_enabled = 1`:
      - Computes basis cost across active targets (`Max` takes per-bucket maximum so no load-balanced/failover route ever sells below cost; `Weighted` takes weighted average).

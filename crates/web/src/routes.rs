@@ -436,6 +436,7 @@ async fn handle_admin_page(State(state): State<WebState>, headers: HeaderMap) ->
         .list_public_models_admin()
         .await
         .unwrap_or_default();
+    let provider_models = state.store.list_provider_models().await.unwrap_or_default();
     let snap = match state.store.load_catalog_snapshot().await {
         Ok(s) => s,
         Err(e) => return map_store_error(e),
@@ -446,6 +447,7 @@ async fn handle_admin_page(State(state): State<WebState>, headers: HeaderMap) ->
         &overview,
         &providers,
         &models,
+        &provider_models,
         snap.settings.auto_price_sync_enabled,
         snap.settings.auto_price_sync_interval_sec,
         snap.settings.default_markup_bps,

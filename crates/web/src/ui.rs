@@ -9,8 +9,8 @@ use ostium_core::catalog::PublicModelObject;
 use ostium_core::pricing::TokenRates;
 use ostium_core::{format_bps_as_percent, format_nano_usd, format_rate_per_million};
 use ostium_store::models::{
-    AdminOverviewStats, ApiKeyMeta, ProviderRecord, PublicModelAdminView, UsageEventRecord,
-    UserRecord, WalletRecord,
+    AdminOverviewStats, ApiKeyMeta, ProviderModelRecord, ProviderRecord, PublicModelAdminView,
+    UsageEventRecord, UserRecord, WalletRecord,
 };
 
 fn escape_html(s: &str) -> String {
@@ -307,6 +307,7 @@ pub fn render_admin_console(
     overview: &AdminOverviewStats,
     providers: &[ProviderRecord],
     models: &[PublicModelAdminView],
+    provider_models: &[ProviderModelRecord],
     auto_sync_enabled: bool,
     auto_sync_interval_sec: u64,
     default_markup_bps: i64,
@@ -373,6 +374,38 @@ pub fn render_admin_console(
     }
     if model_rows.is_empty() {
         model_rows.push_str("<tr><td colspan=\"5\">No public models created yet.</td></tr>");
+    }
+
+    let mut pm_rows = String::new();
+    for pm in provider_models {
+        pm_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>${} / ${} / ${}</td><td>{}</td></tr>",
+            pm.id,
+            escape_html(&pm.provider_slug),
+            escape_html(&pm.upstream_model_id),
+            format_rate_per_million(pm.cost.input_nano),
+            format_rate_per_million(pm.cost.output_nano),
+            format_rate_per_million(pm.cost.cached_input_nano),
+            escape_html(&pm.cost_source),
+        ));
+    }
+    if pm_rows.is_empty() {
+        pm_rows.push_str(
+            "<tr><td colspan=\"5\">No upstream models imported yet — add a provider and click Sync /models.</td></tr>",
+        );
+    }
+
+    let mut model_options = String::new();
+    for m in models {
+        model_options.push_str(&format!(
+            "<option value=\"{}\">{} — {}</option>",
+            m.id,
+            m.id,
+            escape_html(&m.slug)
+        ));
+    }
+    if model_options.is_empty() {
+        model_options.push_str("<option value=\"\">Create a public model first</option>");
     }
 
     let settings_note = if staff.role.is_admin() {
@@ -461,6 +494,23 @@ pub fn render_admin_console(
       <button onclick="addModel()">+ Create Public Model</button>
     </div>
   </div>
+
+  <div class="card">
+    <h2>Upstream Models &amp; Target Routing</h2>
+    <p>After creating a public model above, link it to one or more synced upstream models here. Linking immediately applies auto-markup and publishes selling prices on <code>/v1/models</code>.</p>
+    <table>
+      <thead><tr><th>ID</th><th>Provider</th><th>Upstream Model</th><th>Cost (In / Out / Cache per 1M)</th><th>Source</th></tr></thead>
+      <tbody>{pm_rows}</tbody>
+    </table>
+    <div class="row-form">
+      <select id="tModelId">{model_options}</select>
+      <label>Provider Model ID: <input id="tPmId" type="number" min="1" style="width:85px"></label>
+      <label>Weight (0–100): <input id="tWeight" type="number" min="0" max="100" value="100" style="width:75px"></label>
+      <label>Priority: <input id="tPriority" type="number" value="0" style="width:75px"></label>
+      <label><input type="checkbox" id="tEnabled" checked> Enabled</label>
+      <button onclick="linkTarget()">+ Link Target &amp; Reprice</button>
+    </div>
+  </div>
 </div>
 <script>{CLIENT_HELPER_JS}
 async function saveAutoSettings() {{
@@ -507,6 +557,17 @@ async function addModel() {{
     enabled: true
   }};
   if (await apiPost('/admin/api/models', payload)) location.reload();
+}}
+async function linkTarget() {{
+  const modelId = document.getElementById('tModelId').value;
+  if (!modelId) {{ alert('Create a public model first.'); return; }}
+  const payload = {{
+    provider_model_id: parseInt(document.getElementById('tPmId').value, 10),
+    weight: parseInt(document.getElementById('tWeight').value || '100', 10),
+    priority: parseInt(document.getElementById('tPriority').value || '0', 10),
+    enabled: document.getElementById('tEnabled').checked
+  }};
+  if (await apiPost('/admin/api/models/' + modelId + '/targets', payload)) location.reload();
 }}
 </script></body></html>"#,
         email = escape_html(&staff.email),
