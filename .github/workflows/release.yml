@@ -68,8 +68,10 @@ jobs:
           rm -rf "dist/${NAME}/webapp/.pytest_cache"
           find "dist/${NAME}/webapp" -type d -name __pycache__ -prune -exec rm -rf {} +
           cp -r migrations "dist/${NAME}/"
-          cp README.md LICENSE SECURITY.md CHANGELOG.md AGENTS.md "dist/${NAME}/"
-          cp docs/SETUP.md docs/WEBAPP_TRANSITION.md docs/PLAN.md "dist/${NAME}/docs/"
+          cp README.md LICENSE SECURITY.md CHANGELOG.md AGENTS.md run.sh "dist/${NAME}/"
+          chmod +x "dist/${NAME}/run.sh"
+          cp -r docs "dist/${NAME}/"
+          if [ -d examples ]; then cp -r examples "dist/${NAME}/"; fi
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
           ls -lh dist
@@ -94,10 +96,15 @@ jobs:
             cd ostium-${{ github.ref_name }}-linux-x86_64
             python3 -m venv .venv && . .venv/bin/activate
             pip install -r webapp/requirements.txt
+            ./run.sh start      # boots Rust gateway :3000 + Python webapp :3001
             ```
+
+            `./run.sh` auto-creates `data/.enc_key`, uses shared `data/ostium.db`, logs to
+            `data/logs/` and supports `start | stop | restart | status | logs`.
 
             Follow `docs/SETUP.md` in the archive for first-run and production setup
             (Python `ostium-web` on `:3001`, Rust `ostium-gateway` on `:3000`, systemd,
-            Caddy SSE config, Litestream backups).
+            Caddy SSE config, Litestream backups). Visual UI tour in `docs/SCREENSHOTS.md`;
+            admin controls in `docs/ADMIN_GUIDE.md`; SQLite capacity benchmark in `docs/DB_BENCHMARK.md`.
 
             See [CHANGELOG.md](https://github.com/nawaz0x1/Ostium/blob/main/CHANGELOG.md) for changes and known limitations.

@@ -2,16 +2,9 @@
 
 All notable changes to Ostium are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - 0.2.0-alpha.0 (Rust Gateway + Python Webapp)
+## [0.2.0-alpha.0] - 2026-12-31
 
-### Changed
-
-- **Control plane moved to Python (FastAPI + Jinja2)** — `crates/web` (Rust Axum HTML/API server) replaced by `webapp/ostium_web` (Python) while `ostium-gateway` remains Rust for high-throughput SSE/JSON proxying. Both share the same SQLite WAL DB, migrations, AES-256-GCM provider-key format, Argon2id password hashes, API-key/session hashing, integer nano-USD invariants, and auto-markup formula. See [`docs/WEBAPP_TRANSITION.md`](docs/WEBAPP_TRANSITION.md).
-- **Feature-rich admin console**: all-user management (credits add/subtract/set-exact-balance, role changes with last-admin guard, suspend/activate, edit email, internal notes), global API-key management (RPM/TPM/concurrency limits, spend caps, model allowlists, expiry, revoke), provider CRUD + live connectivity health tests (persisted in `provider_health`), upstream cost editing, per-model metadata/markup/manual-price/target routing/visibility/cache-affinity clearing, full global settings, JSON config export (optional admin provider-secrets export) and import with `dry_run` preview, `merge`, and `replace_config`, plus complete audit log.
-- **New additive migration** `migrations/0002_control_plane.sql` (`provider_health`, `user_notes`).
-- **Gateway per-key limit enforcement** — the Rust gateway now enforces admin-configured API-key `rpm_limit`, `tpm_limit`, and `max_concurrent` (plus existing spend cap/allowlist/expiry), returning OpenAI-shaped `429 rate_limit_exceeded` responses.
-- **Security hardening** — SSRF/redirect protection and extra-header validation for provider sync/tests, atomic set-balance ledger adjustment, CSRF-protected logout, byte-validated config imports (booleans/money/markup bounds), secret-free export by default, trusted-proxy IP rate limiting, and hardened admin UI forms.
-- **CI, release workflow and Makefile** run Rust fmt/clippy/tests plus Python `pytest` end-to-end tests against the built Rust gateway; release archives ship `ostium-gateway` + `webapp/` instead of the Rust `ostium-web` binary.
+Rust Gateway + Python Webapp — first alpha release combining the Rust data-plane gateway with the Python FastAPI control plane, feature-rich admin console, Anthropic API compatibility, auto-markup pricing and encrypted API-key management.
 
 ### Added
 
@@ -32,6 +25,20 @@ All notable changes to Ostium are documented here. The format follows [Keep a Ch
 - **Conversation-scoped cache-affinity sticky routing** — pins multi-turn conversations (`X-Ostium-Session` → `prompt_cache_key`/`user`/`metadata.user_id` → canonical prefix hash) using Weighted Rendezvous Hashing so upstream prompt caches stay warm, and re-binds on pre-first-byte failover.
 - **Accounts, RBAC (`user` / `maintainer` / `admin`), wallets & audit log** — Argon2id password hashing, `HttpOnly` cookie sessions + `X-CSRF-Token` validation, SHA-256 hashed `sk-ost-…` user API keys, AES-256-GCM encrypted provider keys (`OSTIUM_ENCRYPTION_KEY`), last-active-admin demotion guard, append-only `ledger_entries` & `admin_audit_log`, and shadow/live usage metering.
 - **Agent & contributor documentation** — added [`AGENTS.md`](AGENTS.md) and updated [`docs/PLAN.md`](docs/PLAN.md), [`README.md`](README.md), and [`SECURITY.md`](SECURITY.md).
+
+- **User dashboard API-key lifecycle** — encrypted copy-later storage (`api_key_secrets`), owner-only reveal/copy, resumable **Pause / Resume**, permanent **Delete**, and legacy hash-only key recovery via **Link Existing Secret** (SHA-256 verification) or **Replace with Copyable Key**.
+- **One-command boot script (`./run.sh`)** — starts/stops/restarts/checks both services against the shared DB, auto-creates `data/.enc_key`, loads optional `.env`, logs to `data/logs/`, waits for both `/health` endpoints and prints URLs/credentials.
+- **SQLite WAL capacity benchmark** — `benchmarks/db_bench.py` (multi-process executor, reservoir latency sampling, read/write/gateway/settlement/mixed modes) and [`docs/DB_BENCHMARK.md`](docs/DB_BENCHMARK.md): ~291k reads/s, ~27.7k shadow usage writes/s, ~16.2k live settlement tx/s, ~7k ops/s realistic gateway mix on the test host.
+- **Visual documentation** — refreshed brutalist banner (`docs/banner.svg` / `docs/banner.png`), screenshots of landing, dashboard, `/docs` and every admin tab in [`docs/SCREENSHOTS.md`](docs/SCREENSHOTS.md), embedded in README and admin guide.
+
+### Changed
+
+- **Control plane moved to Python (FastAPI + Jinja2)** — `crates/web` (Rust Axum HTML/API server) replaced by `webapp/ostium_web` (Python) while `ostium-gateway` remains Rust for high-throughput SSE/JSON proxying. Both share the same SQLite WAL DB, migrations, AES-256-GCM provider-key format, Argon2id password hashes, API-key/session hashing, integer nano-USD invariants, and auto-markup formula. See [`docs/WEBAPP_TRANSITION.md`](docs/WEBAPP_TRANSITION.md).
+- **Feature-rich admin console**: all-user management (credits add/subtract/set-exact-balance, role changes with last-admin guard, suspend/activate, edit email, internal notes), global API-key management (RPM/TPM/concurrency limits, spend caps, model allowlists, expiry, revoke), provider CRUD + live connectivity health tests (persisted in `provider_health`), upstream cost editing, per-model metadata/markup/manual-price/target routing/visibility/cache-affinity clearing, full global settings, JSON config export (optional admin provider-secrets export) and import with `dry_run` preview, `merge`, and `replace_config`, plus complete audit log.
+- **New additive migration** `migrations/0002_control_plane.sql` (`provider_health`, `user_notes`).
+- **Gateway per-key limit enforcement** — the Rust gateway now enforces admin-configured API-key `rpm_limit`, `tpm_limit`, and `max_concurrent` (plus existing spend cap/allowlist/expiry), returning OpenAI-shaped `429 rate_limit_exceeded` responses.
+- **Security hardening** — SSRF/redirect protection and extra-header validation for provider sync/tests, atomic set-balance ledger adjustment, CSRF-protected logout, byte-validated config imports (booleans/money/markup bounds), secret-free export by default, trusted-proxy IP rate limiting, and hardened admin UI forms.
+- **CI, release workflow and Makefile** run Rust fmt/clippy/tests plus Python `pytest` end-to-end tests against the built Rust gateway; release archives ship `ostium-gateway` + `webapp/` instead of the Rust `ostium-web` binary.
 
 ### Removed (vs `v0.1.0-alpha` C prototype)
 
@@ -76,5 +83,6 @@ First public alpha release. APIs, configuration fields and the on-disk storage f
 - Admin UI/API is served over plain HTTP and must sit behind TLS if exposed beyond localhost.
 - Distributed under the **PolyForm Noncommercial License 1.0.0** — commercial use is not permitted.
 
-[Unreleased]: https://github.com/nawaz0x1/Ostium/compare/v0.1.0-alpha...HEAD
+[Unreleased]: https://github.com/nawaz0x1/Ostium/compare/v0.2.0-alpha.0...HEAD
+[0.2.0-alpha.0]: https://github.com/nawaz0x1/Ostium/releases/tag/v0.2.0-alpha.0
 [0.1.0-alpha]: https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha
