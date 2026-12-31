@@ -19,6 +19,31 @@ database (seeded with a demo user, providers, models, markup, API keys and sampl
   catalog, live sell prices per 1M tokens, context/output limits and copyable API endpoints. Never
   reveals upstream providers, costs or margins.
 
+## Homepage model listing
+
+- The landing page lists available models with local vendor logo badges, live per-1M pricing,
+  context/output limits, copy-model-ID buttons, and a persisted **Grid / Table** view toggle.
+
+## Models catalog (`/models`)
+
+![Ostium models page](screenshots/models.png)
+
+- Dedicated searchable models page with live selling prices, context/output limits, API host copy button and links to setup docs.
+
+## Contact & support (`/contact`)
+
+![Contact page](screenshots/contact.png)
+
+- Admin-configurable contact page: title, intro, support email, help center, Discord, X, GitHub and response-time note (blank channels hide their cards).
+
+## Sign in & signup (`/login`, `/signup`)
+
+| Sign in | Create account |
+|---|---|
+| ![Login page](screenshots/login.png) | ![Signup page](screenshots/signup.png) |
+
+- Focused auth pages with clear links between sign in and sign up; no forms cluttering the landing page.
+
 ## User dashboard (`/app`)
 
 ![Ostium user dashboard](screenshots/dashboard.png)

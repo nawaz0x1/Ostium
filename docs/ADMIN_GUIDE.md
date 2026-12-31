@@ -8,7 +8,7 @@
 
 Open **`http://127.0.0.1:3001/admin`** (or `https://app.<domain>/admin`) and sign in as an `admin` or `maintainer`. The control room has left-hand tabs:
 
-Sidebar sections: **Overview**, **Catalog & Pricing** (`Providers · Upstream Models · Public Models · Load Balancing`), **Access & Billing** (`Users · API Keys · Payments`), **System** (`Settings · Import / Export · Audit Log`). The active section is reflected in the URL hash (e.g. `/admin#payments`, `/admin#settings`) and survives refresh/back; Overview includes Quick Actions for common tasks.
+Public navigation also includes dedicated **`/models`** (searchable catalog), **`/docs`** (single-page harness setup), **`/login`** and **`/signup`** pages. Sidebar sections: **Overview**, **Catalog & Pricing** (`Providers · Upstream Models · Public Models · Load Balancing`), **Access & Billing** (`Users · API Keys · Payments`), **System** (`Settings · Import / Export · Audit Log`). The active section is reflected in the URL hash (e.g. `/admin#payments`, `/admin#settings`) and survives refresh/back; Overview includes Quick Actions for common tasks.
 
 Every mutation is CSRF-protected, role-checked server-side, and recorded in `admin_audit_log`.
 
@@ -134,6 +134,10 @@ Violations return OpenAI-shaped `429`/`403` with `code: rate_limit_exceeded`.
 
 Fields saved via `POST /admin/api/settings`:
 - **Global rate limiting**: `rate_limits_enabled` master switch, `default_rpm_limit`, `default_tpm_limit`, `default_max_concurrent` (0 = unlimited). These defaults apply to keys without their own limit; per-key overrides in **API Keys** always win. Turning the master switch off disables RPM/TPM/concurrency enforcement (spend caps and model access still apply).
+- **Branding, logo & color theme**: `site_name`, `site_logo_url` (https/http/path/data:image base64), `site_logo_text` (1–4 char fallback mark), `site_default_theme` (`dark`/`light`), `accent_color` (hex like `#f5a623`). Applied to the header, footer, page titles, theme default, CSS accent variables, charts, links and active states.
+- **Contact page**: `contact_enabled`, `contact_title`, `contact_description`, `contact_email`, `contact_response_time`, `contact_support_url`, `contact_discord_url`, `contact_x_url`, `contact_github_url` — control every card/channel on public `/contact`; blank channel hides its card.
+- **Per-model icons & vendor labels**: in Public Models, **Add Public Model** / **Edit Model** accept `vendor_name` (display label) and `logo_url` (https://, http://, /path, or base64 `data:image/...`). Custom icons appear on the homepage grid/table, `/models` and the admin Public Models table; leave blank to use automatic local vendor logos (`/static/logos/*.svg`).
+- **Domain, API host & public URLs**: `site_domain` (domain/IP used to derive an API host when blank), `public_web_url`, `public_gateway_url` (exact API host shown in docs/key setup and used in copy-paste snippets; accepts URL with IP/port e.g. `http://203.0.113.10:3000`). Also used as fallback crypto webhook base.
 - Auto price sync enabled + **schedule mode**: `interval` (every N seconds, min 60) or `daily` at a chosen **UTC time** (`HH:MM`, e.g. `04:30`); the gateway background worker runs the sync once per UTC day when that time is reached. Changing the time schedules a fresh run for the new time.
 - **Global markup toggles**: `percentage_markup_enabled` (apply % markup to all models) and `fixed_markup_enabled` (apply fixed add-ons to all models). Toggling triggers immediate repricing.
 - Default markup % (default 50) and default fixed add-ons $/1M for input/output/cached/cache-write

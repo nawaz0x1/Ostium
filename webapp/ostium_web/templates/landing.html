@@ -1,83 +1,101 @@
-<!-- Public landing: hero + auth forms (signin/signup via app.js apiPost) + priced catalog table. -->
+<!-- Landing: concise hero, short model preview and three one-line highlights. -->
 {% extends "base.html" %}
-{% block title %}Ostium — OpenAI-Compatible LLM Gateway{% endblock %}
+{% block title %}Ostium — OpenAI &amp; Anthropic Compatible LLM Gateway{% endblock %}
 
 {% block content %}
-<section class="hero">
+<section class="hero hero-compact">
   <div class="hero-copy">
-    <span class="eyebrow">OpenAI-compatible · live pricing · exact nano-USD billing</span>
-    <h1>Every model.<br>Live pricing.<br><span class="hl">One gateway.</span></h1>
-    <p class="lead">
-      Ostium is a drop-in OpenAI-compatible LLM gateway with a live model catalog,
-      transparent per-token pricing, streaming responses, and exact integer billing.
-      Point your existing SDK at <code>/v1</code> and switch models without changing code.
-    </p>
+    <span class="eyebrow">OpenAI + Anthropic compatible</span>
+    <h1>One API.<br><span class="hl">Every model.</span></h1>
+    <p class="lead">Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing.</p>
     <div class="hero-cta">
+      <a class="btn" href="/models">Browse Models</a>
       {% if current_user %}
-        <a class="btn btn-dark" href="/app">Open Dashboard</a>
-        <a class="btn" href="#catalog">Browse Models</a>
+        <a class="btn btn-ghost" href="/app">Open Dashboard</a>
       {% else %}
-        <a class="btn btn-dark" href="#auth">Get API Access</a>
-        <a class="btn" href="#catalog">Browse Models</a>
+        <a class="btn btn-ghost" href="/signup">Create Account</a>
+        <a class="btn btn-ghost" href="/login">Sign In</a>
       {% endif %}
+      <a class="btn btn-ghost" href="/docs">Setup Docs</a>
     </div>
-    <ul class="hero-points">
-      <li>Drop-in <code>POST /v1/chat/completions</code></li>
-      <li>Streaming SSE + sticky cache-affinity routing</li>
-      <li>Automatic upstream price checks &amp; markup</li>
-      <li>Machine-readable <code>GET /v1/models</code></li>
-    </ul>
   </div>
-
-  <div class="hero-terminal" aria-label="Quickstart example">
-    <div class="terminal-bar">
-      <span class="dot" aria-hidden="true"></span>
-      <span class="terminal-title">quickstart.sh</span>
+  <div class="hero-terminal mac-terminal" aria-label="Quickstart curl example">
+    <div class="terminal-bar mac-bar">
+      <span class="traffic-lights" aria-hidden="true"><span class="tl red"></span><span class="tl yellow"></span><span class="tl green"></span></span>
+      <span class="terminal-title">curl — {{ site_name or 'Ostium' }}</span>
     </div>
-<pre><code>curl https://api.yourdomain.com/v1/chat/completions \
+    <pre><code><span class="shell-prompt">$</span> curl {{ gateway_base }}/v1/chat/completions \
   -H "Authorization: Bearer sk-ost-..." \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "your-model-slug",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "stream": true
+    "model": "{{ default_model }}",
+    "messages": [{"role": "user", "content": "Hello"}]
   }'</code></pre>
-    <div class="terminal-foot">GET /v1/models · live catalog &amp; pricing</div>
+    <div class="terminal-foot">OpenAI-compatible · Anthropic Messages · <code>GET /v1/models</code></div>
   </div>
 </section>
 
-<section class="feature-grid" aria-label="Platform highlights">
-  <div class="feature">
-    <h3>OpenAI-compatible</h3>
-    <p>Use the SDKs and tools you already have. One base URL, one API key, every published model.</p>
-  </div>
-  <div class="feature">
-    <h3>Live Pricing</h3>
-    <p>Published rates are always shown up front per 1M tokens — input, output, and cached input.</p>
-  </div>
-  <div class="feature">
-    <h3>Exact Token Billing</h3>
-    <p>Integer nano-USD accounting with wallet holds and itemized usage on every request.</p>
-  </div>
-  <div class="feature">
-    <h3>Resilient Routing</h3>
-    <p>Pre-first-byte failover, weighted target routing, and sticky cache-affinity sessions.</p>
-  </div>
-</section>
-
-<section id="catalog" class="section section-anchor" aria-labelledby="catalog-heading">
+{% set preview_models = models[:8] %}
+<section class="section" id="models-preview" aria-labelledby="models-preview-heading">
   <div class="section-head">
     <div>
-      <h2 id="catalog-heading">Model Catalog</h2>
-      <p class="section-sub">
-        Publicly available models with live selling prices in USD per 1M tokens.
-        The same catalog is served at <code>GET /v1/models</code>.
-      </p>
+      <h2 id="models-preview-heading">Available Models</h2>
+      <p class="section-sub">Live public selling prices per 1M tokens. Switch between grid and table views.</p>
     </div>
-    <span class="badge badge-manual">{{ models|length }} model{% if models|length != 1 %}s{% endif %}</span>
+    <div class="model-view-controls">
+      <div class="segmented" role="group" aria-label="Model view">
+        <button type="button" class="seg-btn active" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
+        <button type="button" class="seg-btn" data-model-view="table" onclick="setModelView('table')">Table</button>
+      </div>
+      <a class="btn btn-sm btn-ghost" href="/models">View all models →</a>
+    </div>
   </div>
 
-  <div class="card table-card">
+  <div class="model-grid" id="landingModelGrid">
+    {% for model in preview_models %}
+      {% set slug = model.get('slug') or model.get('id') %}
+      {% set name = model.get('display_name') or model.get('name') or slug %}
+      {% set pm = model.get('pricing_per_million') or {} %}
+      {% set logo = model.get('logo_slug') or 'default' %}
+      {% set logoSrc = model.get('logo_url') or ('/static/logos/' ~ logo ~ '.svg') %}
+      <article class="model-card">
+        <div class="model-card-head">
+          <span class="model-logo"><img src="{{ logoSrc }}" alt="{{ model.get('vendor') or 'Model' }} logo"></span>
+          <div class="model-title">
+            <span class="model-vendor">{{ model.get('vendor') or 'Model' }}</span>
+            <h3>{{ name }}</h3>
+            {% if slug != name %}<code class="model-slug-code">{{ slug }}</code>{% endif %}
+          </div>
+        </div>
+        {% if model.get('description') %}<p class="model-desc">{{ model.get('description') }}</p>{% endif %}
+        <div class="price-grid">
+          <div><span>Input / 1M</span><strong>${{ pm.get('prompt', '0') }}</strong></div>
+          <div><span>Output / 1M</span><strong>${{ pm.get('completion', '0') }}</strong></div>
+          <div><span>Cached / 1M</span><strong>${{ pm.get('input_cache_read', '0') }}</strong></div>
+        </div>
+        <div class="model-meta">
+          {% if model.get('context_length') is not none %}<span>Context {{ model.get('context_length')|short_tokens }}</span>{% endif %}
+          {% if model.get('max_output_tokens') is not none %}<span>Max output {{ model.get('max_output_tokens')|short_tokens }}</span>{% endif %}
+        </div>
+        <div class="model-card-actions">
+          <button type="button" class="btn btn-sm btn-ghost" onclick="copyModelId('{{ slug }}')">Copy model ID</button>
+          <a class="btn btn-sm" href="/docs">Use model →</a>
+        </div>
+      </article>
+    {% else %}
+      <div class="card empty">No public models are published yet.</div>
+    {% endfor %}
+    {% if models|length > preview_models|length %}
+      <article class="model-card model-card-more">
+        <span class="model-logo"><img src="/static/logos/default.svg" alt="More models"></span>
+        <h3>+{{ models|length - preview_models|length }} more models</h3>
+        <p class="model-desc">Browse the full catalog with search and pricing.</p>
+        <a class="btn btn-sm" href="/models">Browse all models →</a>
+      </article>
+    {% endif %}
+  </div>
+
+  <div class="card table-card model-table-view" id="landingModelTable" hidden>
     <div class="table-wrap">
       <table class="table">
         <thead>
@@ -87,141 +105,70 @@
             <th scope="col">Max Output</th>
             <th scope="col">Input / 1M</th>
             <th scope="col">Output / 1M</th>
-            <th scope="col">Cached Input / 1M</th>
-            <th scope="col">Features</th>
+            <th scope="col">Cached / 1M</th>
+            <th scope="col">Connect</th>
           </tr>
         </thead>
         <tbody>
-          {% for model in models %}
+          {% for model in preview_models %}
             {% set slug = model.get('slug') or model.get('id') %}
             {% set name = model.get('display_name') or model.get('name') or slug %}
             {% set pm = model.get('pricing_per_million') or {} %}
-            {% set prompt_price = pm.get('prompt') %}
-            {% set completion_price = pm.get('completion') %}
-            {% set cache_price = pm.get('input_cache_read') %}
-            {% set feats = model.get('supported_features') or [] %}
-            {% set params = model.get('supported_parameters') or [] %}
+            {% set logo = model.get('logo_slug') or 'default' %}
+            {% set logoSrc = model.get('logo_url') or ('/static/logos/' ~ logo ~ '.svg') %}
             <tr>
               <td>
-                <div class="model-slug"><code>{{ slug }}</code></div>
-                <div class="model-name">{{ name }}</div>
-                {% if model.get('description') %}
-                  <p class="model-desc">{{ model.get('description') }}</p>
-                {% endif %}
-              </td>
-              <td class="num">
-                {% if model.get('context_length') is not none %}{{ model.get('context_length') }}{% else %}—{% endif %}
-              </td>
-              <td class="num">
-                {% if model.get('max_output_tokens') is not none %}{{ model.get('max_output_tokens') }}{% else %}—{% endif %}
-              </td>
-              <td class="num">
-                {% if prompt_price is not none and prompt_price != '' %}${{ prompt_price }}{% else %}—{% endif %}
-              </td>
-              <td class="num">
-                {% if completion_price is not none and completion_price != '' %}${{ completion_price }}{% else %}—{% endif %}
-              </td>
-              <td class="num">
-                {% if cache_price is not none and cache_price != '' %}${{ cache_price }}{% else %}—{% endif %}
-              </td>
-              <td>
-                {% if feats %}
-                  <div class="badge-row">
-                    {% for feat in feats %}<span class="badge badge-feat">{{ feat }}</span>{% endfor %}
+                <div class="model-table-cell">
+                  <span class="model-logo model-logo-sm"><img src="{{ logoSrc }}" alt="{{ model.get('vendor') or 'Model' }} logo"></span>
+                  <div>
+                    <strong>{{ name }}</strong>
+                    <div class="stat-sub"><code>{{ slug }}</code></div>
                   </div>
-                {% endif %}
-                {% if params %}
-                  <div class="model-params">Params: {{ params|join(', ') }}</div>
-                {% endif %}
-                {% if not feats and not params %}<span class="muted">—</span>{% endif %}
+                </div>
+              </td>
+              <td class="num">{{ model.get('context_length')|short_tokens if model.get('context_length') is not none else '—' }}</td>
+              <td class="num">{{ model.get('max_output_tokens')|short_tokens if model.get('max_output_tokens') is not none else '—' }}</td>
+              <td class="num">${{ pm.get('prompt', '0') }}</td>
+              <td class="num">${{ pm.get('completion', '0') }}</td>
+              <td class="num">${{ pm.get('input_cache_read', '0') }}</td>
+              <td>
+                <div class="row-actions" style="margin-top:0">
+                  <button type="button" class="btn btn-sm btn-ghost" onclick="copyModelId('{{ slug }}')">Copy</button>
+                  <a class="btn btn-sm" href="/docs">Use</a>
+                </div>
               </td>
             </tr>
           {% else %}
-            <tr>
-              <td colspan="7" class="empty">
-                No public models are published yet. Check back soon, or sign in as staff to configure providers and models.
-              </td>
-            </tr>
+            <tr><td colspan="7" class="empty">No public models are published yet.</td></tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
   </div>
 </section>
-
-<section id="auth" class="section section-anchor" aria-labelledby="auth-heading">
-  <div class="section-head">
-    <div>
-      <h2 id="auth-heading">Get Started</h2>
-      <p class="section-sub">Sign in to manage API keys and balance, or create a new Ostium account.</p>
-    </div>
-  </div>
-
-  {% if current_user %}
-    <div class="card signed-in">
-      <div>
-        <h3>You're signed in</h3>
-        <p>Signed in as <strong>{{ current_user.email }}</strong> <span class="badge badge-role">{{ current_user.role }}</span></p>
-      </div>
-      <a class="btn btn-dark" href="/app">Open Dashboard</a>
-    </div>
-  {% else %}
-    <div class="auth-grid">
-      <div class="card auth-card">
-        <h3>Sign In</h3>
-        <p class="card-sub">Welcome back. Use the email and password for your Ostium account.</p>
-        <form onsubmit="return doAuth(event, '/auth/login')">
-          <div class="field">
-            <label for="loginEmail">Email</label>
-            <input id="loginEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
-          </div>
-          <div class="field">
-            <label for="loginPw">Password</label>
-            <input id="loginPw" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
-          </div>
-          <button class="btn btn-dark btn-block" type="submit">Sign In</button>
-        </form>
-      </div>
-
-      <div class="card auth-card" id="signup">
-        <h3>Create Account</h3>
-        <p class="card-sub">Start with a free account, then generate an API key from your dashboard.</p>
-        <form onsubmit="return doAuth(event, '/auth/signup')">
-          <div class="field">
-            <label for="signupEmail">Email</label>
-            <input id="signupEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
-          </div>
-          <div class="field">
-            <label for="signupPw">Password (min 8 characters)</label>
-            <input id="signupPw" name="password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minlength="8" required>
-          </div>
-          <button class="btn btn-block" type="submit">Create Account</button>
-        </form>
-      </div>
-    </div>
-  {% endif %}
-</section>
 {% endblock %}
 
 {% block scripts %}
 <script>
-async function doAuth(event, path) {
-  if (event) event.preventDefault();
-  const form = event && event.target ? event.target : null;
-  if (!form) return false;
-  const emailEl = form.querySelector('input[type="email"]');
-  const pwEl = form.querySelector('input[type="password"]');
-  const email = emailEl ? emailEl.value.trim() : '';
-  const password = pwEl ? pwEl.value : '';
-  if (!email || !password) {
-    alert('Email and password are required.');
-    return false;
-  }
-  const data = await apiPost(path, { email: email, password: password });
-  if (data) {
-    window.location.href = '/app';
-  }
-  return false;
+function setModelView(view) {
+  const mode = view === 'table' ? 'table' : 'grid';
+  const grid = document.getElementById('landingModelGrid');
+  const table = document.getElementById('landingModelTable');
+  if (grid) grid.hidden = mode === 'table';
+  if (table) table.hidden = mode === 'grid';
+  document.querySelectorAll('.seg-btn[data-model-view]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.modelView === mode);
+  });
+  try { localStorage.setItem('ostium-model-view', mode); } catch (e) { /* ignore */ }
 }
+async function copyModelId(slug) {
+  const ok = await copyText(slug);
+  if (ok) alert('Model ID copied: ' + slug);
+}
+document.addEventListener('DOMContentLoaded', function () {
+  let saved = 'grid';
+  try { saved = localStorage.getItem('ostium-model-view') || 'grid'; } catch (e) { /* ignore */ }
+  setModelView(saved === 'table' ? 'table' : 'grid');
+});
 </script>
 {% endblock %}

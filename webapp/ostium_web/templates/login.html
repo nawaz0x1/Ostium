@@ -1,0 +1,50 @@
+<!-- Dedicated sign-in page. -->
+{% extends "base.html" %}
+{% block title %}Sign In — {{ site_name or 'Ostium' }}{% endblock %}
+
+{% block content %}
+<div class="auth-page">
+  <div class="card auth-panel">
+    <div class="auth-head">
+      <h1>Welcome Back</h1>
+      <p class="card-sub">Sign in to manage your API keys, balance and usage.</p>
+    </div>
+    <form onsubmit="return doAuth(event, '/auth/login')" class="auth-form">
+      <div class="field">
+        <label for="loginEmail">Email</label>
+        <input id="loginEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      </div>
+      <div class="field">
+        <label for="loginPw">Password</label>
+        <input id="loginPw" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+      </div>
+      <p id="authError" class="alert alert-error" hidden></p>
+      <button class="btn btn-dark btn-block" type="submit">Sign In</button>
+    </form>
+    <p class="auth-switch">New to Ostium? <a href="/signup">Create an account</a></p>
+    {% if site_domain %}<p class="auth-meta">API host: <code>{{ gateway_base }}</code></p>{% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function doAuth(event, path) {
+  event.preventDefault();
+  const form = event.target;
+  const email = (form.querySelector('input[type="email"]').value || '').trim();
+  const password = form.querySelector('input[type="password"]').value || '';
+  const errBox = document.getElementById('authError');
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  if (!email || !password) { alert('Email and password are required.'); return false; }
+  const data = await apiPost(path, { email: email, password: password });
+  if (data && data.user) {
+    window.location.href = '/app';
+  } else if (errBox) {
+    errBox.hidden = false;
+    errBox.textContent = 'Sign in failed. Check your email and password.';
+  }
+  return false;
+}
+</script>
+{% endblock %}

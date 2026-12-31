@@ -1,0 +1,94 @@
+<!-- Public Models page: searchable priced catalog of accessible public/restricted models. -->
+{% extends "base.html" %}
+{% block title %}Models &amp; Pricing — {{ site_name or 'Ostium' }}{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Models</h1>
+    <p class="card-sub">Search available models and compare live selling prices per 1M tokens.</p>
+  </div>
+  <div class="row-actions">
+    {% if current_user %}
+      <a class="btn" href="/app">Dashboard</a>
+    {% else %}
+      <a class="btn" href="/signup">Get API Access</a>
+      <a class="btn btn-ghost" href="/login">Sign In</a>
+    {% endif %}
+    <a class="btn btn-ghost" href="/docs">Setup Docs</a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="api-host-banner">
+    <span>API host</span>
+    <code>{{ gateway_base }}</code>
+    <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy Host</button>
+    <a class="btn btn-sm btn-ghost" href="/docs">Setup Docs</a>
+  </div>
+</div>
+
+<div class="card model-search-card">
+  <div class="field">
+    <label for="modelSearch">Search models</label>
+    <input id="modelSearch" type="search" placeholder="Search by model name, slug or description…" oninput="filterModels()" autocomplete="off">
+  </div>
+  <div class="stat-sub" id="modelCount">Showing {{ models|length }} model{% if models|length != 1 %}s{% endif %}</div>
+</div>
+
+<div class="model-grid" id="modelGrid">
+  {% for model in models %}
+    {% set slug = model.get('slug') or model.get('id') %}
+    {% set name = model.get('display_name') or model.get('name') or slug %}
+    {% set pm = model.get('pricing_per_million') or {} %}
+    {% set logo = model.get('logo_slug') or 'default' %}
+    {% set logoSrc = model.get('logo_url') or ('/static/logos/' ~ logo ~ '.svg') %}
+    <article class="model-card model-card-searchable" data-search="{{ (slug ~ ' ' ~ name ~ ' ' ~ (model.get('description') or '') ~ ' ' ~ (model.get('vendor') or ''))|lower }}">
+      <div class="model-card-head">
+        <span class="model-logo"><img src="{{ logoSrc }}" alt="{{ model.get('vendor') or 'Model' }} logo"></span>
+        <div class="model-title">
+          <span class="model-vendor">{{ model.get('vendor') or 'Model' }}</span>
+          <h3>{{ name }}</h3>
+          {% if slug != name %}<code class="model-slug-code">{{ slug }}</code>{% endif %}
+        </div>
+      </div>
+      {% if model.get('description') %}<p class="model-desc">{{ model.get('description') }}</p>{% endif %}
+      <div class="price-grid">
+        <div><span>Input / 1M</span><strong>${{ pm.get('prompt', '0') }}</strong></div>
+        <div><span>Output / 1M</span><strong>${{ pm.get('completion', '0') }}</strong></div>
+        <div><span>Cached / 1M</span><strong>${{ pm.get('input_cache_read', '0') }}</strong></div>
+      </div>
+      <div class="model-meta">
+        {% if model.get('context_length') is not none %}<span>Context: {{ model.get('context_length')|short_tokens }} tokens</span>{% endif %}
+        {% if model.get('max_output_tokens') is not none %}<span>Max output: {{ model.get('max_output_tokens')|short_tokens }} tokens</span>{% endif %}
+      </div>
+      <div class="model-card-actions">
+        <button type="button" class="btn btn-sm btn-ghost" onclick="copyText('{{ slug }}').then(function(ok){ if(ok) alert('Model ID copied: {{ slug }}'); })">Copy model ID</button>
+        <a class="btn btn-sm" href="/docs">Use model →</a>
+      </div>
+    </article>
+  {% else %}
+    <div class="card empty">No public models are published yet. Check back soon.</div>
+  {% endfor %}
+</div>
+<div class="card empty" id="modelNoResults" hidden>No models match your search.</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function filterModels() {
+  const q = (document.getElementById('modelSearch').value || '').trim().toLowerCase();
+  const cards = Array.from(document.querySelectorAll('.model-card-searchable'));
+  let shown = 0;
+  cards.forEach((card) => {
+    const match = !q || (card.dataset.search || '').includes(q);
+    card.hidden = !match;
+    if (match) shown += 1;
+  });
+  const count = document.getElementById('modelCount');
+  if (count) count.textContent = 'Showing ' + shown + ' model' + (shown === 1 ? '' : 's');
+  const none = document.getElementById('modelNoResults');
+  if (none) none.hidden = shown !== 0 || cards.length === 0;
+}
+</script>
+{% endblock %}

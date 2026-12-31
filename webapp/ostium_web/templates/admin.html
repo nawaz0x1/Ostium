@@ -1,6 +1,6 @@
 <!-- Admin control room: tabbed panels (Overview/Providers/Upstream Models/Public Models/Users/API Keys/Settings/Import-Export/Audit) + shared form/secret modal dialogs. -->
 {% extends "layout_app.html" %}
-{% block title %}Admin Console — Ostium{% endblock %}
+{% block title %}Admin Console — {{ site_name or 'Ostium' }}{% endblock %}
 
 {% block sidebar_nav %}
   <div class="sidebar-section">Admin overview</div>
@@ -227,7 +227,16 @@
           {% for m in models %}
             <tr>
               <td class="num">{{ m.id }}</td>
-              <td><strong>{{ m.display_name }}</strong><div class="stat-sub"><code>{{ m.slug }}</code>{% if m.description %} · {{ m.description }}{% endif %}</div></td>
+              <td>
+                <div class="model-table-cell">
+                  <span class="model-logo model-logo-sm" title="{{ m.effective_vendor }} logo"><img src="{{ m.effective_logo_url }}" alt=""></span>
+                  <div>
+                    <strong>{{ m.display_name }}</strong>
+                    <div class="stat-sub"><span class="badge badge-manual">{{ m.effective_vendor }}</span> <code>{{ m.slug }}</code>{% if m.has_custom_logo %} <span class="badge badge-info">Custom icon</span>{% endif %}</div>
+                    {% if m.description %}<div class="stat-sub">{{ m.description }}</div>{% endif %}
+                  </div>
+                </div>
+              </td>
               <td>
                 <div class="badge-stack">
                   {% if m.auto_markup_enabled %}
@@ -532,6 +541,119 @@
           <div class="field"><label for="setDefaultConcurrency">Default max concurrent</label><input id="setDefaultConcurrency" type="number" min="0" value="{{ settings.default_max_concurrent or '0' }}" {% if not is_admin %}disabled{% endif %}><div class="stat-sub">0 = unlimited.</div></div>
         </div>
         <p class="hint">Need stricter limits for a specific key? Use <strong>API Keys → Edit Limits</strong> to set RPM, TPM, concurrency, spend cap, expiry or model allowlist per key.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Branding, Logo &amp; Color Theme</h2><p class="card-sub">Site name, logo mark/image, default theme and accent color across landing, auth pages, dashboard, docs and admin.</p></div>
+        </div>
+        <div class="settings-grid">
+          <div class="field">
+            <label for="setSiteName">Site name</label>
+            <input id="setSiteName" type="text" value="{{ settings.site_name or 'Ostium' }}" placeholder="Ostium" maxlength="60" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Shown in the top bar, footer and page titles.</div>
+          </div>
+          <div class="field">
+            <label for="setLogoText">Logo mark (1–4 chars)</label>
+            <input id="setLogoText" type="text" value="{{ settings.site_logo_text or 'O' }}" placeholder="O" maxlength="4" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Fallback mark in the square when no logo image is set.</div>
+          </div>
+          <div class="field">
+            <label for="setDefaultTheme">Default color theme</label>
+            <select id="setDefaultTheme" {% if not is_admin %}disabled{% endif %}>
+              <option value="dark" {% if settings.site_default_theme != 'light' %}selected{% endif %}>Dark (charcoal + accent)</option>
+              <option value="light" {% if settings.site_default_theme == 'light' %}selected{% endif %}>Light / white mode (cream paper)</option>
+            </select>
+            <div class="stat-sub">Visitors can still override per browser with the header toggle.</div>
+          </div>
+          <div class="field">
+            <label for="setAccentColor">Accent color (hex)</label>
+            <input id="setAccentColor" type="text" value="{{ settings.accent_color or '#f5a623' }}" placeholder="#f5a623" maxlength="7" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Used for links, highlights, chart bars, active states and button border/text. Example: <code>#f5a623</code>.</div>
+          </div>
+          <div class="field wide">
+            <label for="setLogoUrl">Logo image URL or data URL (optional)</label>
+            <input id="setLogoUrl" type="text" value="{{ settings.site_logo_url or '' }}" placeholder="https://cdn.example.com/logo.png or data:image/png;base64,..." {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">When set, replaces the square logo mark in the header. Allowed: <code>https://</code>, <code>http://</code>, <code>/path</code>, or <code>data:image/…;base64,</code>.</div>
+          </div>
+        </div>
+        <div class="brand-preview">
+          <span class="brand-preview-label">Preview</span>
+          <span class="brand-preview-chip">
+            {% if settings.site_logo_url %}<img class="brand-logo" src="{{ settings.site_logo_url }}" alt="Logo preview">{% else %}<span class="brand-mark" aria-hidden="true">{{ settings.site_logo_text or 'O' }}</span>{% endif %}
+            <strong>{{ settings.site_name or 'Ostium' }}</strong>
+          </span>
+          <span class="accent-swatch" style="background: {{ settings.accent_color or '#f5a623' }}"></span>
+          <code>{{ settings.accent_color or '#f5a623' }}</code>
+          <span class="badge badge-manual">{{ settings.site_default_theme or 'dark' }} default</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Contact Page</h2><p class="card-sub">All information shown on the public <code>/contact</code> page. Leave a channel blank to hide its card.</p></div>
+        </div>
+        <div class="settings-grid">
+          <label class="toggle-card" for="setContactEnabled">
+            <input id="setContactEnabled" type="checkbox" {% if settings.contact_enabled == 'true' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}>
+            <span><strong>Contact page enabled</strong><small>When off, /contact shows a disabled notice.</small></span>
+          </label>
+          <div class="field">
+            <label for="setContactTitle">Page title</label>
+            <input id="setContactTitle" type="text" value="{{ settings.contact_title or 'Contact Us' }}" maxlength="80" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactEmail">Support email</label>
+            <input id="setContactEmail" type="email" value="{{ settings.contact_email or '' }}" placeholder="support@example.com" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactResponse">Response-time note</label>
+            <input id="setContactResponse" type="text" value="{{ settings.contact_response_time or '' }}" placeholder="We usually reply within 1 business day." maxlength="160" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactSupportUrl">Help center / support URL</label>
+            <input id="setContactSupportUrl" type="text" value="{{ settings.contact_support_url or '' }}" placeholder="https://docs.example.com" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactDiscordUrl">Discord invite URL</label>
+            <input id="setContactDiscordUrl" type="text" value="{{ settings.contact_discord_url or '' }}" placeholder="https://discord.gg/..." {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactXUrl">X / Twitter URL</label>
+            <input id="setContactXUrl" type="text" value="{{ settings.contact_x_url or '' }}" placeholder="https://x.com/yourhandle" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setContactGithubUrl">GitHub URL</label>
+            <input id="setContactGithubUrl" type="text" value="{{ settings.contact_github_url or '' }}" placeholder="https://github.com/org/repo" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field wide">
+            <label for="setContactDescription">Intro text</label>
+            <textarea id="setContactDescription" rows="3" placeholder="How can we help?" {% if not is_admin %}disabled{% endif %}>{{ settings.contact_description or '' }}</textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Domain, API Host &amp; Public URLs</h2><p class="card-sub">Used in setup docs/snippets, the API host shown after key creation, and crypto webhook callbacks. Leave a URL blank to derive it from the request host.</p></div>
+        </div>
+        <div class="settings-grid">
+          <div class="field">
+            <label for="setSiteDomain">Site domain or IP</label>
+            <input id="setSiteDomain" type="text" value="{{ settings.site_domain or '' }}" placeholder="ostium.example.com or 203.0.113.10" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Your main domain/address (no protocol needed). Used to derive an API host when public gateway URL is blank.</div>
+          </div>
+          <div class="field">
+            <label for="setPublicWebUrl">Public web URL</label>
+            <input id="setPublicWebUrl" type="text" value="{{ settings.public_web_url or '' }}" placeholder="https://app.example.com" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Canonical web/control-plane URL used for links and fallback crypto callbacks.</div>
+          </div>
+          <div class="field">
+            <label for="setPublicGatewayUrl">Public gateway URL / API host</label>
+            <input id="setPublicGatewayUrl" type="text" value="{{ settings.public_gateway_url or '' }}" placeholder="https://api.example.com" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Exact API host shown in docs and after creating a key (e.g. <code>https://api.example.com</code> or <code>http://203.0.113.10:3000</code>).</div>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -1128,6 +1250,8 @@ function openAddModelModal() {
       { name: 'fixed_output_per_million', label: 'Fixed output add-on ($/1M)', value: s.default_fixed_output_per_million || '0' },
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached add-on ($/1M)', value: s.default_fixed_cached_input_per_million || '0' },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+      { name: 'vendor_name', label: 'Vendor / display label (optional)', placeholder: 'e.g. DeepSeek, OpenAI, Qwen' },
+      { name: 'logo_url', label: 'Model icon / logo URL (optional)', wide: true, placeholder: 'https://…/logo.png, /static/logos/…, or data:image/png;base64,…', hint: 'Leave blank to use the automatic vendor icon. Accepts https://, http://, /path, or a base64 data:image URL.' },
       { name: 'visibility', label: 'Model access', type: 'select', value: 'public', options: [{ value: 'public', label: 'Public — all users' }, { value: 'restricted', label: 'Restricted — selected users only' }] },
       { name: 'allowed_user_ids', label: 'Allowed users (for restricted models)', type: 'multi_select', wide: true, value: [], options: (ADMIN.users || []).map((u) => ({ value: u.id, label: '#' + u.id + ' — ' + u.email })), hint: 'Staff can always access restricted models for testing. Hidden models are excluded from /v1/models for everyone else.' },
       { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: true },
@@ -1157,6 +1281,8 @@ function editModel(id) {
       { name: 'fixed_cached_input_per_million', label: 'Fixed cached override ($/1M, blank = global)', value: fixed.cached_input_nano !== null && fixed.cached_input_nano !== undefined ? fmtRate(fixed.cached_input_nano) : '' },
       { name: 'fixed_cache_write_per_million', label: 'Fixed cache-write override ($/1M, blank = global)', value: fixed.cache_write_nano !== null && fixed.cache_write_nano !== undefined ? fmtRate(fixed.cache_write_nano) : '' },
       { name: 'auto_price_basis', label: 'Multi-target basis', type: 'select', value: m.auto_price_basis || 'max', options: [{ value: 'max', label: 'Max target cost (safe)' }, { value: 'weighted', label: 'Weighted average cost' }] },
+      { name: 'vendor_name', label: 'Vendor / display label', value: m.vendor_name || '', placeholder: 'Leave blank for automatic vendor detection' },
+      { name: 'logo_url', label: 'Model icon / logo URL', wide: true, value: m.logo_url || '', placeholder: 'https://…/logo.png, /static/logos/…, or data:image/png;base64,…', hint: 'Shown on the homepage model grid/table, /models and this admin table. Leave blank to use the automatic local vendor icon.' },
       { name: 'visibility', label: 'Model access', type: 'select', value: m.visibility || 'public', options: [{ value: 'public', label: 'Public — all users' }, { value: 'restricted', label: 'Restricted — selected users only' }] },
       { name: 'allowed_user_ids', label: 'Allowed users (restricted models)', type: 'multi_select', wide: true, value: (m.allowed_user_ids || []).map(String), options: (ADMIN.users || []).map((u) => ({ value: u.id, label: '#' + u.id + ' — ' + u.email })), hint: 'Staff can always access restricted models. Users selected here also see them in /v1/models and can call them with any of their API keys (unless the key itself has a model allowlist).' },
       { name: 'enabled', label: 'Published on /v1/models', type: 'checkbox', value: m.enabled },
@@ -1461,6 +1587,23 @@ async function saveAllSettings() {
     default_rpm_limit: parseInt(document.getElementById('setDefaultRpm').value || '0', 10),
     default_tpm_limit: parseInt(document.getElementById('setDefaultTpm').value || '0', 10),
     default_max_concurrent: parseInt(document.getElementById('setDefaultConcurrency').value || '0', 10),
+    site_domain: (document.getElementById('setSiteDomain').value || '').trim(),
+    public_web_url: (document.getElementById('setPublicWebUrl').value || '').trim(),
+    public_gateway_url: (document.getElementById('setPublicGatewayUrl').value || '').trim(),
+    site_name: (document.getElementById('setSiteName').value || '').trim(),
+    site_logo_url: (document.getElementById('setLogoUrl').value || '').trim(),
+    site_logo_text: (document.getElementById('setLogoText').value || '').trim(),
+    site_default_theme: document.getElementById('setDefaultTheme').value,
+    accent_color: (document.getElementById('setAccentColor').value || '').trim(),
+    contact_enabled: document.getElementById('setContactEnabled').checked,
+    contact_title: (document.getElementById('setContactTitle').value || '').trim(),
+    contact_description: (document.getElementById('setContactDescription').value || '').trim(),
+    contact_email: (document.getElementById('setContactEmail').value || '').trim(),
+    contact_response_time: (document.getElementById('setContactResponse').value || '').trim(),
+    contact_support_url: (document.getElementById('setContactSupportUrl').value || '').trim(),
+    contact_discord_url: (document.getElementById('setContactDiscordUrl').value || '').trim(),
+    contact_x_url: (document.getElementById('setContactXUrl').value || '').trim(),
+    contact_github_url: (document.getElementById('setContactGithubUrl').value || '').trim(),
   };
   try { await apiCall('/admin/api/settings', payload, 'POST'); window.location.reload(); }
   catch (err) { alert(err.message); }

@@ -106,11 +106,14 @@ The webapp exposes a public/authenticated `/docs` page (alias `/connect`) with c
 ## 3. Control-Plane Webapp (`ostium-web`)
 
 ### Pages
-- `GET /` — public landing + priced catalog + sign in/sign up forms (restricted models shown only to signed-in allowlisted users).
-- `GET /app` — user dashboard (redirects `/` if unauthenticated): balance/reserved/spend/tokens, interactive spend/token usage bar charts with ranges (today, yesterday, week, month, year, last 6 months), API keys (create with optional RPM/TPM/concurrency/spend cap/model allowlist, copy, pause/resume, delete, legacy link/replace), recent usage.
+- `GET /` — concise public landing hero (macOS-style curl terminal), highlights and model preview (restricted models shown only to signed-in allowlisted users).
+- `GET /models` — searchable public/accessible model catalog with custom/vendor logos, live per-1M pricing and API host banner.
+- `GET /contact` — admin-configurable contact/support page (email, help center, Discord, X, GitHub, response-time note).
+- `GET /login` — dedicated sign-in page; `GET /signup` — dedicated account creation page (redirect to `/app` when already signed in).
+- `GET /app` — user dashboard (redirects `/` if unauthenticated): sidebar workspace, balance/reserved/spend/tokens, interactive spend/token usage bar charts with ranges (today, yesterday, week, month, year, last 6 months), API keys (simple create + collapsible Advanced limits/allowlist; after creation shows API host + ready-to-copy curl/Claude Code/Codex/OpenCode setup), recent usage.
 - `GET /billing` — user billing page: prepaid balance, crypto top-up invoice creation, invoices/receipts, manual tx-hash submission and wallet transactions.
 - `GET /account` — user profile/security page: account details, active sessions, change password form (revokes other sessions) and sign-out-other-devices.
-- `GET /docs` (alias `GET /connect`) — API setup guide with copyable curl/SDK/Claude Code/Codex/OpenCode snippets and model pricing table.
+- `GET /docs` (alias `GET /connect`) — modern dynamic single-page setup guide: 15 harness buttons (Claude Code, Codex, OpenCode, Cursor, Cline, Aider, Kilo Code, Roo Code, Continue, Zed, Crush, OpenAI/Anthropic Python SDKs, TypeScript/Node.js, cURL) switch the config panel instantly; API-key field (paste or **Create a new key for X**) and model picker update the snippet live; per-harness docs link, API host, error notes and model pricing table.
 - `GET /admin` — staff control room (redirects `/` if not staff): all sections from [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md), including Payments and global rate limits.
 - `GET /health` — `{"status":"ok","service":"ostium-web","version":"0.2.0-alpha.0"}`.
 - `GET /auth/verify?token=...` — consume email verification token (dev log creates token; SMTP delivery is M3); redirects `/app`.
@@ -188,7 +191,7 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `PUT /admin/api/keys/{id}` | update `{name?, enabled?, expires_at?, rpm_limit?, tpm_limit?, max_concurrent?, spend_limit_usd?, allowed_models?}` |
 | `DELETE /admin/api/keys/{id}` | revoke key |
 | `GET /admin/api/settings` | all settings + derived `default_markup_percent` and `default_fixed_*_per_million` |
-| `POST /admin/api/settings` **(admin)** | update settings incl. `auto_price_sync_enabled`, `auto_price_sync_mode` (`interval`/`daily`), `auto_price_sync_time` (`HH:MM` UTC), `auto_price_sync_interval_sec`, `percentage_markup_enabled`, `fixed_markup_enabled`, defaults, **`rate_limits_enabled`, `default_rpm_limit`, `default_tpm_limit`, `default_max_concurrent`**, affinity, shadow billing, signup, min floor, trial credit; markup changes trigger reprice |
+| `POST /admin/api/settings` **(admin)** | update settings incl. `auto_price_sync_enabled`, `auto_price_sync_mode` (`interval`/`daily`), `auto_price_sync_time` (`HH:MM` UTC), `auto_price_sync_interval_sec`, `percentage_markup_enabled`, `fixed_markup_enabled`, defaults, **`rate_limits_enabled`, `default_rpm_limit`, `default_tpm_limit`, `default_max_concurrent`**, **`site_name`, `site_logo_url`, `site_logo_text`, `site_default_theme`, `accent_color`, `site_domain`, `public_web_url`, `public_gateway_url`, `contact_enabled`, `contact_title`, `contact_description`, `contact_email`, `contact_response_time`, `contact_support_url`, `contact_discord_url`, `contact_x_url`, `contact_github_url`**, affinity, shadow billing, signup, min floor, trial credit; markup changes trigger reprice |
 | `GET /admin/api/crypto/settings` | crypto payment config (secrets masked as `has_api_key`/`has_webhook_secret`; encrypted blobs never returned) |
 | `POST /admin/api/crypto/settings` **(admin)** | update crypto config `{enabled?, provider?: manual\|nowpayments, payout_address?, accepted_currencies?, api_base_url?, public_base_url?, min_topup_usd?, max_topup_usd?, invoice_ttl_min?, api_key?, webhook_secret?, clear_api_key?, clear_webhook_secret?}`; secrets encrypted with `OSTIUM_ENCRYPTION_KEY` |
 | `GET /admin/api/crypto/invoices` | all crypto invoices with user email + payment details |

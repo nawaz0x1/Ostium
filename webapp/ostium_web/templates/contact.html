@@ -1,0 +1,89 @@
+<!-- Contact page: admin-configurable support channels, intro text and response-time note. -->
+{% extends "base.html" %}
+{% block title %}{{ contact.title }} — {{ site_name or 'Ostium' }}{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ contact.title }}</h1>
+    <p class="card-sub">{{ contact.description }}</p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/docs">Setup Docs</a>
+    {% if current_user %}
+      <a class="btn" href="/app">Dashboard</a>
+    {% else %}
+      <a class="btn" href="/login">Sign In</a>
+    {% endif %}
+  </div>
+</div>
+
+{% if not contact.enabled %}
+  <div class="card"><div class="notice">The contact page is currently disabled by the administrator.</div></div>
+{% else %}
+  <div class="contact-grid">
+    {% if contact.email %}
+      <article class="contact-card">
+        <span class="contact-icon" style="background:#f5a623;color:#1a1305">@</span>
+        <div>
+          <h3>Email Support</h3>
+          <p class="card-sub">Best for account, billing and API access questions.</p>
+          <a class="btn btn-sm" href="mailto:{{ contact.email }}">{{ contact.email }}</a>
+        </div>
+      </article>
+    {% endif %}
+    {% if contact.support_url %}
+      <article class="contact-card">
+        <span class="contact-icon" style="background:#2563eb">?</span>
+        <div>
+          <h3>Help Center</h3>
+          <p class="card-sub">Guides, setup docs and troubleshooting.</p>
+          <a class="btn btn-sm" href="{{ contact.support_url }}" target="_blank" rel="noopener">Open Support ↗</a>
+        </div>
+      </article>
+    {% endif %}
+    {% if contact.discord_url %}
+      <article class="contact-card">
+        <span class="contact-icon" style="background:#5865f2">D</span>
+        <div>
+          <h3>Discord Community</h3>
+          <p class="card-sub">Chat with the team and other developers.</p>
+          <a class="btn btn-sm" href="{{ contact.discord_url }}" target="_blank" rel="noopener">Join Discord ↗</a>
+        </div>
+      </article>
+    {% endif %}
+    {% if contact.x_url %}
+      <article class="contact-card">
+        <span class="contact-icon" style="background:#111;color:#fff">X</span>
+        <div>
+          <h3>X / Twitter</h3>
+          <p class="card-sub">Announcements, status updates and release notes.</p>
+          <a class="btn btn-sm" href="{{ contact.x_url }}" target="_blank" rel="noopener">Follow on X ↗</a>
+        </div>
+      </article>
+    {% endif %}
+    {% if contact.github_url %}
+      <article class="contact-card">
+        <span class="contact-icon" style="background:#24292f">GH</span>
+        <div>
+          <h3>GitHub</h3>
+          <p class="card-sub">Issues, source code and release downloads.</p>
+          <a class="btn btn-sm" href="{{ contact.github_url }}" target="_blank" rel="noopener">Open GitHub ↗</a>
+        </div>
+      </article>
+    {% endif %}
+  </div>
+
+  {% if not (contact.email or contact.support_url or contact.discord_url or contact.x_url or contact.github_url) %}
+    <div class="card"><div class="notice">No contact channels are configured yet. An administrator can add them in <strong>Admin → Settings → Contact Page</strong>.</div></div>
+  {% endif %}
+
+  {% if contact.response_time %}
+    <div class="card contact-foot">
+      <span class="badge badge-ok">Support</span>
+      <p class="card-sub">{{ contact.response_time }}</p>
+      <p class="hint">Include your account email and request ID (if any) when contacting support — never send your full API key.</p>
+    </div>
+  {% endif %}
+{% endif %}
+{% endblock %}

@@ -1,19 +1,37 @@
-<!-- Shared layout: nav (Catalog/Dashboard/Docs/Admin), auth state, flash/error area, footer, assets. -->
+<!-- Shared layout: branded topbar, nav, auth state, flash/error area, footer, assets. -->
+{% set brand_name = site_name or 'Ostium' %}
+{% set logo_url = site_logo_url or '' %}
+{% set logo_text = site_logo_text or brand_name[:1]|upper %}
+{% set configured_theme = 'light' if site_default_theme == 'light' else 'dark' %}
+{% set accent = accent_color or '#f5a623' %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="{{ configured_theme }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>{% block title %}{{ page_title or 'Ostium — LLM API Gateway' }}{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <meta name="color-scheme" content="{{ configured_theme }}">
+  <title>{% block title %}{{ page_title or (brand_name ~ ' — LLM API Gateway') }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css?v=9">
+  <style>
+    :root, html[data-theme="light"] {
+      --accent: {{ accent }};
+      --accent-deep: color-mix(in srgb, {{ accent }}, #000 22%);
+      --accent-hover: color-mix(in srgb, {{ accent }}, #fff 28%);
+      --accent-soft: color-mix(in srgb, {{ accent }} 18%, transparent);
+      --btn-ink: color-mix(in srgb, {{ accent }}, #fff 38%);
+      --btn-border: color-mix(in srgb, {{ accent }}, #000 28%);
+    }
+  </style>
   <script>
-    /* Apply the saved theme before first paint (default: dark). */
+    /* Apply saved user preference, otherwise the admin-configured default theme. */
     (function () {
       try {
         var saved = localStorage.getItem('ostium-theme');
-        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
-      } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+        var fallback = {{ configured_theme|tojson }};
+        document.documentElement.dataset.theme = (saved === 'light' || saved === 'dark') ? saved : fallback;
+      } catch (e) {
+        document.documentElement.dataset.theme = {{ configured_theme|tojson }};
+      }
     })();
   </script>
 </head>
@@ -22,22 +40,23 @@
 
   <header class="topbar">
     <div class="wrap topbar-inner">
-      <a class="brand" href="/" aria-label="Ostium home">
-        <span class="brand-mark" aria-hidden="true">O</span>
-        <span class="brand-text">Ostium</span>
+      <a class="brand" href="/" aria-label="{{ brand_name }} home">
+        {% if logo_url %}<img class="brand-logo" src="{{ logo_url }}" alt="{{ brand_name }} logo">{% else %}<span class="brand-mark" aria-hidden="true">{{ logo_text }}</span>{% endif %}
+        <span class="brand-text">{{ brand_name }}</span>
       </a>
 
       {% block nav_links %}
       <nav class="nav-links" aria-label="Primary">
-        <a class="nav-link" href="/">Catalog</a>
+        <a class="nav-link" href="/models">Models</a>
+        <a class="nav-link" href="/docs">Docs</a>
+        <a class="nav-link" href="/contact">Contact</a>
         {% if current_user %}
           <a class="nav-link" href="/app">Dashboard</a>
           <a class="nav-link" href="/billing">Billing</a>
           <a class="nav-link" href="/account">Account</a>
-        {% endif %}
-        <a class="nav-link" href="/docs">Docs</a>
-        {% if current_user and current_user.role in ['admin', 'maintainer'] %}
-          <a class="nav-link" href="/admin">Admin</a>
+          {% if current_user.role in ['admin', 'maintainer'] %}
+            <a class="nav-link" href="/admin">Admin</a>
+          {% endif %}
         {% endif %}
       </nav>
       {% endblock %}
@@ -51,8 +70,8 @@
           </span>
           <button class="btn btn-sm btn-dark" type="button" onclick="logout()">Sign Out</button>
         {% else %}
-          <a class="btn btn-sm btn-ghost" href="/#auth">Sign In</a>
-          <a class="btn btn-sm" href="/#signup">Sign Up</a>
+          <a class="btn btn-sm btn-ghost" href="/login">Sign In</a>
+          <a class="btn btn-sm" href="/signup">Sign Up</a>
         {% endif %}
       </div>
     </div>
@@ -74,18 +93,19 @@
 
   <footer class="footer">
     <div class="wrap footer-inner">
-      <span><strong>OSTIUM</strong> · OpenAI-compatible LLM gateway · exact nano-USD billing</span>
+      <span><strong>{{ brand_name|upper }}</strong> · OpenAI-compatible LLM gateway · exact nano-USD billing</span>
       <span class="footer-links">
-        <a href="/">Catalog</a>
+        <a href="/models">Models</a>
         <a href="/app">Dashboard</a>
         <a href="/billing">Billing</a>
         <a href="/account">Account</a>
         <a href="/docs">Docs</a>
+        <a href="/contact">Contact</a>
       </span>
     </div>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=9"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

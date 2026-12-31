@@ -1,230 +1,124 @@
-<!-- /docs Connect page: base URLs, curl/OpenAI/Anthropic/Claude Code/Codex/OpenCode snippets with copy buttons and model picker. -->
+<!-- Dynamic single-page setup: harness selector updates the config snippet, model and key live. -->
 {% extends "base.html" %}
-{% block title %}Docs &amp; Client Setup — Ostium{% endblock %}
+{% block title %}Setup &amp; Connect — {{ site_name or 'Ostium' }}{% endblock %}
+
 {% block content %}
 <div class="page-head">
   <div>
-    <h1>Connect &amp; Setup Guide</h1>
-    <p class="card-sub">
-      Use Ostium with any OpenAI-compatible client or Anthropic Messages client (Claude Code,
-      OpenCode, Codex, OpenAI/Anthropic SDKs, curl). Same API key, same models, your live prices.
-    </p>
+    <h1>Setup &amp; Connect</h1>
+    <p class="card-sub">Pick your harness, paste or create an API key, choose a model — the copy-ready config updates instantly.</p>
   </div>
   <div class="row-actions">
     {% if current_user %}
-      <a class="btn" href="/app">Get an API Key</a>
+      <a class="btn btn-ghost" href="/app#api-keys">API Keys</a>
     {% else %}
-      <a class="btn" href="/#auth">Sign In / Create Account</a>
+      <a class="btn" href="/login">Sign In</a>
+      <a class="btn btn-ghost" href="/signup">Create Account</a>
     {% endif %}
-    <a class="btn btn-ghost" href="/">View Models &amp; Prices</a>
+    <a class="btn btn-ghost" href="/models">Models &amp; Prices</a>
   </div>
 </div>
 
-<div class="card">
+<div class="setup-shell" data-logged-in="{{ 'true' if current_user else 'false' }}">
+  <div class="setup-shell-head">
+    <div>
+      <h2>Set it up by hand</h2>
+      <p class="card-sub">Pick a harness below. Each button switches the config and instructions immediately.</p>
+    </div>
+    <div class="api-host-pill">
+      <span>API host</span>
+      <code>{{ gateway_base }}</code>
+      <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy host</button>
+    </div>
+  </div>
+
+  <div class="harness-grid" id="harnessGrid" role="tablist" aria-label="Choose your harness">
+    <button type="button" class="harness-btn" data-harness="claude-code"><span class="harness-icon" style="background:#d97757">✳</span>Claude Code</button>
+    <button type="button" class="harness-btn" data-harness="codex"><span class="harness-icon" style="background:#10a37f">&gt;_</span>Codex CLI</button>
+    <button type="button" class="harness-btn active" data-harness="opencode"><span class="harness-icon" style="background:#2563eb">&lt;&gt;</span>OpenCode</button>
+    <button type="button" class="harness-btn" data-harness="cursor"><span class="harness-icon" style="background:#334155">▰</span>Cursor</button>
+    <button type="button" class="harness-btn" data-harness="cline"><span class="harness-icon" style="background:#0ea5e9">C</span>Cline</button>
+    <button type="button" class="harness-btn" data-harness="aider"><span class="harness-icon" style="background:#7c3aed">A</span>Aider</button>
+    <button type="button" class="harness-btn" data-harness="kilocode"><span class="harness-icon" style="background:#4f46e5">K</span>Kilo Code</button>
+    <button type="button" class="harness-btn" data-harness="roo-code"><span class="harness-icon" style="background:#f97316">R</span>Roo Code</button>
+    <button type="button" class="harness-btn" data-harness="continue"><span class="harness-icon" style="background:#0d9488">→</span>Continue</button>
+    <button type="button" class="harness-btn" data-harness="zed"><span class="harness-icon" style="background:#475569">Z</span>Zed</button>
+    <button type="button" class="harness-btn" data-harness="crush"><span class="harness-icon" style="background:#ec4899">✦</span>Crush</button>
+    <button type="button" class="harness-btn" data-harness="openai-sdk"><span class="harness-icon" style="background:#10a37f">Py</span>OpenAI Python SDK</button>
+    <button type="button" class="harness-btn" data-harness="anthropic-sdk"><span class="harness-icon" style="background:#d97757">An</span>Anthropic Python SDK</button>
+    <button type="button" class="harness-btn" data-harness="node"><span class="harness-icon" style="background:#22c55e">JS</span>TypeScript / Node.js</button>
+    <button type="button" class="harness-btn" data-harness="curl"><span class="harness-icon" style="background:#f5a623;color:#1a1305">$_</span>cURL</button>
+  </div>
+
+  <div class="setup-fields">
+    <div class="field">
+      <label for="apiKeyInput">Your API key</label>
+      <input id="apiKeyInput" type="text" autocomplete="off" spellcheck="false" placeholder="Paste a key, or create one →" oninput="onSetupInput()">
+      <div class="stat-sub">Only used locally in this browser to fill the snippets below; never sent to the server.</div>
+    </div>
+    <div class="field">
+      <label for="modelSelect">Model</label>
+      <select id="modelSelect" onchange="onSetupInput()">
+        {% for m in models %}
+          <option value="{{ m.slug }}" data-price="in ${{ m.pricing_per_million.prompt }} · out ${{ m.pricing_per_million.completion }} · cached ${{ m.pricing_per_million.input_cache_read }} / 1M">{{ m.slug }} — {{ m.display_name }}</option>
+        {% else %}
+          <option value="your-model-slug" data-price="Add a public model in Admin first">your-model-slug (add a public model first)</option>
+        {% endfor %}
+      </select>
+      <div id="modelPriceHint" class="stat-sub"></div>
+    </div>
+  </div>
+
+  <div class="setup-actions">
+    <button class="btn" type="button" id="createKeyBtn" onclick="createHarnessKey()">Create a new key for <span id="createKeyHarness">OpenCode</span></button>
+    <span class="hint" id="keyCreateNote">Existing keys can be copied from your Dashboard; paste one above or create a new one. A newly created key is filled into the field automatically.</span>
+  </div>
+
+  <div id="harnessPanel" class="harness-panel" aria-live="polite"></div>
+  <div class="harness-panel-foot">
+    <a id="harnessDocsLink" class="harness-docs-link" href="#" target="_blank" rel="noopener">Documentation ↗</a>
+    <span class="stat-sub">Need another client? It works with any OpenAI-compatible or Anthropic Messages SDK.</span>
+  </div>
+</div>
+
+<div class="card setup-info-card">
   <div class="card-head">
-    <div><h2>1. Base URLs &amp; Authentication</h2><p class="card-sub">Use the same <code>sk-ost-…</code> key for both API formats.</p></div>
+    <div>
+      <h2>API Host &amp; Authentication</h2>
+      <p class="card-sub">Use the same <code>sk-ost-…</code> key for both API formats at <code>{{ gateway_base }}</code>.</p>
+    </div>
   </div>
   <div class="table-wrap">
     <table class="table">
-      <thead><tr><th>API style</th><th>Base URL</th><th>Auth header</th><th>Primary endpoints</th></tr></thead>
+      <thead><tr><th>Client type</th><th>Base URL</th><th>Auth header</th><th>Endpoints</th></tr></thead>
       <tbody>
         <tr>
           <td><strong>OpenAI-compatible</strong></td>
           <td><code>{{ gateway_base }}/v1</code></td>
           <td><code>Authorization: Bearer sk-ost-...</code></td>
-          <td><code>POST /chat/completions</code>, <code>GET /models</code></td>
+          <td><code>POST /v1/chat/completions</code>, <code>GET /v1/models</code></td>
         </tr>
         <tr>
           <td><strong>Anthropic Messages</strong></td>
-          <td><code>{{ gateway_base }}</code> <span class="stat-sub">(no <code>/v1</code> for Anthropic SDK base_url)</span></td>
+          <td><code>{{ gateway_base }}</code> <span class="stat-sub">(no <code>/v1</code>)</span></td>
           <td><code>x-api-key: sk-ost-...</code> or <code>Authorization: Bearer</code></td>
           <td><code>POST /v1/messages</code>, <code>POST /v1/messages/count_tokens</code></td>
         </tr>
       </tbody>
     </table>
   </div>
-  <div class="notice">
-    <strong>Get a key:</strong> open <a href="/app">Dashboard</a> → <em>API Keys</em> → <em>Create API Key</em>.
-    The secret is shown once — copy it into your client config or environment variable.
-  </div>
-  <div class="field" style="max-width:420px">
-    <label for="modelSelect">Model used in snippets below</label>
-    <select id="modelSelect" onchange="updateSnippets()">
-      {% for m in models %}
-        <option value="{{ m.slug }}">{{ m.slug }} — {{ m.display_name }} (in ${{ m.pricing_per_million.prompt }} / out ${{ m.pricing_per_million.completion }} per 1M)</option>
-      {% else %}
-        <option value="your-model-slug">your-model-slug (add a public model in Admin first)</option>
-      {% endfor %}
-    </select>
-  </div>
-</div>
-
-<div class="card">
-  <div class="card-head">
-    <div><h2>2. Quick Test with curl</h2><p class="card-sub">Replace <code>YOUR_API_KEY</code> with your <code>sk-ost-…</code> secret.</p></div>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>OpenAI chat completions</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre id="curl-openai">curl {{ gateway_base }}/v1/chat/completions \
-  -H "Authorization: Bearer YOUR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "<span class="model-slot">{{ default_model }}</span>",
-    "messages": [{"role": "user", "content": "Reply with: pong"}],
-    "stream": false
-  }'</pre>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Anthropic Messages (streaming)</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre id="curl-anthropic">curl -N {{ gateway_base }}/v1/messages \
-  -H "x-api-key: YOUR_API_KEY" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "<span class="model-slot">{{ default_model }}</span>",
-    "max_tokens": 256,
-    "stream": true,
-    "messages": [{"role": "user", "content": "Say hello"}]
-  }'</pre>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Priced public catalog</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>curl {{ gateway_base }}/v1/models</pre>
-  </div>
-</div>
-
-<div class="card">
-  <div class="card-head">
-    <div><h2>3. OpenAI SDKs (Python / Node)</h2></div>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Python</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>from openai import OpenAI
-
-client = OpenAI(
-    base_url="{{ gateway_base }}/v1",
-    api_key="YOUR_API_KEY",
-)
-
-stream = client.chat.completions.create(
-    model="<span class="model-slot">{{ default_model }}</span>",
-    messages=[{"role": "user", "content": "Write a binary search in Rust."}],
-    stream=True,
-)
-for chunk in stream:
-    if chunk.choices and chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="", flush=True)</pre>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Node / TypeScript</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>import OpenAI from "openai";
-
-const client = new OpenAI({
-  baseURL: "{{ gateway_base }}/v1",
-  apiKey: process.env.OSTIUM_API_KEY,
-});
-
-const res = await client.chat.completions.create({
-  model: "<span class="model-slot">{{ default_model }}</span>",
-  messages: [{ role: "user", content: "Hello from TypeScript!" }],
-});
-console.log(res.choices[0].message.content);</pre>
-  </div>
-</div>
-
-<div class="card">
-  <div class="card-head">
-    <div><h2>4. Anthropic SDK &amp; Claude Code</h2><p class="card-sub">Anthropic SDK base URL points at the gateway root (no <code>/v1</code>). Streaming text and tool-use are supported.</p></div>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Anthropic Python SDK</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>from anthropic import Anthropic
-
-client = Anthropic(
-    base_url="{{ gateway_base }}",
-    api_key="YOUR_API_KEY",
-)
-
-msg = client.messages.create(
-    model="<span class="model-slot">{{ default_model }}</span>",
-    max_tokens=256,
-    system="You are concise.",
-    messages=[{"role": "user", "content": "Explain prompt caching in one sentence."}],
-)
-print(msg.content[0].text)</pre>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Claude Code environment</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>export ANTHROPIC_BASE_URL="{{ gateway_base }}"
-export ANTHROPIC_AUTH_TOKEN="YOUR_API_KEY"
-export ANTHROPIC_MODEL="<span class="model-slot">{{ default_model }}</span>"
-export ANTHROPIC_SMALL_FAST_MODEL="<span class="model-slot">{{ default_model }}</span>"
-claude</pre>
-  </div>
-</div>
-
-<div class="card">
-  <div class="card-head">
-    <div><h2>5. OpenAI Codex CLI</h2><p class="card-sub">Configure a custom OpenAI-compatible provider in <code>~/.codex/config.toml</code>.</p></div>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>~/.codex/config.toml</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>model = "<span class="model-slot">{{ default_model }}</span>"
-model_provider = "ostium"
-
-[model_providers.ostium]
-name = "Ostium"
-base_url = "{{ gateway_base }}/v1"
-env_key = "OSTIUM_API_KEY"
-wire_api = "chat"</pre>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>Environment</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>export OSTIUM_API_KEY="YOUR_API_KEY"
-codex</pre>
-  </div>
-</div>
-
-<div class="card">
-  <div class="card-head">
-    <div><h2>6. OpenCode</h2><p class="card-sub">Add Ostium as an OpenAI-compatible provider in your OpenCode config (<code>opencode.json</code>).</p></div>
-  </div>
-  <div class="code-block">
-    <div class="code-head"><span>opencode.json</span><button class="btn btn-sm" type="button" onclick="copyBlock(this)">Copy</button></div>
-    <pre>{
-  "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "ostium": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "Ostium",
-      "options": {
-        "baseURL": "{{ gateway_base }}/v1",
-        "apiKey": "YOUR_API_KEY"
-      },
-      "models": {
-        "<span class="model-slot">{{ default_model }}</span>": {
-          "name": "<span class="model-slot">{{ default_model }}</span>"
-        }
-      }
-    }
-  }
-}</pre>
-  </div>
 </div>
 
 <div class="card" id="notes">
-  <div class="card-head"><div><h2>7. Notes &amp; Error Codes</h2></div></div>
-  <ul class="hero-points" style="display:block; margin-top:6px">
-    <li><code>401</code> invalid/missing/revoked/expired key; <code>402</code> insufficient balance (live billing); <code>403</code> key disabled / model not allowed / spend cap.</li>
-    <li><code>404</code> unknown model slug; <code>400</code> invalid request; <code>429</code> RPM/TPM/concurrency limit (check key limits in Dashboard/Admin).</li>
-    <li><code>503</code> no healthy upstream target — admin should check Provider Health and link a target.</li>
-    <li>OpenAI routes return <code>{"error":{"message","type","code"}}</code>; Anthropic routes return <code>{"type":"error","error":{"type","message"}}</code>.</li>
-    <li>Optional sticky-cache hint header: <code>X-Ostium-Session: my-session-id</code> (multi-turn conversations stay pinned automatically too).</li>
-    <li><strong>Sticky affinity vs prompt cache:</strong> <code>Affinity = HIT</code> means your session stayed on the same provider; actual <code>CACHED</code> tokens are reported by the upstream. Upstream prompt caching needs a long identical prefix (typically ~1024+ tokens); the first request writes the cache (<code>CACHED 0</code>) and the next identical long request should show cached tokens. Tiny prompts usually will not cache.</li>
-  </ul>
-  <div class="table-wrap" style="margin-top:12px">
+  <div class="card-head">
+    <div>
+      <h2>Models, Errors &amp; Caching Notes</h2>
+      <p class="card-sub">Current priced catalog and common status codes.</p>
+    </div>
+  </div>
+  <div class="table-wrap">
     <table class="table">
-      <thead><tr><th>Available public model</th><th>Input / 1M</th><th>Output / 1M</th><th>Cached / 1M</th></tr></thead>
+      <thead><tr><th>Available model</th><th>Input / 1M</th><th>Output / 1M</th><th>Cached / 1M</th></tr></thead>
       <tbody>
         {% for m in models %}
           <tr>
@@ -234,30 +128,234 @@ codex</pre>
             <td class="num">${{ m.pricing_per_million.input_cache_read }}</td>
           </tr>
         {% else %}
-          <tr><td colspan="4" class="empty">No public models yet — an admin can add one in /admin.</td></tr>
+          <tr><td colspan="4" class="empty">No public models yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  <ul class="notes-list" style="margin-top:14px">
+    <li><code>401</code> invalid/missing/revoked/expired key · <code>402</code> insufficient balance · <code>403</code> key paused/disabled, model not allowed, or spend cap.</li>
+    <li><code>404</code> unknown/restricted model · <code>429</code> RPM/TPM/concurrency limit · <code>503</code> no healthy upstream target.</li>
+    <li>Optional sticky-session hint: <code>X-Ostium-Session: my-session-id</code>. Affinity HIT means the same provider is kept; actual cached tokens are reported by upstream and need a long identical prefix (~1024+ tokens).</li>
+  </ul>
 </div>
 {% endblock %}
+
 {% block scripts %}
+<script id="setup-config" type="application/json">{{ {"gateway_base": gateway_base, "default_model": default_model, "logged_in": current_user is not none} | tojson }}</script>
 <script>
-function updateSnippets() {
-  const select = document.getElementById('modelSelect');
-  if (!select) return;
-  const value = select.value;
-  document.querySelectorAll('.model-slot').forEach((el) => { el.textContent = value; });
+const HARNESSES = {
+  'claude-code': {
+    label: 'Claude Code', file: 'Shell environment',
+    description: 'Run Claude Code against the Anthropic-compatible endpoint. The base URL has no /v1.',
+    docs: 'https://docs.claude.com/en/docs/claude-code/overview', docsLabel: 'Claude Code documentation',
+    snippet: 'export ANTHROPIC_BASE_URL="__HOST__"\nexport ANTHROPIC_AUTH_TOKEN="__KEY__"\nexport ANTHROPIC_MODEL="__MODEL__"\nexport ANTHROPIC_SMALL_FAST_MODEL="__MODEL__"\nclaude'
+  },
+  'codex': {
+    label: 'Codex CLI', file: '~/.codex/config.toml',
+    description: 'Add Ostium as a custom OpenAI-compatible provider for the OpenAI Codex CLI.',
+    docs: 'https://developers.openai.com/codex/cli', docsLabel: 'Codex CLI documentation',
+    snippet: 'model = "__MODEL__"\nmodel_provider = "ostium"\n\n[model_providers.ostium]\nname = "Ostium"\nbase_url = "__HOST__/v1"\nenv_key = "OSTIUM_API_KEY"\nwire_api = "chat"\n\n# Then in your shell:\nexport OSTIUM_API_KEY="__KEY__"\ncodex'
+  },
+  'opencode': {
+    label: 'OpenCode', file: '~/.config/opencode/opencode.json',
+    description: 'Project or global configuration for the OpenCode CLI / IDE agent.',
+    docs: 'https://opencode.ai/docs/', docsLabel: 'OpenCode documentation',
+    snippet: '{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "ostium": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Ostium",\n      "options": {\n        "baseURL": "__HOST__/v1",\n        "apiKey": "__KEY__"\n      },\n      "models": {\n        "__MODEL__": {}\n      }\n    }\n  },\n  "model": "ostium/__MODEL__"\n}'
+  },
+  'cursor': {
+    label: 'Cursor', file: 'Cursor → Settings → Models',
+    description: 'Use Ostium as an OpenAI-compatible custom provider in Cursor.',
+    docs: 'https://docs.cursor.com/', docsLabel: 'Cursor documentation',
+    snippet: 'Cursor → Settings → Models:\n\n1. OpenAI API Key: __KEY__\n2. Override OpenAI Base URL: __HOST__/v1\n3. Add custom model: __MODEL__\n4. Verify the model and start chatting'
+  },
+  'cline': {
+    label: 'Cline', file: 'Cline extension settings',
+    description: 'Configure Cline with the OpenAI Compatible provider.',
+    docs: 'https://docs.cline.bot/', docsLabel: 'Cline documentation',
+    snippet: 'Cline → Settings → API Provider: OpenAI Compatible\n\nBase URL: __HOST__/v1\nAPI Key:  __KEY__\nModel ID: __MODEL__'
+  },
+  'aider': {
+    label: 'Aider', file: 'Shell environment',
+    description: 'Point Aider at the gateway using the OpenAI-compatible API.',
+    docs: 'https://aider.chat/docs/', docsLabel: 'Aider documentation',
+    snippet: 'export OPENAI_API_BASE="__HOST__/v1"\nexport OPENAI_API_KEY="__KEY__"\naider --model "openai/__MODEL__"'
+  },
+  'kilocode': {
+    label: 'Kilo Code', file: 'Kilo Code provider settings',
+    description: 'Use a custom OpenAI-compatible provider in Kilo Code.',
+    docs: 'https://kilocode.ai/docs/', docsLabel: 'Kilo Code documentation',
+    snippet: 'Kilo Code → Settings → Providers → Add OpenAI Compatible:\n\nBase URL: __HOST__/v1\nAPI Key:  __KEY__\nModel:    __MODEL__'
+  },
+  'roo-code': {
+    label: 'Roo Code', file: 'Roo Code provider settings',
+    description: 'Add Ostium as an OpenAI-compatible API provider in Roo Code.',
+    docs: 'https://docs.roocode.com/', docsLabel: 'Roo Code documentation',
+    snippet: 'Roo Code → Settings → API Provider: OpenAI Compatible\n\nBase URL: __HOST__/v1\nAPI Key:  __KEY__\nModel:    __MODEL__'
+  },
+  'continue': {
+    label: 'Continue', file: '~/.continue/config.yaml',
+    description: 'Add Ostium as a model provider in Continue.',
+    docs: 'https://docs.continue.dev/', docsLabel: 'Continue documentation',
+    snippet: 'name: Ostium\nversion: 0.0.1\nschema: v1\nmodels:\n  - name: __MODEL__\n    provider: openai\n    model: __MODEL__\n    apiBase: __HOST__/v1\n    apiKey: __KEY__'
+  },
+  'zed': {
+    label: 'Zed', file: '~/.config/zed/settings.json',
+    description: 'Configure an OpenAI-compatible language model in Zed.',
+    docs: 'https://zed.dev/docs/', docsLabel: 'Zed documentation',
+    snippet: '{\n  "language_models": {\n    "openai_compatible": {\n      "ostium": {\n        "api_url": "__HOST__/v1",\n        "available_models": [\n          { "name": "__MODEL__", "display_name": "__MODEL__" }\n        ]\n      }\n    }\n  }\n}'
+  },
+  'crush': {
+    label: 'Crush', file: '~/.config/crush/crush.json',
+    description: 'Add Ostium as a custom OpenAI-compatible provider in Crush.',
+    docs: 'https://github.com/charmbracelet/crush', docsLabel: 'Crush documentation',
+    snippet: '{\n  "providers": {\n    "ostium": {\n      "name": "Ostium",\n      "type": "openai",\n      "base_url": "__HOST__/v1",\n      "api_key": "__KEY__",\n      "models": [{ "id": "__MODEL__", "name": "__MODEL__" }]\n    }\n  }\n}'
+  },
+  'openai-sdk': {
+    label: 'OpenAI Python SDK', file: 'Python',
+    description: 'Point the official OpenAI Python SDK at the API host.',
+    docs: 'https://platform.openai.com/docs/', docsLabel: 'OpenAI API documentation',
+    snippet: 'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="__HOST__/v1",\n    api_key="__KEY__",\n)\n\nresp = client.chat.completions.create(\n    model="__MODEL__",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(resp.choices[0].message.content)'
+  },
+  'anthropic-sdk': {
+    label: 'Anthropic Python SDK', file: 'Python',
+    description: 'Anthropic SDK base URL points at the gateway root (no /v1).',
+    docs: 'https://docs.anthropic.com/', docsLabel: 'Anthropic API documentation',
+    snippet: 'from anthropic import Anthropic\n\nclient = Anthropic(\n    base_url="__HOST__",\n    api_key="__KEY__",\n)\n\nmsg = client.messages.create(\n    model="__MODEL__",\n    max_tokens=256,\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(msg.content[0].text)'
+  },
+  'node': {
+    label: 'TypeScript / Node.js', file: 'Node / TypeScript',
+    description: 'Use the official OpenAI Node/TypeScript SDK with a custom base URL.',
+    docs: 'https://github.com/openai/openai-node', docsLabel: 'OpenAI Node SDK documentation',
+    snippet: 'import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "__HOST__/v1",\n  apiKey: "__KEY__",\n});\n\nconst res = await client.chat.completions.create({\n  model: "__MODEL__",\n  messages: [{ role: "user", content: "Hello" }],\n});\nconsole.log(res.choices[0].message.content);'
+  },
+  'curl': {
+    label: 'cURL', file: 'Shell',
+    description: 'Test the gateway with curl. OpenAI chat completions, Anthropic Messages and catalog endpoints are available.',
+    docs: 'https://curl.se/docs/', docsLabel: 'curl documentation',
+    snippet: 'curl __HOST__/v1/chat/completions \\\n  -H "Authorization: Bearer __KEY__" \\\n  -H "Content-Type: application/json" \\\n  -d \'{\n    "model": "__MODEL__",\n    "messages": [{"role": "user", "content": "Hello"}],\n    "stream": false\n  }\'\n\n# Anthropic Messages endpoint (streaming):\n# curl -N __HOST__/v1/messages -H "x-api-key: __KEY__" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" -d \'{"model":"__MODEL__","max_tokens":256,"stream":true,"messages":[{"role":"user","content":"Hi"}]}\''
+  }
+};
+
+const SETUP = JSON.parse(document.getElementById('setup-config').textContent);
+let currentHarness = 'opencode';
+
+function escapeText(value) {
+  return String(value === undefined || value === null ? '' : value);
+}
+function currentKeyValue() {
+  const input = document.getElementById('apiKeyInput');
+  const raw = input ? input.value.trim() : '';
+  return raw || 'YOUR_API_KEY';
+}
+function currentModelValue() {
+  const sel = document.getElementById('modelSelect');
+  return sel ? sel.value : SETUP.default_model;
+}
+function buildSnippet(template) {
+  return template
+    .split('__HOST__').join(SETUP.gateway_base)
+    .split('__MODEL__').join(currentModelValue())
+    .split('__KEY__').join(currentKeyValue());
+}
+function renderHarnessPanel() {
+  const h = HARNESSES[currentHarness];
+  const panel = document.getElementById('harnessPanel');
+  if (!panel || !h) return;
+  panel.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'harness-panel-head';
+  const titleWrap = document.createElement('div');
+  const title = document.createElement('h3');
+  title.textContent = h.label + ' setup';
+  const desc = document.createElement('p');
+  desc.className = 'card-sub';
+  desc.textContent = h.description;
+  titleWrap.appendChild(title); titleWrap.appendChild(desc);
+  head.appendChild(titleWrap);
+  panel.appendChild(head);
+
+  const fileLine = document.createElement('div');
+  fileLine.className = 'harness-file';
+  fileLine.innerHTML = '<span>Configuration</span> <code></code>';
+  fileLine.querySelector('code').textContent = h.file;
+  panel.appendChild(fileLine);
+
+  const codeBlock = document.createElement('div');
+  codeBlock.className = 'code-block';
+  const codeHead = document.createElement('div');
+  codeHead.className = 'code-head';
+  const headLabel = document.createElement('span');
+  headLabel.textContent = h.file;
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button'; copyBtn.className = 'btn btn-sm'; copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', function () { copyBlock(copyBtn); });
+  codeHead.appendChild(headLabel); codeHead.appendChild(copyBtn);
+  const pre = document.createElement('pre');
+  const code = document.createElement('code');
+  code.textContent = buildSnippet(h.snippet);
+  pre.appendChild(code);
+  codeBlock.appendChild(codeHead); codeBlock.appendChild(pre);
+  panel.appendChild(codeBlock);
+
+  const docsLink = document.getElementById('harnessDocsLink');
+  if (docsLink) { docsLink.href = h.docs; docsLink.textContent = h.docsLabel + ' ↗'; }
+  const createLabel = document.getElementById('createKeyHarness');
+  if (createLabel) createLabel.textContent = h.label;
+  updateModelPriceHint();
+}
+function updateModelPriceHint() {
+  const sel = document.getElementById('modelSelect');
+  const hint = document.getElementById('modelPriceHint');
+  if (!sel || !hint) return;
+  const opt = sel.options[sel.selectedIndex];
+  hint.textContent = opt ? (opt.dataset.price || '') : '';
+}
+function onSetupInput() {
+  renderHarnessPanel();
+}
+function selectHarness(name) {
+  if (!HARNESSES[name]) return;
+  currentHarness = name;
+  document.querySelectorAll('#harnessGrid .harness-btn').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.harness === name);
+    btn.setAttribute('aria-selected', btn.dataset.harness === name ? 'true' : 'false');
+  });
+  renderHarnessPanel();
+  try { history.replaceState(null, '', '#' + name); } catch (e) { /* ignore */ }
+}
+async function createHarnessKey() {
+  if (!SETUP.logged_in) {
+    window.location.href = '/login';
+    return;
+  }
+  const h = HARNESSES[currentHarness];
+  if (!confirm('Create a new API key for ' + h.label + '? It will be filled into the field above.')) return;
+  const data = await apiPost('/api/keys', { name: h.label + ' key' });
+  if (!data) return;
+  const secret = data.secret || (data.key && data.key.secret) || '';
+  if (!secret) { alert('Key created, but the server did not return a secret.'); return; }
+  const input = document.getElementById('apiKeyInput');
+  if (input) input.value = secret;
+  const note = document.getElementById('keyCreateNote');
+  if (note) note.textContent = 'New key created (' + ((data.key && data.key.key_prefix) || secret.slice(0, 12)) + '…). It is filled into the config below — copy it now or find it again in Dashboard → API Keys.';
+  renderHarnessPanel();
 }
 async function copyBlock(btn) {
   const pre = btn.closest('.code-block').querySelector('pre');
   if (!pre) return;
-  const text = pre.textContent;
-  if (await copyText(text)) {
+  if (await copyText(pre.textContent)) {
     const old = btn.textContent;
     btn.textContent = 'Copied';
-    setTimeout(() => { btn.textContent = old; }, 1200);
+    setTimeout(function () { btn.textContent = old; }, 1200);
   }
 }
+document.querySelectorAll('#harnessGrid .harness-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () { selectHarness(btn.dataset.harness); });
+});
+(function initSetup() {
+  const fromHash = (location.hash || '').replace(/^#/, '');
+  selectHarness(HARNESSES[fromHash] ? fromHash : 'opencode');
+})();
 </script>
 {% endblock %}

@@ -1,6 +1,12 @@
 <!-- Authenticated app shell: sticky sidebar navigation + main workspace content. -->
 {% extends "base.html" %}
-{% block nav_links %}{% endblock %}
+{% block nav_links %}
+<nav class="nav-links" aria-label="Primary">
+  <a class="nav-link" href="/models">Models</a>
+  <a class="nav-link" href="/docs">Docs</a>
+  <a class="nav-link" href="/contact">Contact</a>
+</nav>
+{% endblock %}
 {% block content %}
 <div class="app-shell">
   <aside class="app-sidebar" aria-label="Workspace navigation">
@@ -20,9 +26,10 @@
       <div class="sidebar-section">Account</div>
       <a class="sidebar-link {% if request.url.path == '/billing' %}active{% endif %}" href="/billing">Billing &amp; Credits</a>
       <a class="sidebar-link {% if request.url.path == '/account' %}active{% endif %}" href="/account">Account &amp; Security</a>
-      <a class="sidebar-link" href="/docs">Connect Docs</a>
       <div class="sidebar-section">Explore</div>
-      <a class="sidebar-link" href="/">Public Catalog</a>
+      <a class="sidebar-link {% if request.url.path == '/models' %}active{% endif %}" href="/models">Models &amp; Pricing</a>
+      <a class="sidebar-link {% if request.url.path == '/docs' %}active{% endif %}" href="/docs">Docs &amp; Harness Setup</a>
+      <a class="sidebar-link {% if request.url.path == '/contact' %}active{% endif %}" href="/contact">Contact &amp; Support</a>
       {% if current_user.role in ['admin', 'maintainer'] %}
         <div class="sidebar-section">Staff</div>
         <a class="sidebar-link {% if request.url.path == '/admin' %}active{% endif %}" href="/admin">Admin Console</a>

@@ -1,6 +1,6 @@
 <!-- User dashboard: wallet/usage stats, API keys (create/copy-later/pause/resume/delete), recent requests, Docs link. -->
 {% extends "layout_app.html" %}
-{% block title %}Dashboard — Ostium{% endblock %}
+{% block title %}Dashboard — {{ site_name or 'Ostium' }}{% endblock %}
 
 {% block app_content %}
 {% set totals = namespace(tokens=0, cached=0) %}
@@ -102,6 +102,95 @@
       <button class="btn btn-sm" id="copyKeyBtn" type="button" onclick="copyNewKey()" aria-label="Copy API key"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg> Copy</button>
     </div>
     <p class="secret-note">You can copy this key again later from the table using the Copy button.</p>
+  </div>
+
+  <div id="keySetupBox" class="key-setup-panel" hidden>
+    <div class="setup-head">
+      <div>
+        <h3>Connect with your new key</h3>
+        <p class="card-sub">Pick your harness and copy the ready-to-run setup. The key is already filled in below.</p>
+      </div>
+      <button class="btn btn-sm btn-ghost" type="button" onclick="copyKeySetupSecret()">Copy Key</button>
+    </div>
+    <div class="api-host-banner">
+      <span>API host</span>
+      <code>{{ gateway_base }}</code>
+      <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy Host</button>
+    </div>
+    <div class="harness-tabs" role="tablist" aria-label="Choose harness setup">
+      <button class="harness-btn active" type="button" data-key-harness="curl" onclick="selectKeyHarness('curl')">curl</button>
+      <button class="harness-btn" type="button" data-key-harness="claude-code" onclick="selectKeyHarness('claude-code')">Claude Code</button>
+      <button class="harness-btn" type="button" data-key-harness="codex" onclick="selectKeyHarness('codex')">Codex</button>
+      <button class="harness-btn" type="button" data-key-harness="opencode" onclick="selectKeyHarness('opencode')">OpenCode</button>
+    </div>
+
+    <div class="key-harness-panel" data-key-harness-panel="curl">
+      <div class="code-block">
+        <div class="code-head"><span>curl — OpenAI chat completions</span><button class="btn btn-sm" type="button" onclick="copyKeyBlock(this)">Copy</button></div>
+        <pre>curl {{ gateway_base }}/v1/chat/completions \
+  -H "Authorization: Bearer <span class="setup-key-slot"></span>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "{{ default_model }}",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "stream": false
+  }'</pre>
+      </div>
+    </div>
+
+    <div class="key-harness-panel" data-key-harness-panel="claude-code" hidden>
+      <div class="code-block">
+        <div class="code-head"><span>Claude Code environment</span><button class="btn btn-sm" type="button" onclick="copyKeyBlock(this)">Copy</button></div>
+        <pre>export ANTHROPIC_BASE_URL="{{ gateway_base }}"
+export ANTHROPIC_AUTH_TOKEN="<span class="setup-key-slot"></span>"
+export ANTHROPIC_MODEL="{{ default_model }}"
+export ANTHROPIC_SMALL_FAST_MODEL="{{ default_model }}"
+claude</pre>
+      </div>
+      <p class="hint">Anthropic-compatible base URL has no <code>/v1</code>. Use the same key for Claude Code and the OpenAI-compatible endpoint.</p>
+    </div>
+
+    <div class="key-harness-panel" data-key-harness-panel="codex" hidden>
+      <div class="code-block">
+        <div class="code-head"><span>~/.codex/config.toml</span><button class="btn btn-sm" type="button" onclick="copyKeyBlock(this)">Copy</button></div>
+        <pre>model = "{{ default_model }}"
+model_provider = "ostium"
+
+[model_providers.ostium]
+name = "Ostium"
+base_url = "{{ gateway_base }}/v1"
+env_key = "OSTIUM_API_KEY"
+wire_api = "chat"</pre>
+      </div>
+      <div class="code-block">
+        <div class="code-head"><span>Shell environment</span><button class="btn btn-sm" type="button" onclick="copyKeyBlock(this)">Copy</button></div>
+        <pre>export OSTIUM_API_KEY="<span class="setup-key-slot"></span>"
+codex</pre>
+      </div>
+    </div>
+
+    <div class="key-harness-panel" data-key-harness-panel="opencode" hidden>
+      <div class="code-block">
+        <div class="code-head"><span>~/.config/opencode/opencode.json</span><button class="btn btn-sm" type="button" onclick="copyKeyBlock(this)">Copy</button></div>
+        <pre>{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "ostium": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ostium",
+      "options": {
+        "baseURL": "{{ gateway_base }}/v1",
+        "apiKey": "<span class="setup-key-slot"></span>"
+      },
+      "models": {
+        "{{ default_model }}": { "name": "{{ default_model }}" }
+      }
+    }
+  }
+}</pre>
+      </div>
+      <p class="hint">Then run <code>opencode</code> and select model <code>ostium/{{ default_model }}</code>.</p>
+    </div>
   </div>
 
   <div class="key-create-row">
@@ -437,6 +526,37 @@ function renderUsageChart() {
 document.addEventListener('DOMContentLoaded', function () { loadUsageChart(); });
 
 let newKeySecret = '';
+let activeKeyHarness = 'curl';
+
+function selectKeyHarness(name) {
+  activeKeyHarness = name || 'curl';
+  document.querySelectorAll('.harness-btn[data-key-harness]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.keyHarness === activeKeyHarness);
+  });
+  document.querySelectorAll('.key-harness-panel').forEach(function (panel) {
+    panel.hidden = panel.dataset.keyHarnessPanel !== activeKeyHarness;
+  });
+}
+function showKeySetup(secret) {
+  if (!secret) return;
+  document.querySelectorAll('.setup-key-slot').forEach(function (el) { el.textContent = secret; });
+  const box = document.getElementById('keySetupBox');
+  if (box) box.hidden = false;
+  selectKeyHarness(activeKeyHarness);
+}
+async function copyKeyBlock(btn) {
+  const pre = btn.closest('.code-block').querySelector('pre');
+  if (!pre) return;
+  if (await copyText(pre.textContent)) {
+    const old = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(function () { btn.textContent = old; }, 1200);
+  }
+}
+async function copyKeySetupSecret() {
+  if (!newKeySecret) return;
+  if (await copyText(newKeySecret)) alert('New API key copied.');
+}
 
 function extractCreatedSecret(data) {
   if (!data) return '';
@@ -495,6 +615,7 @@ async function createKey() {
   val.textContent = secret;
   copyBtn.textContent = 'Copy';
   box.hidden = false;
+  showKeySetup(secret);
   nameEl.value = '';
   rpmEl.value = '';
   tpmEl.value = '';
@@ -540,6 +661,7 @@ async function copyExistingKey(id) {
   document.getElementById('newKeyVal').textContent = secret;
   const box = document.getElementById('newKeyBox');
   box.hidden = false;
+  showKeySetup(secret);
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -562,6 +684,7 @@ async function replaceLegacyKey(id) {
   newKeySecret = data.secret;
   document.getElementById('newKeyVal').textContent = data.secret;
   document.getElementById('newKeyBox').hidden = false;
+  showKeySetup(data.secret);
   document.getElementById('newKeyBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   alert('Replacement key created and the old legacy key was paused. Copy the new key above (it is also stored encrypted, so you can Copy it later).');
   window.location.reload();

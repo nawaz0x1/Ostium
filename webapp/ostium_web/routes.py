@@ -231,6 +231,26 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     out.setdefault("default_rpm_limit", "0")
     out.setdefault("default_tpm_limit", "0")
     out.setdefault("default_max_concurrent", "0")
+    out.setdefault("site_domain", "")
+    out.setdefault("public_web_url", "")
+    out.setdefault("public_gateway_url", "")
+    out.setdefault("site_name", "Ostium")
+    out.setdefault("site_logo_url", "")
+    out.setdefault("site_logo_text", "O")
+    out.setdefault("site_default_theme", "dark")
+    out.setdefault("accent_color", "#f5a623")
+    out.setdefault("contact_enabled", "true")
+    out.setdefault("contact_title", "Contact Us")
+    out.setdefault(
+        "contact_description",
+        "Need help with your account, API keys, billing or integrations? Reach out through one of the channels below.",
+    )
+    out.setdefault("contact_email", "")
+    out.setdefault("contact_response_time", "We usually reply within 1 business day.")
+    out.setdefault("contact_support_url", "")
+    out.setdefault("contact_discord_url", "")
+    out.setdefault("contact_x_url", "")
+    out.setdefault("contact_github_url", "")
     try:
         out["default_markup_percent"] = format_bps_as_percent(
             int(raw.get("default_markup_bps", "5000"))
@@ -254,13 +274,29 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     return out
 
 
-def _public_gateway_base(request: Request) -> str:
-    """Public gateway base URL shown in the docs page (override with OSTIUM_PUBLIC_GATEWAY_URL)."""
+def _public_gateway_base(request: Request, store: Any = None) -> str:
+    """Public gateway base URL shown in docs and key setup (admin setting → env → derived)."""
+    if store is not None:
+        try:
+            configured = (store.get_setting("public_gateway_url") or "").strip()
+        except Exception:
+            configured = ""
+        if configured:
+            return configured.rstrip("/")
     override = os.environ.get("OSTIUM_PUBLIC_GATEWAY_URL", "").strip()
     if override:
         return override.rstrip("/")
     host = request.headers.get("host", "").split(":")[0].strip().lower()
     if host in ("", "localhost", "127.0.0.1", "::1", "testserver"):
+        domain = ""
+        if store is not None:
+            try:
+                domain = (store.get_setting("site_domain") or "").strip().lower()
+            except Exception:
+                domain = ""
+        domain = domain.replace("https://", "").replace("http://", "").strip("/")
+        if domain:
+            return f"https://{domain}" if domain.startswith("api.") else f"https://api.{domain}"
         return "http://127.0.0.1:3000"
     root = host
     for prefix in ("app.", "www."):
@@ -268,17 +304,43 @@ def _public_gateway_base(request: Request) -> str:
             root = root[len(prefix) :]
     return f"{request.url.scheme}://api.{root}"
 
+def _model_vendor_info(slug: str, name: str) -> tuple[str, str]:
+    """Maps a model slug/name to a display vendor + local logo asset slug."""
+    text = f"{slug} {name}".lower()
+    rules = [
+        (("claude", "anthropic"), ("Anthropic", "claude")),
+        (("deepseek",), ("DeepSeek", "deepseek")),
+        (("qwen", "alibaba", "tongyi"), ("Qwen", "qwen")),
+        (("gemini", "google", "gemma"), ("Google", "gemini")),
+        (("gpt", "openai", "chatgpt", "o1", "o3", "o4"), ("OpenAI", "openai")),
+        (("llama", "meta"), ("Meta", "meta")),
+        (("mistral", "mixtral", "codestral"), ("Mistral", "mistral")),
+        (("kimi", "moonshot"), ("Moonshot", "kimi")),
+        (("glm", "zhipu", "z-ai", "zai"), ("Z.ai", "glm")),
+        (("grok", "xai", "x-ai"), ("xAI", "grok")),
+    ]
+    for needles, result in rules:
+        if any(n in text for n in needles):
+            return result
+    return ("Model", "default")
+
 
 def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     view = []
     for m in models:
         sell = m["current_sell"]
+        detected_vendor, logo_slug = _model_vendor_info(m["slug"], m["display_name"])
+        vendor = str(m.get("vendor_name") or "").strip() or detected_vendor
+        logo_url = str(m.get("logo_url") or "").strip()
         view.append(
             {
                 "id": m["slug"],
                 "slug": m["slug"],
                 "display_name": m["display_name"],
                 "description": m["description"],
+                "vendor": vendor,
+                "logo_slug": logo_slug,
+                "logo_url": logo_url,
                 "context_length": m["context_length"],
                 "max_output_tokens": m["max_output_tokens"],
                 "pricing_per_million": {
@@ -292,6 +354,42 @@ def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return view
+
+
+def _validate_image_url(raw: Any, label: str = "logo_url") -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if len(val) > 500_000:
+        raise WebError(400, f"{label} is too large")
+    if val.startswith("data:image/"):
+        if not re.match(r"^data:image/(png|jpeg|jpg|gif|webp|svg\+xml);base64,", val):
+            raise WebError(400, f"{label} data URL must be a base64 png/jpeg/gif/webp/svg image")
+    elif not (val.startswith("https://") or val.startswith("http://") or val.startswith("/")):
+        raise WebError(400, f"{label} must be https://, http://, /path, or a data:image URL")
+    return val
+
+
+def _parse_model_branding(body: dict[str, Any]) -> tuple[str | None, str | None]:
+    logo_url = _validate_image_url(body.get("logo_url"), "logo_url") if "logo_url" in body else None
+    vendor = None
+    if "vendor_name" in body:
+        vendor = str(body.get("vendor_name") or "").strip()
+        if len(vendor) > 64:
+            raise WebError(400, "vendor_name is too long (max 64 chars)")
+    return logo_url, vendor
+
+
+def _decorate_admin_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Adds derived vendor/logo fields for admin previews and edit modals."""
+    for m in models:
+        detected, logo_slug = _model_vendor_info(m["slug"], m["display_name"])
+        m["logo_slug"] = logo_slug
+        m["effective_vendor"] = (m.get("vendor_name") or "").strip() or detected
+        custom_logo = (m.get("logo_url") or "").strip()
+        m["effective_logo_url"] = custom_logo or f"/static/logos/{logo_slug}.svg"
+        m["has_custom_logo"] = bool(custom_logo)
+    return models
 
 
 def _parse_allowed_user_ids(raw: Any) -> list[int]:
@@ -385,7 +483,22 @@ def create_app(config: Config | None = None) -> FastAPI:
         except (TypeError, ValueError):
             return "0"
 
+    def _short_tokens_filter(value: Any) -> str:
+        """Formats token counts compactly: 1048576 -> 1.05M, 128000 -> 128K."""
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return "—"
+        if n >= 1_000_000:
+            s = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+            return f"{s}M"
+        if n >= 1_000:
+            s = f"{n / 1_000:.1f}".rstrip("0").rstrip(".")
+            return f"{s}K"
+        return str(n)
+
     templates.env.filters["usd"] = _usd_filter
+    templates.env.filters["short_tokens"] = _short_tokens_filter
     templates.env.filters["rate"] = _rate_filter
     templates.env.filters["ts"] = _ts_filter
     templates.env.filters["bps_pct"] = _bps_pct_filter
@@ -440,7 +553,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         )
         if cfg.secure_cookies:
             headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -472,6 +585,21 @@ def create_app(config: Config | None = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {"status": "ok", "service": "ostium-web", "version": APP_VERSION}
 
+    def _site_context() -> dict[str, Any]:
+        raw = store.get_all_settings()
+        return {
+            "site_domain": raw.get("site_domain", ""),
+            "public_web_url": raw.get("public_web_url", ""),
+            "public_gateway_url": raw.get("public_gateway_url", ""),
+            "site_name": raw.get("site_name") or "Ostium",
+            "site_logo_url": raw.get("site_logo_url") or "",
+            "site_logo_text": raw.get("site_logo_text") or "O",
+            "site_default_theme": raw.get("site_default_theme")
+            if raw.get("site_default_theme") in ("dark", "light")
+            else "dark",
+            "accent_color": raw.get("accent_color") or "#f5a623",
+        }
+
     @app.get("/", response_class=HTMLResponse)
     def landing(request: Request) -> HTMLResponse:
         current_user = current_user_from_request(request)
@@ -481,14 +609,98 @@ def create_app(config: Config | None = None) -> FastAPI:
             )
         except StoreError:
             models = []
+        model_view = _landing_model_view(models)
         return templates.TemplateResponse(
             request,
             "landing.html",
             {
                 "page_title": "Ostium — LLM API Gateway",
                 "current_user": current_user,
-                "models": _landing_model_view(models),
+                "models": model_view,
+                "default_model": model_view[0]["slug"] if model_view else "your-model-slug",
+                "gateway_base": _public_gateway_base(request, store),
                 "csrf_token": None,
+                **_site_context(),
+            },
+        )
+
+    @app.get("/models", response_class=HTMLResponse)
+    def models_page(request: Request) -> HTMLResponse:
+        current_user = current_user_from_request(request)
+        try:
+            models = store.list_enabled_public_models_for_landing(
+                current_user["id"] if current_user else None
+            )
+        except StoreError:
+            models = []
+        return templates.TemplateResponse(
+            request,
+            "models.html",
+            {
+                "page_title": "Models & Pricing — Ostium",
+                "current_user": current_user,
+                "models": _landing_model_view(models),
+                "gateway_base": _public_gateway_base(request, store),
+                **_site_context(),
+            },
+        )
+
+    @app.get("/contact", response_class=HTMLResponse)
+    def contact_page(request: Request) -> HTMLResponse:
+        current_user = current_user_from_request(request)
+        raw = store.get_all_settings()
+        contact = {
+            "enabled": (raw.get("contact_enabled") or "true").strip().lower()
+            in ("true", "1", "yes", "on"),
+            "title": raw.get("contact_title") or "Contact Us",
+            "description": raw.get("contact_description")
+            or "Need help with your account, API keys, billing or integrations? Reach out through one of the channels below.",
+            "email": raw.get("contact_email") or "",
+            "response_time": raw.get("contact_response_time") or "",
+            "support_url": raw.get("contact_support_url") or "",
+            "discord_url": raw.get("contact_discord_url") or "",
+            "x_url": raw.get("contact_x_url") or "",
+            "github_url": raw.get("contact_github_url") or "",
+        }
+        return templates.TemplateResponse(
+            request,
+            "contact.html",
+            {
+                "page_title": f"{contact['title']} — {raw.get('site_name') or 'Ostium'}",
+                "current_user": current_user,
+                "contact": contact,
+                "gateway_base": _public_gateway_base(request, store),
+                **_site_context(),
+            },
+        )
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request) -> Response:
+        if current_user_from_request(request) is not None:
+            return RedirectResponse(url="/app", status_code=303)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "page_title": "Sign In — Ostium",
+                "current_user": None,
+                "gateway_base": _public_gateway_base(request, store),
+                **_site_context(),
+            },
+        )
+
+    @app.get("/signup", response_class=HTMLResponse)
+    def signup_page(request: Request) -> Response:
+        if current_user_from_request(request) is not None:
+            return RedirectResponse(url="/app", status_code=303)
+        return templates.TemplateResponse(
+            request,
+            "signup.html",
+            {
+                "page_title": "Create Account — Ostium",
+                "current_user": None,
+                "gateway_base": _public_gateway_base(request, store),
+                **_site_context(),
             },
         )
 
@@ -512,9 +724,14 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "current_user": current_user,
                 "models": models,
                 "default_model": default_model,
-                "gateway_base": _public_gateway_base(request),
+                "gateway_base": _public_gateway_base(request, store),
+                **_site_context(),
             },
         )
+
+    @app.get("/developers", response_class=HTMLResponse)
+    def developers_redirect(request: Request) -> Response:
+        return RedirectResponse(url="/docs", status_code=307)
 
     @app.get("/connect")
     def connect_redirect() -> Response:
@@ -623,6 +840,12 @@ def create_app(config: Config | None = None) -> FastAPI:
         keys = store.list_user_api_keys(user["id"])
         usage = store.list_usage_events_for_user(user["id"], 50)
         usage_totals = store.get_user_usage_totals(user["id"])
+        try:
+            accessible_models = store.list_enabled_public_models_for_landing(user["id"])
+        except StoreError:
+            accessible_models = []
+        default_model = accessible_models[0]["slug"] if accessible_models else "your-model-slug"
+        gateway_base = _public_gateway_base(request, store)
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -634,6 +857,9 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "keys": keys,
                 "usage": usage,
                 "usage_totals": usage_totals,
+                "gateway_base": gateway_base,
+                "default_model": default_model,
+                **{k: v for k, v in _site_context().items()},
             },
         )
 
@@ -662,6 +888,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "wallet": wallet,
                 "keys": keys,
                 "sessions": sessions,
+                **_site_context(),
             },
         )
 
@@ -692,6 +919,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "crypto_settings": cfg,
                 "invoices": invoices,
                 "transactions": transactions,
+                **_site_context(),
             },
         )
 
@@ -742,7 +970,10 @@ def create_app(config: Config | None = None) -> FastAPI:
         if not currency.strip():
             raise WebError(400, "currency is required")
         cfg = store.get_crypto_settings(include_secrets=False)
-        base = _public_web_base(request, str(cfg.get("public_base_url") or ""))
+        base = _public_web_base(
+            request,
+            str(cfg.get("public_base_url") or store.get_setting("public_web_url") or ""),
+        )
         try:
             invoice = crypto_payments.create_crypto_invoice(
                 store, auth["user"]["id"], amount_nano, currency, base
@@ -880,7 +1111,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         staff = auth["user"]
         overview = store.get_admin_overview_stats()
         providers = store.list_providers()
-        models = store.list_public_models_admin()
+        models = _decorate_admin_models(store.list_public_models_admin())
         provider_models = store.list_provider_models()
         users_base = store.list_users()
         raw_settings = store.get_all_settings()
@@ -960,6 +1191,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "crypto_invoices": crypto_invoices,
                 "is_admin": staff["role"] == "admin",
                 "admin_data": admin_data,
+                **_site_context(),
             },
         )
 
@@ -1133,7 +1365,7 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.get("/admin/api/models")
     def admin_list_models(request: Request) -> dict[str, Any]:
         require_staff(request, store, False)
-        return {"data": store.list_public_models_admin()}
+        return {"data": _decorate_admin_models(store.list_public_models_admin())}
 
     @app.post("/admin/api/models")
     def admin_create_model(request: Request, payload: Any = Body(...)) -> JSONResponse:
@@ -1156,6 +1388,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         if basis_raw not in ("max", "weighted"):
             raise WebError(400, "auto_price_basis must be 'max' or 'weighted'")
         visibility, allowed_user_ids = _parse_model_access_payload(body)
+        logo_url, vendor_name = _parse_model_branding(body)
         model_id = store.create_public_model(
             staff["user"]["id"],
             _require_str(body, "slug"),
@@ -1175,6 +1408,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             _opt_bool(body, "fixed_markup_enabled", True),
             visibility=visibility,
             allowed_user_ids=allowed_user_ids,
+            logo_url=logo_url,
+            vendor_name=vendor_name,
         )
         return JSONResponse(status_code=201, content={"id": model_id})
 
@@ -1319,6 +1554,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             visibility, allowed_user_ids = _parse_model_access_payload(body)
             updates["visibility"] = visibility
             updates["allowed_user_ids"] = allowed_user_ids
+        if "logo_url" in body or "vendor_name" in body:
+            logo_url, vendor_name = _parse_model_branding(body)
+            if logo_url is not None:
+                updates["logo_url"] = logo_url
+            if vendor_name is not None:
+                updates["vendor_name"] = vendor_name
         return store.update_public_model(staff["user"]["id"], model_id, updates)
 
     @app.post("/admin/api/models/{model_id}/access")
@@ -1680,6 +1921,82 @@ def create_app(config: Config | None = None) -> FastAPI:
                 if val is not None:
                     pairs.append((setting_key, str(val)))
                     changed_default_markup = True
+
+        if "site_name" in body and body["site_name"] is not None:
+            site_name = str(body["site_name"]).strip()
+            if not site_name or len(site_name) > 60:
+                raise WebError(400, "site_name must be 1-60 characters")
+            pairs.append(("site_name", site_name))
+        if "site_logo_url" in body and body["site_logo_url"] is not None:
+            logo = str(body["site_logo_url"]).strip()
+            if logo:
+                if len(logo) > 500_000:
+                    raise WebError(400, "site_logo_url is too large")
+                if logo.startswith("data:image/"):
+                    if not re.match(r"^data:image/(png|jpeg|jpg|gif|webp|svg\+xml);base64,", logo):
+                        raise WebError(400, "site_logo_url data URL must be a base64 png/jpeg/gif/webp/svg image")
+                elif not (logo.startswith("https://") or logo.startswith("http://") or logo.startswith("/")):
+                    raise WebError(400, "site_logo_url must be https://, http://, /path, or a data:image URL")
+            pairs.append(("site_logo_url", logo))
+        if "site_logo_text" in body and body["site_logo_text"] is not None:
+            logo_text = str(body["site_logo_text"]).strip()
+            if not logo_text or len(logo_text) > 4:
+                raise WebError(400, "site_logo_text must be 1-4 characters")
+            pairs.append(("site_logo_text", logo_text))
+        if "site_default_theme" in body and body["site_default_theme"] is not None:
+            default_theme = str(body["site_default_theme"]).strip().lower()
+            if default_theme not in ("dark", "light"):
+                raise WebError(400, "site_default_theme must be 'dark' or 'light'")
+            pairs.append(("site_default_theme", default_theme))
+        if "accent_color" in body and body["accent_color"] is not None:
+            accent = str(body["accent_color"]).strip().lower()
+            if not re.fullmatch(r"#[0-9a-f]{3}([0-9a-f]{3})?", accent):
+                raise WebError(400, "accent_color must be a hex color like #f5a623")
+            if len(accent) == 4:
+                accent = "#" + "".join(ch * 2 for ch in accent[1:])
+            pairs.append(("accent_color", accent))
+        if "contact_enabled" in body and body["contact_enabled"] is not None:
+            pairs.append(("contact_enabled", "true" if _opt_bool(body, "contact_enabled", True) else "false"))
+        for text_key, label, max_len in (
+            ("contact_title", "contact_title", 80),
+            ("contact_description", "contact_description", 600),
+            ("contact_response_time", "contact_response_time", 160),
+        ):
+            if text_key in body and body[text_key] is not None:
+                val = str(body[text_key]).strip()
+                if len(val) > max_len:
+                    raise WebError(400, f"{label} is too long (max {max_len} chars)")
+                if text_key == "contact_title" and not val:
+                    raise WebError(400, "contact_title cannot be empty")
+                pairs.append((text_key, val))
+        if "contact_email" in body and body["contact_email"] is not None:
+            email = str(body["contact_email"]).strip()
+            if email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                raise WebError(400, "contact_email must be a valid email address")
+            pairs.append(("contact_email", email))
+        for url_key in (
+            "contact_support_url",
+            "contact_discord_url",
+            "contact_x_url",
+            "contact_github_url",
+        ):
+            if url_key in body and body[url_key] is not None:
+                raw_url = str(body[url_key]).strip()
+                if raw_url and not (raw_url.startswith("https://") or raw_url.startswith("http://")):
+                    raise WebError(400, f"{url_key} must start with https:// or http://")
+                pairs.append((url_key, raw_url))
+        if "site_domain" in body and body["site_domain"] is not None:
+            raw_domain = str(body["site_domain"]).strip().lower()
+            raw_domain = raw_domain.replace("https://", "").replace("http://", "").strip("/")
+            if raw_domain and not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?", raw_domain):
+                raise WebError(400, "site_domain must be a valid domain name (e.g. ostium.example.com)")
+            pairs.append(("site_domain", raw_domain))
+        for url_key, label in (("public_web_url", "public_web_url"), ("public_gateway_url", "public_gateway_url")):
+            if url_key in body and body[url_key] is not None:
+                raw_url = str(body[url_key]).strip().rstrip("/")
+                if raw_url and not (raw_url.startswith("https://") or raw_url.startswith("http://")):
+                    raise WebError(400, f"{label} must start with https:// or http://")
+                pairs.append((url_key, raw_url))
 
         if pairs:
             store.update_settings(admin["user"]["id"], pairs, client_ip(request))

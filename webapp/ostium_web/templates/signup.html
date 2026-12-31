@@ -1,0 +1,51 @@
+<!-- Dedicated signup page. -->
+{% extends "base.html" %}
+{% block title %}Create Account — {{ site_name or 'Ostium' }}{% endblock %}
+
+{% block content %}
+<div class="auth-page">
+  <div class="card auth-panel">
+    <div class="auth-head">
+      <h1>Create Account</h1>
+      <p class="card-sub">Start with an account, then create an API key and connect a harness.</p>
+    </div>
+    <form onsubmit="return doAuth(event, '/auth/signup')" class="auth-form">
+      <div class="field">
+        <label for="signupEmail">Email</label>
+        <input id="signupEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      </div>
+      <div class="field">
+        <label for="signupPw">Password (min 8 characters)</label>
+        <input id="signupPw" name="password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minlength="8" required>
+      </div>
+      <p id="authError" class="alert alert-error" hidden></p>
+      <button class="btn btn-dark btn-block" type="submit">Create Account</button>
+    </form>
+    <p class="auth-switch">Already have an account? <a href="/login">Sign in</a></p>
+    {% if site_domain %}<p class="auth-meta">API host: <code>{{ gateway_base }}</code></p>{% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function doAuth(event, path) {
+  event.preventDefault();
+  const form = event.target;
+  const email = (form.querySelector('input[type="email"]').value || '').trim();
+  const password = form.querySelector('input[type="password"]').value || '';
+  const errBox = document.getElementById('authError');
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  if (!email || !password) { alert('Email and password are required.'); return false; }
+  if (password.length < 8) { alert('Password must be at least 8 characters.'); return false; }
+  const data = await apiPost(path, { email: email, password: password });
+  if (data && data.user) {
+    window.location.href = '/app';
+  } else if (errBox) {
+    errBox.hidden = false;
+    errBox.textContent = 'Signup failed. Check your details and try again.';
+  }
+  return false;
+}
+</script>
+{% endblock %}

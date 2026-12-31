@@ -1344,6 +1344,31 @@ class Store:
         return linked
 
     @staticmethod
+    def _set_model_branding_tx(
+        conn: sqlite3.Connection,
+        model_id: int,
+        logo_url: str | None,
+        vendor_name: str | None,
+        now: int,
+    ) -> None:
+        """Stores optional per-model icon URL and vendor display label."""
+        clean_logo = (logo_url or "").strip()
+        clean_vendor = (vendor_name or "").strip()
+        if len(clean_logo) > 500_000:
+            raise validation("model logo_url is too large")
+        if len(clean_vendor) > 64:
+            raise validation("vendor_name is too long (max 64 chars)")
+        if not clean_logo and not clean_vendor:
+            conn.execute("DELETE FROM model_branding WHERE model_id = ?", (model_id,))
+            return
+        conn.execute(
+            "INSERT INTO model_branding (model_id, logo_url, vendor_name, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(model_id) DO UPDATE SET logo_url = excluded.logo_url, "
+            "vendor_name = excluded.vendor_name, updated_at = excluded.updated_at",
+            (model_id, clean_logo or None, clean_vendor or None, now),
+        )
+
+    @staticmethod
     def _set_model_access_tx(
         conn: sqlite3.Connection,
         model_id: int,
@@ -1408,6 +1433,8 @@ class Store:
         fixed_markup_enabled: bool = True,
         visibility: str = "public",
         allowed_user_ids: list[int] | None = None,
+        logo_url: str | None = None,
+        vendor_name: str | None = None,
     ) -> int:
         clean_slug = slug.strip()
         clean_name = display_name.strip()
@@ -1474,6 +1501,7 @@ class Store:
                     ),
                 )
             self._set_model_access_tx(conn, model_id, visibility, allowed_user_ids, now)
+            self._set_model_branding_tx(conn, model_id, logo_url, vendor_name, now)
             self._auto_link_matching_targets_tx(conn, now, model_id)
             if auto_markup_enabled and initial_sell_rates is None:
                 self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
@@ -1493,6 +1521,8 @@ class Store:
                         "auto_price_basis": auto_price_basis,
                         "visibility": visibility,
                         "allowed_user_ids": allowed_user_ids or [],
+                        "logo_url": logo_url or "",
+                        "vendor_name": vendor_name or "",
                     }
                 ),
                 None,
@@ -1692,9 +1722,11 @@ class Store:
                 "m.auto_price_basis, m.enabled, m.sort_order, m.created_at, "
                 "COALESCE(v.visibility, 'public') AS visibility, "
                 "COALESCE(t.percentage_enabled, 1) AS percentage_enabled, "
-                "COALESCE(t.fixed_enabled, 1) AS fixed_enabled "
+                "COALESCE(t.fixed_enabled, 1) AS fixed_enabled, "
+                "b.logo_url AS model_logo_url, b.vendor_name AS model_vendor_name "
                 "FROM models m LEFT JOIN model_markup_toggles t ON t.model_id = m.id "
                 "LEFT JOIN model_visibility v ON v.model_id = m.id "
+                "LEFT JOIN model_branding b ON b.model_id = m.id "
                 "ORDER BY m.sort_order ASC, m.id ASC"
             ).fetchall()
             out = []
@@ -1781,6 +1813,8 @@ class Store:
                         "visibility": r["visibility"] if r["visibility"] in ("public", "restricted") else "public",
                         "allowed_user_ids": allowed_user_ids,
                         "is_restricted": r["visibility"] == "restricted",
+                        "logo_url": r["model_logo_url"] or "",
+                        "vendor_name": r["model_vendor_name"] or "",
                     }
                 )
         return out
@@ -2654,6 +2688,16 @@ class Store:
             new_visibility = str(new_visibility).strip().lower()
             if new_visibility not in ("public", "restricted"):
                 raise validation("visibility must be 'public' or 'restricted'")
+        branding_present = "logo_url" in updates or "vendor_name" in updates
+        new_logo_url: str | None = None
+        new_vendor_name: str | None = None
+        if branding_present:
+            existing_brand = None
+            # fetched inside transaction below; validate basic sizes now
+            if updates.get("logo_url") is not None and len(str(updates.get("logo_url"))) > 500_000:
+                raise validation("model logo_url is too large")
+            if updates.get("vendor_name") is not None and len(str(updates.get("vendor_name")).strip()) > 64:
+                raise validation("vendor_name is too long (max 64 chars)")
         new_allowed: list[int] | None = None
         if "allowed_user_ids" in updates:
             raw_allowed = updates.get("allowed_user_ids")
@@ -2792,6 +2836,18 @@ class Store:
                         ).fetchall()
                     ]
                 self._set_model_access_tx(conn, model_id, eff_vis, eff_allowed, now)
+            if branding_present:
+                cur_b = conn.execute(
+                    "SELECT logo_url, vendor_name FROM model_branding WHERE model_id = ?",
+                    (model_id,),
+                ).fetchone()
+                cur_logo = cur_b["logo_url"] if cur_b else None
+                cur_vendor = cur_b["vendor_name"] if cur_b else None
+                eff_logo = updates.get("logo_url") if "logo_url" in updates else cur_logo
+                eff_vendor = updates.get("vendor_name") if "vendor_name" in updates else cur_vendor
+                new_logo_url = str(eff_logo).strip() if eff_logo is not None else None
+                new_vendor_name = str(eff_vendor).strip() if eff_vendor is not None else None
+                self._set_model_branding_tx(conn, model_id, new_logo_url, new_vendor_name, now)
             report = (
                 self._recompute_auto_markup_prices_tx(conn, actor_staff_id, now)
                 if auto_enabled
@@ -2813,6 +2869,8 @@ class Store:
                         "enabled": enabled,
                         "visibility": new_visibility,
                         "allowed_user_ids": new_allowed,
+                        "logo_url": new_logo_url,
+                        "vendor_name": new_vendor_name,
                     }
                 ),
                 None,
@@ -4284,8 +4342,10 @@ class Store:
         now = unix_now()
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT m.id, m.slug, m.display_name, m.description, m.context_length, m.max_output_tokens "
+                "SELECT m.id, m.slug, m.display_name, m.description, m.context_length, m.max_output_tokens, "
+                "b.logo_url AS model_logo_url, b.vendor_name AS model_vendor_name "
                 "FROM models m LEFT JOIN model_visibility v ON v.model_id = m.id "
+                "LEFT JOIN model_branding b ON b.model_id = m.id "
                 "WHERE m.enabled = 1 AND (COALESCE(v.visibility, 'public') = 'public' "
                 "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM model_access ma "
                 "WHERE ma.model_id = m.id AND ma.user_id = ?))) "
@@ -4318,6 +4378,8 @@ class Store:
                             "description": r["description"],
                             "context_length": r["context_length"],
                             "max_output_tokens": r["max_output_tokens"],
+                            "logo_url": r["model_logo_url"] or "",
+                            "vendor_name": r["model_vendor_name"] or "",
                         },
                         "current_sell": sell,
                     }

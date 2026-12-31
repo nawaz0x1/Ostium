@@ -365,6 +365,204 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(w[0] + w[1], ledger_sum)
 
+    def test_site_domain_pages_and_api_host_configuration(self) -> None:
+        # Dedicated auth + models pages exist and contain their expected controls.
+        anon = TestClient(self.app)
+        self.assertEqual(anon.get("/login").status_code, 200)
+        self.assertIn("Welcome Back", anon.get("/login").text)
+        self.assertEqual(anon.get("/signup").status_code, 200)
+        self.assertIn("Create Account", anon.get("/signup").text)
+        self.assertEqual(anon.get("/models").status_code, 200)
+        self.assertIn("Search models", anon.get("/models").text)
+        # Models link is present in top navigation.
+        self.assertIn('href="/models"', anon.get("/").text)
+
+        # Admin configures domain + API host; docs, landing and dashboard show it.
+        self.admin_post(
+            "/admin/api/settings",
+            {
+                "site_domain": "ostium.example.com",
+                "public_web_url": "https://app.ostium.example.com",
+                "public_gateway_url": "https://api.ostium.example.com",
+            },
+        )
+        settings = self.client.get("/admin/api/settings").json()
+        self.assertEqual(settings["site_domain"], "ostium.example.com")
+        self.assertEqual(settings["public_web_url"], "https://app.ostium.example.com")
+        self.assertEqual(settings["public_gateway_url"], "https://api.ostium.example.com")
+        self.assertIn("https://api.ostium.example.com", self.client.get("/").text)
+        self.assertIn("https://api.ostium.example.com", self.client.get("/docs").text)
+        self.assertIn("https://api.ostium.example.com", self.client.get("/models").text)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Domain, API Host", admin_html)
+        self.assertIn('value="ostium.example.com"', admin_html)
+
+        # User dashboard carries the configured API host into post-key setup docs.
+        user, csrf, _ = self.signup("domainuser@test.local", "DomainPass123!")
+        r = user.post("/api/keys", json={"name": "setup-test"}, headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 201, r.text)
+        dashboard = user.get("/app").text
+        self.assertIn("https://api.ostium.example.com", dashboard)
+        self.assertIn("keySetupBox", dashboard)
+        self.assertIn("Claude Code", dashboard)
+        self.assertIn("OpenCode", dashboard)
+        self.assertIn("Codex", dashboard)
+        # API host can also be entered as an IP/URL (e.g. http://203.0.113.10:3000).
+        self.admin_post(
+            "/admin/api/settings",
+            {"public_gateway_url": "http://203.0.113.10:3000"},
+        )
+        self.assertIn("http://203.0.113.10:3000", self.client.get("/docs").text)
+        # Invalid URL/domain rejected.
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"public_gateway_url": "ftp://bad"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_branding_name_logo_theme_and_accent_configured_from_admin(self) -> None:
+        self.admin_post(
+            "/admin/api/settings",
+            {
+                "site_name": "Nebula AI",
+                "site_logo_text": "N",
+                "site_default_theme": "light",
+                "accent_color": "#00b3ff",
+                "site_logo_url": "data:image/png;base64,iVBORw0KGgo=",
+            },
+        )
+        settings = self.client.get("/admin/api/settings").json()
+        self.assertEqual(settings["site_name"], "Nebula AI")
+        self.assertEqual(settings["site_logo_text"], "N")
+        self.assertEqual(settings["site_default_theme"], "light")
+        self.assertEqual(settings["accent_color"], "#00b3ff")
+        landing = self.client.get("/").text
+        self.assertIn("Nebula AI", landing)
+        self.assertIn("data:image/png;base64,iVBORw0KGgo=", landing)
+        self.assertIn('data-theme="light"', landing)
+        self.assertIn("--accent: #00b3ff", landing)
+        # Default theme applies to other pages too; admin panel exposes branding controls.
+        self.assertIn('data-theme="light"', self.client.get("/login").text)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Branding, Logo", admin_html)
+        self.assertIn("Nebula AI", admin_html)
+        # Invalid branding values are rejected without changing settings.
+        for bad in (
+            {"site_default_theme": "neon"},
+            {"accent_color": "not-a-color"},
+            {"site_logo_url": "javascript:alert(1)"},
+            {"site_name": "   "},
+        ):
+            r = self.client.post(
+                "/admin/api/settings", json=bad, headers={"X-CSRF-Token": self.csrf}
+            )
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_model_icon_and_vendor_configurable_from_admin(self) -> None:
+        data_logo = "data:image/png;base64,iVBORw0KGgo="
+        mid = self.admin_post(
+            "/admin/api/models",
+            {
+                "slug": "branded-model",
+                "display_name": "Branded Model",
+                "enabled": True,
+                "vendor_name": "Nebula Labs",
+                "logo_url": data_logo,
+            },
+            status=201,
+        )["id"]
+        models = self.client.get("/admin/api/models").json()["data"]
+        m = next(x for x in models if x["id"] == mid)
+        self.assertEqual(m["vendor_name"], "Nebula Labs")
+        self.assertEqual(m["logo_url"], data_logo)
+        self.assertEqual(m["effective_logo_url"], data_logo)
+        self.assertEqual(m["effective_vendor"], "Nebula Labs")
+        # Landing, /models and admin list render the custom icon/vendor.
+        for path in ("/", "/models"):
+            html = self.client.get(path).text
+            self.assertIn("Branded Model", html)
+            self.assertIn("Nebula Labs", html)
+            self.assertIn(data_logo, html)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Branded Model", admin_html)
+        self.assertIn("Nebula Labs", admin_html)
+        self.assertIn(data_logo, admin_html)
+        # Admin can update and clear custom branding.
+        self.admin_put(
+            f"/admin/api/models/{mid}",
+            {"vendor_name": "Nebula AI", "logo_url": "/static/logos/nebula.svg"},
+        )
+        models = self.client.get("/admin/api/models").json()["data"]
+        m = next(x for x in models if x["id"] == mid)
+        self.assertEqual(m["vendor_name"], "Nebula AI")
+        self.assertEqual(m["logo_url"], "/static/logos/nebula.svg")
+        self.assertIn("/static/logos/nebula.svg", self.client.get("/").text)
+        # Invalid logo URL rejected.
+        r = self.client.post(
+            "/admin/api/models",
+            json={
+                "slug": "bad-logo-model",
+                "display_name": "Bad Logo",
+                "logo_url": "javascript:alert(1)",
+            },
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_contact_page_content_configurable_from_admin(self) -> None:
+        anon = TestClient(self.app)
+        r = anon.get("/contact")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Contact Us", r.text)
+        self.assertIn('href="/contact"', anon.get("/").text)
+
+        self.admin_post(
+            "/admin/api/settings",
+            {
+                "contact_enabled": True,
+                "contact_title": "Talk to Nebula",
+                "contact_description": "Support for API and billing questions.",
+                "contact_email": "help@nebula.example",
+                "contact_response_time": "Replies within 2 hours.",
+                "contact_support_url": "https://docs.nebula.example/help",
+                "contact_discord_url": "https://discord.gg/nebula",
+                "contact_x_url": "https://x.com/nebula",
+                "contact_github_url": "https://github.com/nebula/ostium",
+            },
+        )
+        r = anon.get("/contact")
+        self.assertEqual(r.status_code, 200)
+        for needle in (
+            "Talk to Nebula",
+            "Support for API and billing questions.",
+            "help@nebula.example",
+            "Replies within 2 hours.",
+            "mailto:help@nebula.example",
+            "https://docs.nebula.example/help",
+            "https://discord.gg/nebula",
+            "https://x.com/nebula",
+            "https://github.com/nebula/ostium",
+        ):
+            self.assertIn(needle, r.text)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Contact Page", admin_html)
+        self.assertIn('value="help@nebula.example"', admin_html)
+
+        # Disable the page -> public sees a disabled notice.
+        self.admin_post("/admin/api/settings", {"contact_enabled": False})
+        r = anon.get("/contact")
+        self.assertIn("currently disabled", r.text)
+        # Invalid email/URL rejected.
+        for bad in (
+            {"contact_email": "not-an-email"},
+            {"contact_discord_url": "javascript:alert(1)"},
+        ):
+            r = self.client.post(
+                "/admin/api/settings", json=bad, headers={"X-CSRF-Token": self.csrf}
+            )
+            self.assertEqual(r.status_code, 400, bad)
+
     def test_nowpayments_webhook_signature_and_idempotency(self) -> None:
         self.admin_post(
             "/admin/api/crypto/settings",
