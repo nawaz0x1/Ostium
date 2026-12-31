@@ -735,3 +735,12 @@ html[data-theme="dark"] { color-scheme: dark; }
 .models-toolbar .field { flex: 1 1 280px; max-width: 560px; }
 .models-toolbar .model-view-controls { align-items: flex-end; gap: 12px; }
 .models-toolbar .segmented { min-height: 42px; align-items: center; }
+
+/* Footer readability: links use high-contrast ink (dark in light mode, cream in dark mode). */
+.footer-inner { color: var(--ink-soft); }
+.footer-inner strong { color: var(--ink); }
+.footer-links a { color: var(--ink); font-weight: 800; text-decoration: none; }
+.footer-links a:hover { color: var(--accent-deep); text-decoration: underline; }
+html[data-theme="light"] .footer-inner { color: #2a251d; }
+html[data-theme="light"] .footer-links a { color: #0d0c09; }
+html[data-theme="light"] .footer-links a:hover { color: var(--accent-deep); }
