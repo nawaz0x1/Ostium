@@ -1,10 +1,17 @@
+# Rust build artifacts
 target/
-build/
+
+# Runtime SQLite database & local secrets
 data/
-ostium
-bench/loadgen
+.env
+.env.*
+
+# Logs & OS noise
 *.log
 *.tmp.*
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local conversation transcripts
+latest_antigravity_chat.txt
