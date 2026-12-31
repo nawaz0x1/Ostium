@@ -19,11 +19,8 @@
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, SDK examples, systemd, Caddy SSE config, and Litestream backups).
 > - [`AGENTS.md`](AGENTS.md) — **Developer & AI-Agent Architecture Guide** (crate boundaries, integer money invariants, auto-markup pipeline, cache-affinity routing, and M2–M5 extension points).
 > - [`docs/PLAN.md`](docs/PLAN.md) — Full product, database, billing, and milestone specification (M1–M5).
-> - Legacy single-binary C prototype remains tagged at [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha) (source retained in `src/` during M1/M2 verification).
-
-<p align="center">
-  <img src="docs/screenshots/overview.png" alt="Ostium dashboard — overview" width="100%">
-</p>
+>
+> **Repository note:** `main` contains only the Rust workspace. The legacy single-binary C prototype was removed to avoid confusion and remains available solely at the [`v0.1.0-alpha`](https://github.com/nawaz0x1/Ostium/releases/tag/v0.1.0-alpha) git tag.
 
 ---
 
@@ -79,44 +76,65 @@ flowchart LR
 
 ## Quick Start (Rust Workspace)
 
+> **Full step-by-step guide:** see [`docs/SETUP.md`](docs/SETUP.md) for the complete local walkthrough, provider/model configuration via UI or `curl`, client SDK snippets, production systemd + Caddy + Litestream deployment, and troubleshooting.
+
 ### 1. Build & run tests
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# From the repository root
+make check          # cargo fmt --check + clippy -D warnings + cargo test --workspace
+make build          # cargo build --release --workspace -> target/release/{ostium-web,ostium-gateway}
 ```
 
-### 2. Start the control-plane web app (`:3001`)
+### 2. Create a local secrets directory
+
+Both binaries must share the same SQLite file and the same `OSTIUM_ENCRYPTION_KEY`:
+
+```bash
+mkdir -p data
+openssl rand -hex 32 > data/.enc_key
+chmod 600 data/.enc_key
+```
+
+### 3. Start the control-plane web app (`:3001`)
+
+In **Terminal 1**:
 
 ```bash
 export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
-export OSTIUM_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
 export OSTIUM_ADMIN_EMAIL="admin@example.com"
 export OSTIUM_ADMIN_PASSWORD="change-this-strong-password"
+export OSTIUM_WEB_BIND="127.0.0.1:3001"
 
-cargo run -p ostium-web
+./target/release/ostium-web      # or: cargo run -p ostium-web
 ```
 
-Open `http://127.0.0.1:3001`, sign in as `admin@example.com`, open **Admin Console** (`/admin`), add an upstream provider, click **Sync `/models` & Reprice**, and create a public model with **Auto-Markup (`50%` + optional fixed `In` / `Out` / `Cached` $/1M add-ons)**.
+On first boot it creates `data/ostium.db` in WAL mode, applies `migrations/0001_initial.sql`, and seeds the `admin` user. Open `http://127.0.0.1:3001`, sign in as `admin@example.com`, open **Admin Console** (`/admin`), add an upstream provider, click **Sync `/models` & Reprice**, and create a public model with **Auto-Markup (`50%` + optional fixed `In` / `Out` / `Cached` $/1M add-ons)**.
 
-### 3. Start the data-plane API gateway (`:3000`)
+### 4. Start the data-plane API gateway (`:3000`)
 
-In a second terminal (using the same `OSTIUM_DATABASE_URL` and `OSTIUM_ENCRYPTION_KEY`):
+In **Terminal 2** (same database URL and encryption key as Terminal 1):
 
 ```bash
 export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
-export OSTIUM_ENCRYPTION_KEY="<same-32-byte-hex-key>"
+export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
+export OSTIUM_GATEWAY_BIND="127.0.0.1:3000"
 
-cargo run -p ostium-gateway
+./target/release/ostium-gateway   # or: cargo run -p ostium-gateway
 ```
 
-### 4. Query the priced catalog & send chat completions
+### 5. Query the priced catalog & send chat completions
 
 ```bash
+# Health checks
+curl -s http://127.0.0.1:3001/health
+curl -s http://127.0.0.1:3000/health
+
 # Public priced catalog (RedPill-compatible, supports If-None-Match ETag caching)
 curl -s http://127.0.0.1:3000/v1/models | jq .
 
-# Chat completion (stickiness preserved automatically across turns or via X-Ostium-Session)
+# Create a user API key from the dashboard at http://127.0.0.1:3001/app, then:
 curl http://127.0.0.1:3000/v1/chat/completions \
   -H "Authorization: Bearer sk-ost-..." \
   -H "X-Ostium-Session: conv-demo-1" \
@@ -151,10 +169,13 @@ Safety guarantees:
 ## Workspace Layout
 
 ```text
-Cargo.toml                  # Rust workspace root (Edition 2024)
-AGENTS.md                   # Contributor & AI-agent architecture guide
+Cargo.toml / Cargo.lock     # Rust workspace root (Edition 2024)
+Makefile                    # Convenience wrappers: make check / build / test / run-web / run-gateway
+AGENTS.md                   # Contributor & AI-agent architecture guide (read before editing)
+SECURITY.md                 # Security model, deployment checklist and reporting
+CHANGELOG.md                # Release history (Rust 0.2.0-alpha.0 + legacy v0.1.0-alpha)
 migrations/
-  0001_initial.sql          # SQLite WAL schema & default settings
+  0001_initial.sql          # SQLite WAL schema, seed data & default settings
 crates/
   core/                     # ostium-core: nano-USD money, hybrid auto-markup, usage & SSE parser,
                             #              cache-affinity rendezvous hashing, RedPill catalog builder
@@ -163,7 +184,11 @@ crates/
   web/                      # ostium-web (:3001): landing, auth/CSRF, user dashboard, /admin control room
     tests/e2e_system.rs     # End-to-end mock-upstream integration tests (gateway + web + auto-markup)
 docs/
+  SETUP.md                  # Step-by-step local + production setup and run guide
   PLAN.md                   # Complete M0–M5 product & engineering specification
+.github/workflows/
+  ci.yml                    # Rust CI: fmt, clippy, test, release build artifacts
+  release.yml               # Tag-triggered release packaging (checksums, binaries, migrations)
 ```
 
 ---

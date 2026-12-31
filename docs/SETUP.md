@@ -2,6 +2,8 @@
 
 This guide walks you step-by-step through setting up **Ostium** locally for development/testing and deploying it in production on a Linux VPS with **systemd**, **Caddy** (automatic HTTPS + SSE streaming support), and **Litestream** (continuous SQLite backups).
 
+> **Repository note:** `main` is a pure Rust workspace (`ostium-core`, `ostium-store`, `ostium-gateway`, `ostium-web`). The legacy single-binary C prototype was removed from `main` to avoid confusion and remains available only in the `v0.1.0-alpha` git tag.
+
 ---
 
 ## Table of Contents
@@ -54,16 +56,18 @@ Because the binaries are separate, restarting `ostium-web` for UI or admin updat
 git clone https://github.com/nawaz0x1/Ostium.git
 cd Ostium
 
-# Run unit + end-to-end integration tests
-cargo test --workspace
+# Optional: run the same checks CI runs (fmt + clippy -D warnings + all tests)
+make check
 
 # Build optimized release binaries
-cargo build --release
+make build        # equivalent to: cargo build --release --workspace
 ```
 
 Compiled binaries are placed in:
 - `./target/release/ostium-web`
 - `./target/release/ostium-gateway`
+
+> **Using a prebuilt release archive instead of building from source?** Download the `ostium-v*-linux-x86_64.tar.gz` asset from the GitHub Releases page, verify its `.sha256` file, extract it, and run `./ostium-web` / `./ostium-gateway` directly — SQLite is statically bundled, so no `-dev` packages are needed. SQL migrations are compiled into `ostium-store` via `sqlx::migrate!("../../migrations")`; the `migrations/` folder in the archive is included for reference/auditing and is not required at runtime.
 
 ### Step 3.2 — Generate Your Master Encryption Key
 
@@ -109,8 +113,35 @@ Verify both services are healthy:
 
 ```bash
 curl -s http://127.0.0.1:3001/health | jq .
+# {"status":"ok","service":"ostium-web","version":"0.2.0-alpha.0"}
+
 curl -s http://127.0.0.1:3000/health | jq .
+# {"status":"ok","service":"ostium-gateway","version":"0.2.0-alpha.0"}
 ```
+
+### Step 3.5 — Verify, Stop & Reset Local State
+
+- **Check both ports are listening:** `ss -ltnp | grep -E ':(3000|3001)'`
+- **Watch logs:** both binaries log to stderr; prefix commands with `RUST_LOG=ostium_gateway=debug,ostium_store=debug,ostium_web=debug` for more detail. The seeded admin log line confirms `ostium-web` created the account.
+- **Stop the services:** press `Ctrl+C` in each terminal (both handle graceful shutdown).
+- **Reset a local dev database completely** (deletes users, providers, encrypted keys, wallets, usage):
+  ```bash
+  rm -f data/ostium.db data/ostium.db-shm data/ostium.db-wal
+  ```
+  Then restart Step 3.3 (and keep the same `data/.enc_key`).
+- **Optional one-file launcher:** write a local `data/dev.env` (the `data/` directory is git-ignored) and source it in both terminals:
+  ```bash
+  cat > data/dev.env <<EOF
+  export OSTIUM_DATABASE_URL="sqlite://$(pwd)/data/ostium.db"
+  export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
+  export OSTIUM_ADMIN_EMAIL="admin@ostium.local"
+  export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
+  export OSTIUM_WEB_BIND="127.0.0.1:3001"
+  export OSTIUM_GATEWAY_BIND="127.0.0.1:3000"
+  EOF
+  chmod 600 data/dev.env
+  source data/dev.env   # run in both terminals before starting the binaries
+  ```
 
 ---
 
@@ -271,6 +302,32 @@ curl http://127.0.0.1:3000/v1/chat/completions \
   }'
 ```
 
+### Step 4.6 — Confirm the Full Request Flow Worked
+
+After the call above succeeds, verify each layer:
+
+```bash
+# 1. Your own recent requests (session cookie):
+curl -s -b /tmp/ostium_cookies.txt http://127.0.0.1:3001/api/usage | jq .
+
+# 2. Admin overview — revenue, upstream cost, margin, recent usage:
+curl -s -b /tmp/ostium_cookies.txt http://127.0.0.1:3001/admin/api/overview | jq .
+
+# 3. Priced public model object with ETag:
+curl -si http://127.0.0.1:3000/v1/models/deepseek-v4.1-flash | head -20
+
+# 4. Streaming SSE smoke check (tokens arrive incrementally, ending with [DONE]):
+curl -N http://127.0.0.1:3000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Count 1 to 5"}],"stream":true}'
+```
+
+What you should see:
+- The `/v1/models` response shows **your marked-up selling prices** and **no** upstream provider slug, base URL, or raw cost.
+- `/api/usage` records the call with token buckets (`input_tokens`, `cached_input_tokens`, `output_tokens`), `charge_nano`, `cost_nano`, and `margin_nano`.
+- The catalog's `ETag` changes automatically whenever a provider price sync changes at least one selling rate.
+
 ---
 
 ## 5. Connecting Client SDKs & Coding Agents
@@ -342,7 +399,7 @@ By default on a fresh database, `shadow_billing_enabled` is **`true`** (M1 recon
 
 When you are ready to enforce live prepaid wallet balances:
 
-1. **Credit a user's wallet** (audited append-only ledger entry):
+1. **Credit a user's wallet** (audited append-only ledger entry — replace `1` with the target user's id from `GET /admin/api/users`):
    ```bash
    curl -s -b /tmp/ostium_cookies.txt -X POST \
      "http://127.0.0.1:3001/admin/api/users/1/credits" \

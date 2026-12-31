@@ -951,7 +951,7 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 | 8 | Content logging | Metadata only by default; no prompt/response storage | ✅ confirmed |
 | 9 | Payments at launch | Manual admin credits + voucher codes first; stablecoin watcher next (chain/token TBD: USDC on Base?) | ✅ confirmed |
 | 10 | Price entry units | Admin enters USD per 1M tokens (input/output/cached input/cache write); stored nano-USD/token; provider cost sync from `/models` where available, manual override | ✅ confirmed |
-| 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace when M1 lands; reuse existing tests as behavior spec | ✅ confirmed |
+| 11 | C prototype disposition | Keep `v0.1.0-alpha` tag as legacy C; replace `main` tree with Rust workspace at M1; C sources removed from `main` to avoid confusion (`src/`, `web/`, `tools/`, `tests/smoke_test.py`, `bench/` retired) | ✅ done |
 | 12 | Hosting & domains | Single Linux VPS (e.g. 2–4 vCPU, 4–8 GB, local SSD) + Caddy + systemd + Litestream; `api.<domain>`, `app.<domain>`, `<domain>` | ✅ confirmed |
 | 13 | Admin access model | Same users table with `role` in user/maintainer/admin; admin console behind separate hostname/Access/IP allowlist; TOTP 2FA for staff | ✅ confirmed |
 | 14 | Cache-affinity / sticky routing | Conversation-scoped sticky routing (§7.6): key = api_key + model + session fingerprint (explicit session header → `prompt_cache_key`/`user`/`metadata.user_id` → hash of system + first user message + tool names), sliding idle TTL 3600 s, weighted rendezvous for new bindings, re-bind on fallback, affinity metrics in admin | ✅ confirmed (recommended design) |
@@ -989,10 +989,10 @@ Litestream ──▶ object storage (S3/B2/R2)  ← continuous WAL replication +
 
 ## 16. Relationship to the existing C prototype
 
-- The C code in this repository (tag `v0.1.0-alpha`) validated the gateway core: HTTP server, libcurl upstream, weighted routing/failover, Anthropic↔OpenAI translation, tests. It will be **replaced** on `main` by the Rust workspace at M1; history and the `v0.1.0-alpha` tag remain as reference.
-- Reuse as **behavioral spec**: status codes, error shapes, routing semantics, failover rules, Anthropic SSE event order, cached-token parsing, the 77 smoke checks → port to Rust integration tests.
+- The C code (tag `v0.1.0-alpha`) validated the gateway core: HTTP server, libcurl upstream, weighted routing/failover, Anthropic↔OpenAI translation, tests. It has been **replaced** on `main` by the Rust workspace at M1, and the legacy C sources were **removed from `main`** (`src/`, `web/`, `tools/`, `tests/smoke_test.py`, `bench/`) to avoid confusion; history and the `v0.1.0-alpha` tag remain as reference.
+- Rust behavioral-spec coverage lives in `crates/*` unit tests and `crates/web/tests/e2e_system.rs` (gateway + web + auto-markup end-to-end mock-upstream tests).
 - **Removed from the product:** gateway-side response cache, raw upstream provider headers to users, admin-only single-tier auth, the existing `sk-gw-` keys and admin token (new user/API-key system replaces them).
-- README, banner, CHANGELOG and release workflow will be rewritten for the Rust product at M1/M3; `docs/banner` can keep the Ostium branding.
+- README, CHANGELOG, SECURITY, setup guide (`docs/SETUP.md`), CI, release workflow and Makefile are Rust-native; `docs/banner` keeps the Ostium branding.
 
 ---
 

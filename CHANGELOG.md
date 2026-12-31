@@ -16,6 +16,8 @@ All notable changes to Ostium are documented here. The format follows [Keep a Ch
 ### Removed (vs `v0.1.0-alpha` C prototype)
 
 - Removed gateway-side response caching (privacy & billing safety; provider-side cached tokens are metered and priced instead) and removed `X-Gateway-Provider` header from public responses.
+- Removed the legacy C prototype sources and tooling from `main` (`src/`, `web/`, `tools/`, `tests/smoke_test.py`, `bench/`, and old C dashboard screenshots) to avoid confusion with the Rust workspace; the C implementation remains available only in the `v0.1.0-alpha` git tag.
+- Switched `Makefile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` from the C build/smoke test to the Rust workspace (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and release builds of `ostium-gateway` + `ostium-web`).
 
 ## [0.1.0-alpha] - 2026-12-28
 

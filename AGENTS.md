@@ -102,4 +102,4 @@ cargo run -p ostium-gateway
 - **M4 — Vouchers, Stablecoin Watcher, Bulk Email & Import/Export Center**:
   - Add `vouchers`/`topups`, `email_campaigns`/`email_suppressions`, and `import_jobs` (`ostium.config.v1` bundles with `dry_run`, `merge`, `replace_config`, `restore_full` + `VACUUM INTO` pre-import snapshot).
 
-*(Note: Legacy C prototype files remain in `src/` as behavioral reference from `v0.1.0-alpha` during M1 verification and can be retired once M1/M2 cutover is complete.)*
+*(Note: The legacy C prototype was removed from `main` to avoid confusion; it remains available only in the `v0.1.0-alpha` git tag for historical reference. Do not reintroduce C sources, `src/`, `web/`, `tools/`, `tests/smoke_test.py`, or `bench/` into the workspace.)*
