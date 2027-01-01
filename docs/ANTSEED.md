@@ -104,6 +104,19 @@ antseed seller status
 Save the printed **Wallet address** — this is where you send **ETH on Base** and receive **USDC**.
 Do not share the private key.
 
+### Change seller display name
+
+Default display name looks like `antseed-neon-otter-44f4`. Set a custom name:
+
+```bash
+antseed config set identity.displayName "Quantropy"
+antseed config show | head -8
+sudo systemctl restart antseed-seller
+```
+
+The display name is shown to buyers and published in peer metadata; after changing it, restart
+the seller so the new metadata is announced.
+
 ---
 
 ## 4. Wire your Ostium gateway as upstream (Option A)
