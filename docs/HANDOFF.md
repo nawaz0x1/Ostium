@@ -55,7 +55,19 @@ Push from a terminal with GitHub auth; this sandbox/agent environment has no Git
 Moving the tag triggers the release workflow; the `-f` is needed if remote tag points at an older
 commit.
 
-### Update AWS server (Git clone at `/opt/ostium`)
+### Automated update on AWS (Git clone at `/opt/ostium`)
+```bash
+cd /opt/ostium
+./update_and_restart.sh
+# small EC2 if Rust rebuild needed: OSTIUM_CARGO_JOBS=1 ./update_and_restart.sh
+```
+It fetches/pulls `main`, stops the systemd service (or `run.sh`), backs up DB + `.enc_key` into
+`data/backups/<timestamp>/`, installs py deps, rebuilds gateway only if `crates/`/Cargo/
+`migrations/` changed (or `--rebuild`), restarts and waits for both health checks. Options:
+`--rebuild`, `--clean-target`, `--no-pull`, `--skip-backup`, `--branch`, `--service`,
+`--no-restart`, `--help`.
+
+### Manual update AWS server (Git clone at `/opt/ostium`)
 ```bash
 cd /opt/ostium
 sudo systemctl stop ostium 2>/dev/null || ./run.sh stop

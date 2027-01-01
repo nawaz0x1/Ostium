@@ -21,6 +21,7 @@ A minimal server deployment needs these files/directories:
 /opt/ostium/
 ├── ostium-gateway          # Rust gateway binary (release build or from release archive)
 ├── run.sh                  # start/stop/restart/status/logs helper
+├── update_and_restart.sh   # automated git pull + backup + deps + conditional rebuild + restart
 ├── webapp/                 # Python control plane: .py modules, templates/, static/
 ├── migrations/             # Shared SQL migrations (REQUIRED by Python webapp at startup)
 ├── .env                    # Server configuration + secrets (git-ignored, chmod 600)
@@ -514,6 +515,44 @@ cargo build --release -p ostium-gateway
 ./run.sh status
 ```
 
+### Automated update script (`./update_and_restart.sh`)
+
+The repo/release archive includes `update_and_restart.sh` (run from `/opt/ostium` in a Git clone).
+It automates the manual update flow above:
+
+```bash
+cd /opt/ostium
+./update_and_restart.sh
+```
+
+What it does:
+1. Refuses to run with tracked local changes; runs `git fetch origin main` (no pull yet)
+2. Stops systemd unit `ostium` if installed, otherwise `./run.sh stop`
+3. Backs up `data/ostium.db*` + `data/.enc_key` to `data/backups/<timestamp>/`
+4. Fast-forward pulls the latest `origin/main`
+5. Runs `.venv/bin/python -m pip install -r webapp/requirements.txt`
+6. Rebuilds `ostium-gateway` **only** if `crates/`, `Cargo.toml`, `Cargo.lock` or `migrations/`
+   changed since the server's previous commit, or if no binary exists / `--rebuild` given;
+   copies the binary to `./ostium-gateway` (`run.sh` prefers it)
+7. Starts the service again and waits for both `/health` endpoints
+
+Useful options:
+
+```bash
+./update_and_restart.sh --rebuild        # force Rust rebuild
+./update_and_restart.sh --clean-target   # rm -rf target/ after copying binary
+./update_and_restart.sh --no-pull        # restart current checkout only
+./update_and_restart.sh --skip-backup    # skip DB backup (not recommended)
+./update_and_restart.sh --branch main    # pull another branch
+./update_and_restart.sh --service ostium # systemd unit name
+./update_and_restart.sh --no-restart     # update files/deps only
+./update_and_restart.sh --help
+```
+
+On a small EC2 instance limit Rust jobs: `OSTIUM_CARGO_JOBS=1 ./update_and_restart.sh --rebuild`.
+If the script detects a failure after stopping services it attempts to restart the previous
+version; after success it prints the new commit and tells you to hard-refresh the browser.
+
 ### Updating a release-archive deployment
 
 Never overwrite `.env` or `data/`. Stop services, back up `data/`, extract the new release
@@ -567,6 +606,7 @@ Never delete `-wal`/`-shm` while services are running or copy only `ostium.db` w
 | `ostium-gateway` binary (or `target/release/ostium-gateway`) | ❌ Required | Data-plane gateway process. If deleting `target/`, first copy the release binary to `./ostium-gateway` (run.sh checks it). |
 | `.venv/` | ⚠️ Required unless deps are installed elsewhere | Needed by `run.sh`; can be rebuilt with `python3 -m venv .venv && pip install -r webapp/requirements.txt`. |
 | `run.sh` | ❌ Required for launcher | Alternatively use systemd commands manually. |
+| `update_and_restart.sh` | ✅ Optional on server | Automation helper for Git-based updates; keep if you use it, safe to delete otherwise. |
 | `data/logs/*.log` | ✅ Safe when services are stopped | Rotate/truncate freely; logs are recreated. |
 | `data/*.pid` | ✅ Safe when services are stopped | Stale PID files are recreated by `run.sh`. |
 | `__pycache__/`, `*.pyc`, `.pytest_cache/` | ✅ Safe anytime | Python bytecode/test cache; regenerated automatically. |
