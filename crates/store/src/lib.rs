@@ -2072,6 +2072,18 @@ impl OstiumStore {
             },
         };
 
+        // Public catalog brand: Admin → Settings → Site name (defaults to lowercase "ostium").
+        let site_name = settings_map
+            .get("site_name")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Ostium");
+        let public_owned_by = if site_name.eq_ignore_ascii_case("ostium") {
+            "ostium".to_string()
+        } else {
+            site_name.chars().take(60).collect::<String>()
+        };
+
         let now = unix_now();
         let model_rows = sqlx::query(
             "SELECT m.id, m.slug, m.display_name, m.description, m.context_length,
@@ -2193,7 +2205,8 @@ impl OstiumStore {
                 caps,
                 deprecation_iso,
                 &sell_rates,
-            );
+            )
+            .with_owned_by(public_owned_by.clone());
             if visibility == "public" {
                 public_objects.push(public_object.clone());
             }

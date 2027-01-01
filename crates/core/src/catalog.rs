@@ -106,7 +106,7 @@ pub struct PublicModelObject {
     pub id: String,
     pub object: &'static str,
     pub created: i64,
-    pub owned_by: &'static str,
+    pub owned_by: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -144,7 +144,7 @@ impl PublicModelObject {
             id: slug,
             object: "model",
             created: created_at,
-            owned_by: "ostium",
+            owned_by: "ostium".to_string(),
             name: display_name,
             description,
             context_length,
@@ -161,6 +161,15 @@ impl PublicModelObject {
             deprecation_date: deprecation_date_iso,
             metadata: serde_json::json!({}),
         }
+    }
+
+    /// Overrides the public `owned_by` brand (configured via Admin → Settings → Site name).
+    pub fn with_owned_by(mut self, owned_by: impl Into<String>) -> Self {
+        let value = owned_by.into();
+        if !value.trim().is_empty() {
+            self.owned_by = value;
+        }
+        self
     }
 }
 
@@ -215,6 +224,9 @@ mod tests {
         let json = serde_json::to_value(&obj).unwrap();
         assert_eq!(json["id"], "deepseek-v4.1-flash");
         assert_eq!(json["owned_by"], "ostium");
+        let custom = obj.clone().with_owned_by("Nebula AI");
+        let custom_json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(custom_json["owned_by"], "Nebula AI");
         assert_eq!(json["pricing"]["prompt"], "0.00000014");
         assert_eq!(json["pricing"]["completion"], "0.0000004");
         assert_eq!(json["pricing"]["input_cache_read"], "0.000000002");

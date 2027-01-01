@@ -636,6 +636,14 @@ class E2ESystemTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 200, r.text)
 
+        # Brand site_name should flow into /v1/models owned_by.
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"site_name": "Restricted Brand"},
+            headers=self._csrf(self.client, self.admin_csrf),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
         _proc, gw = self._spawn_gateway()
         # Anonymous + denied never see restricted model; allowed key lists it.
         self.assertEqual(requests.get(f"{gw}/v1/models", timeout=5).json()["data"], [])
@@ -653,6 +661,7 @@ class E2ESystemTest(unittest.TestCase):
         )
         self.assertEqual(allowed_list.status_code, 200)
         self.assertEqual([m["id"] for m in allowed_list.json()["data"]], ["secret-restricted-model"])
+        self.assertEqual(allowed_list.json()["data"][0]["owned_by"], "Restricted Brand")
         self.assertIn("private", allowed_list.headers.get("cache-control", ""))
         # Retrieve endpoint hides restricted model from anon/denied (404), shows to allowed.
         self.assertEqual(

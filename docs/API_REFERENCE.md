@@ -41,7 +41,7 @@ Restricted/hidden models (`visibility: "restricted"`) appear only for allowliste
   }]
 }
 ```
-No upstream provider slug/base URL/cost/margin is ever included.
+`owned_by` reflects the admin-configured **Site name** (Admin → Settings → Branding; defaults to `ostium`). No upstream provider slug/base URL/cost/margin is ever included.
 
 ### `GET /v1/models/{slug}`
 Single model object same shape; 404 if unknown/disabled.
