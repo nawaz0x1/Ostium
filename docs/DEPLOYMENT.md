@@ -67,6 +67,8 @@ ostium-v0.2.0-alpha.0-linux-x86_64.tar.gz.sha256
 
 ### 2.2 Prepare the server
 
+**Ubuntu / Debian:**
+
 ```bash
 sudo apt update
 sudo apt install -y git curl python3 python3-venv python3-pip
@@ -74,18 +76,54 @@ sudo mkdir -p /opt/ostium
 sudo chown -R "$USER":"$USER" /opt/ostium
 ```
 
+**Amazon Linux 2023 / EC2 (`ec2-user`):**
+
+```bash
+sudo dnf install -y git curl gcc gcc-c++ pkgconfig python3 python3-pip python3-devel openssl-devel
+# Python 3.11 is recommended for the webapp (see Python version note below):
+# sudo dnf install -y python3.11 python3.11-pip
+sudo mkdir -p /opt/ostium
+sudo chown -R ec2-user:ec2-user /opt/ostium
+```
+
+*(Amazon Linux 2 uses `yum` instead of `dnf`; package names are similar: `gcc`, `pkgconfig`,
+`python3`, `python3-pip`, `openssl-devel`.)*
+
+> **Python version:** use **Python 3.11+** (or 3.10+) for `ostium-web`. FastAPI/Pydantic
+> evaluates annotations like `str | None` at runtime; on Python 3.9 startup fails with
+> `TypeError: Unable to evaluate type annotation 'str | None'`. Either rebuild `.venv` with
+> `python3.11` (recommended) or install the compatibility shim inside `.venv`:
+> `pip install eval_type_backport`.
+
 Rust/Cargo is not needed on the server when using the release archive.
 
 ### 2.3 Download and extract
 
+The archive filename matches the release tag, e.g. `v0.2.0-alpha.0`:
+
 ```bash
 cd /opt/ostium
-# Download the two assets from GitHub Releases (curl/wget/browser), then:
-sha256sum -c ostium-v0.2.0-alpha.0-linux-x86_64.tar.gz.sha256
-tar -xzf ostium-v0.2.0-alpha.0-linux-x86_64.tar.gz --strip-components=1
+RELEASE_TAG="v0.2.0-alpha.0"
+BASE="https://github.com/nawaz0x1/Ostium/releases/download/${RELEASE_TAG}"
+ARCHIVE="ostium-${RELEASE_TAG}-linux-x86_64.tar.gz"
+
+curl -fLO "${BASE}/${ARCHIVE}"
+curl -fLO "${BASE}/${ARCHIVE}.sha256"
+ls -lh "${ARCHIVE}" "${ARCHIVE}.sha256"
+sha256sum -c "${ARCHIVE}.sha256"
+tar -xzf "${ARCHIVE}" --strip-components=1
 ```
 
-Verify `migrations/`, `webapp/`, `run.sh`, `ostium-gateway` and `docs/` exist.
+`sha256sum` should print `OK`, and `ls -la` should show `ostium-gateway`, `run.sh`,
+`webapp/`, and `migrations/`.
+
+If `curl` returns `404` / `Not Found`:
+- The GitHub Actions release workflow may still be running (tag push triggers it); check the
+  repository **Releases** tab.
+- If the repository is private, unauthenticated `curl` cannot download assets — use GitHub CLI
+  (`gh auth login && gh release download "$RELEASE_TAG" -R nawaz0x1/Ostium`), or download the
+  archive locally and `scp` it to the server.
+- Or skip the archive and build from Git (§3).
 
 ### 2.4 Python dependencies
 
@@ -142,6 +180,8 @@ After=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+User=ec2-user
+# Use the owner of /opt/ostium and data/ (e.g. ostium or ubuntu) — avoid running as root.
 WorkingDirectory=/opt/ostium
 ExecStart=/opt/ostium/run.sh start
 ExecStop=/opt/ostium/run.sh stop
@@ -156,6 +196,17 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ostium
 sudo systemctl status ostium
 ```
+
+`systemctl status` should show `active (exited)`; `curl -sf http://127.0.0.1:3001/health` should
+succeed. With the service enabled, Ostium **stays running after you close SSH and starts
+automatically on reboot**. Ensure ownership matches `User=`:
+
+```bash
+sudo chown -R ec2-user:ec2-user /opt/ostium
+```
+
+If you started Ostium manually with `./run.sh start`, stop it first with `./run.sh stop` before
+enabling the service so ports are not duplicated.
 
 ### 2.8 Reverse proxy, HTTPS and firewall
 
@@ -184,6 +235,38 @@ sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw enable
 ```
+
+#### Direct port access for testing (EC2 / AWS Security Group)
+
+While testing over plain HTTP (before Caddy/Cloudflare), bind to all interfaces and open the
+ports temporarily:
+
+```bash
+# /opt/ostium/.env
+OSTIUM_GATEWAY_BIND=0.0.0.0:3000
+OSTIUM_WEB_BIND=0.0.0.0:3001
+OSTIUM_SECURE_COOKIES=false
+```
+
+Restart and confirm listeners:
+
+```bash
+cd /opt/ostium && ./run.sh restart
+ss -tulpn | grep -E ':(3000|3001)'
+```
+
+In **AWS EC2 Console → Instance → Security → Security group → Edit inbound rules**, add:
+
+| Type | Port range | Source |
+|---|---|---|
+| Custom TCP | `3000-3001` | **My IP** (recommended for testing) or `0.0.0.0/0` only temporarily |
+
+Then open `http://<EC2-public-ip>:3001` and call `http://<EC2-public-ip>:3000/v1/models`.
+
+**Before going to production** (Caddy/Cloudflare Tunnel), switch `.env` back to
+`127.0.0.1:3000`/`127.0.0.1:3001`, set `OSTIUM_SECURE_COOKIES=true` behind HTTPS, and remove
+the `3000-3001` inbound rule — keep only SSH + 80/443 (or no inbound web ports with Cloudflare
+Tunnel).
 
 ### 2.9 Configure inside Admin
 
@@ -362,22 +445,60 @@ curl -sf https://api.yourdomain.com/v1/models | head -c 300
 
 Use this when you want to build on the server:
 
+**Ubuntu/Debian:**
+
 ```bash
-sudo apt install -y git curl python3 python3-venv python3-pip build-essential pkg-config
+sudo apt install -y git curl python3 python3-venv python3-pip build-essential pkg-config libssl-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
+```
 
+**Amazon Linux 2023 / EC2 (`ec2-user`):**
+
+```bash
+sudo dnf install -y git curl gcc gcc-c++ pkgconfig python3 python3-pip python3-devel openssl-devel
+# Prefer Python 3.11 for webapp:
+sudo dnf install -y python3.11 python3.11-pip
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+```
+
+Then clone/build:
+
+```bash
 git clone https://github.com/nawaz0x1/Ostium.git /opt/ostium
 cd /opt/ostium
-python3 -m venv .venv && source .venv/bin/activate
+python3.11 -m venv .venv && source .venv/bin/activate   # or python3 if 3.10+
 pip install -r webapp/requirements.txt
 cargo build --release -p ostium-gateway
 # create .env as in §2.5
 ./run.sh start
+./run.sh status
 ```
+
+If the build fails with `linker 'cc' not found`, install the C compiler/linker (`gcc`) and
+`openssl-devel` as shown above, then re-run cargo. On a small instance (1 GB RAM) if rustc is
+OOM-killed, limit parallelism: `cargo build --release -p ostium-gateway -j 1`.
 
 The repository already contains `migrations/`. If deploying manually without git, copy at
 minimum: `ostium-gateway`, `run.sh`, `webapp/`, `migrations/`.
+
+### Clean up build junk after compiling from Git
+
+Copy the compiled binary to the project root before deleting `target/`, so `run.sh` can still
+find it:
+
+```bash
+cd /opt/ostium
+cp target/release/ostium-gateway ./ostium-gateway
+chmod +x ./ostium-gateway
+rm -rf target/
+# Optional: trim Cargo caches and Python bytecode caches
+rm -rf ~/.cargo/registry/cache ~/.cargo/registry/src ~/.cargo/git/checkouts
+find /opt/ostium -name "__pycache__" -type d -exec rm -rf {} +
+```
+
+Never delete `migrations/`, `webapp/`, `run.sh`, `.venv/`, `.env`, or `data/` (see §5).
 
 ### Updating a Git deployment
 
@@ -487,6 +608,18 @@ cp -a data/ostium.db data/ostium.db-wal data/ostium.db-shm data/.enc_key \
   changes, rollback by restoring the DB backup before starting the old version.
 
 ---
+
+## 6b. Common server deployment errors
+
+| Error | Cause / fix |
+|---|---|
+| `tar: ... Cannot open: No such file or directory` | Archive not downloaded yet. Run the `curl -fLO` commands in §2.3; check the exact version/filename with `ls -lh`. If 404, release workflow not finished/private repo/use Git build §3. |
+| `error: linker 'cc' not found` during cargo | Install C compiler: `sudo dnf install -y gcc gcc-c++ pkgconfig openssl-devel` (Amazon Linux) or `build-essential pkg-config libssl-dev` (Ubuntu), then re-run `cargo build --release -p ostium-gateway`. |
+| Cargo killed / OOM on small EC2 | Use `cargo build --release -p ostium-gateway -j 1` or build on a larger instance/local machine and upload the binary/archive. |
+| `TypeError: Unable to evaluate type annotation str \| None` / `eval_type_backport` | `.venv` is Python 3.9. Rebuild `.venv` with Python 3.11+ (`rm -rf .venv && python3.11 -m venv .venv && pip install -r webapp/requirements.txt`) or temporarily `pip install eval_type_backport`. Python 3.10+ is recommended. |
+| Browser cannot reach `:3001`/`:3000` from outside | Bind `.env` to `0.0.0.0:3000`/`0.0.0.0:3001` for testing and allow ports `3000-3001` in AWS Security Group / firewall; set `OSTIUM_SECURE_COOKIES=false` for plain HTTP. Revert to `127.0.0.1` behind HTTPS/Caddy/Cloudflare. |
+| Ostium stops when SSH closes / after reboot | `./run.sh start` uses background processes + PID files but isn't boot-persistent. Install and enable the systemd unit (§2.7, include `User=ec2-user`/service owner) and stop any manual instance first. |
+| Login cookie doesn't persist on HTTPS | Set `OSTIUM_SECURE_COOKIES=true` in `.env`, restart, and use the HTTPS domain (not IP). |
 
 ## 7. Quick verification checklist after deploy
 
