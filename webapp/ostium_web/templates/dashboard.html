@@ -26,17 +26,17 @@
 <div class="grid stats">
   <div class="card stat-card">
     <div class="stat-label">Available Balance</div>
-    <div class="stat-value">${{ wallet.available_nano|usd }}</div>
-    <div class="stat-sub">Lifetime topped up: ${{ wallet.lifetime_topped_up_nano|usd }}</div>
+    <div class="stat-value" data-wallet="available_nano">${{ wallet.available_nano|usd }}</div>
+    <div class="stat-sub">Lifetime topped up: <span data-wallet="lifetime_topped_up_nano">${{ wallet.lifetime_topped_up_nano|usd }}</span></div>
   </div>
   <div class="card stat-card">
     <div class="stat-label">Reserved</div>
-    <div class="stat-value">${{ wallet.reserved_nano|usd }}</div>
+    <div class="stat-value" data-wallet="reserved_nano">${{ wallet.reserved_nano|usd }}</div>
     <div class="stat-sub">Held against in-flight requests</div>
   </div>
   <div class="card stat-card">
     <div class="stat-label">Lifetime Spend</div>
-    <div class="stat-value">${{ wallet.lifetime_spent_nano|usd }}</div>
+    <div class="stat-value" data-wallet="lifetime_spent_nano">${{ wallet.lifetime_spent_nano|usd }}</div>
     <div class="stat-sub">Settled usage charges</div>
   </div>
   <div class="card stat-card">

@@ -459,6 +459,64 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 400, bad)
 
+    def test_admin_password_reset_revokes_sessions_and_live_balance_polling(self) -> None:
+        user, _, u = self.signup("resetpw@test.local", "OldUserPass123!")
+        self.assertEqual(user.get("/api/me").status_code, 200)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("openPasswordModal", admin_html)
+        self.assertIn(">Password</button>", admin_html)
+
+        # Short password / missing reason rejected.
+        r = self.client.post(
+            f"/admin/api/users/{u['id']}/password",
+            json={"new_password": "short", "reason": "test"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post(
+            f"/admin/api/users/{u['id']}/password",
+            json={"new_password": "AdminSetPass123!", "reason": " "},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
+        # Admin sets a new password; target's existing sessions are revoked.
+        r = self.client.post(
+            f"/admin/api/users/{u['id']}/password",
+            json={"new_password": "AdminSetPass123!", "reason": "user forgot password"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(user.get("/api/me").status_code, 401)
+        old_login = TestClient(self.app).post(
+            "/auth/login", json={"email": "resetpw@test.local", "password": "OldUserPass123!"}
+        )
+        self.assertEqual(old_login.status_code, 401)
+        new_client = TestClient(self.app)
+        new_login = new_client.post(
+            "/auth/login", json={"email": "resetpw@test.local", "password": "AdminSetPass123!"}
+        )
+        self.assertEqual(new_login.status_code, 200, new_login.text)
+        logs = self.client.get("/admin/api/audit-log").json()["data"]
+        self.assertIn("user.password_reset", [l["action"] for l in logs])
+
+        # Wallet changes are immediately visible from the API and dashboard polls for live updates.
+        self.admin_post(
+            f"/admin/api/users/{u['id']}/credits",
+            {"amount_usd": "5.00", "kind": "topup", "reason": "live balance test"},
+        )
+        me = new_client.get("/api/me").json()
+        self.assertEqual(me["wallet"]["available_nano"], 5_000_000_000)
+        dash = new_client.get("/app").text
+        self.assertIn('data-wallet="available_nano"', dash)
+        js = new_client.get("/static/app.js").text
+        self.assertIn("refreshWalletBalances", js)
+        self.assertIn("/api/me", js)
+        billing = new_client.get("/billing").text
+        self.assertIn('data-wallet="available_nano"', billing)
+        account = new_client.get("/account").text
+        self.assertIn('data-wallet="available_nano"', account)
+
     def test_edit_model_slug_updates_catalog_and_key_allowlists(self) -> None:
         mid = self.admin_post(
             "/admin/api/models",

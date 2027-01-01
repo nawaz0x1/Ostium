@@ -187,6 +187,7 @@ curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
 | `POST /admin/api/users/{id}/role` **(admin)** | `{role, reason}` + last-admin guard/session invalidation |
 | `POST /admin/api/users/{id}/status` | `{status, reason}` (maintainer cannot modify admin) |
 | `POST /admin/api/users/{id}/email` | `{email}` (marks unverified, invalidates sessions) |
+| `POST /admin/api/users/{id}/password` | `{new_password, reason}` (staff; maintainers cannot modify admin accounts) — sets password with Argon2id, revokes all target sessions, audits `user.password_reset` without storing the password |
 | `GET/POST /admin/api/users/{id}/notes` | list/add internal notes |
 | `POST /admin/api/users/{id}/keys` | create key for user `{name?, rpm_limit?, tpm_limit?, max_concurrent?, spend_limit_usd?, allowed_models?}` → `{"key","secret"}` |
 | `GET /admin/api/keys` | all API keys across users + limits/spend |

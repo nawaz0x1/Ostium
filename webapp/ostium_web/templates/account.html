@@ -30,7 +30,7 @@
         <dl class="kv"><dt>Status</dt><dd>{{ user.status }}</dd></dl>
         <dl class="kv"><dt>Member Since</dt><dd>{{ user.created_at|ts }}</dd></dl>
         <dl class="kv"><dt>Email Verified</dt><dd>{{ user.email_verified_at|ts if user.email_verified_at else 'Not verified' }}</dd></dl>
-        <dl class="kv"><dt>Available Balance</dt><dd>${{ wallet.available_nano|usd }}</dd></dl>
+        <dl class="kv"><dt>Available Balance</dt><dd data-wallet="available_nano">${{ wallet.available_nano|usd }}</dd></dl>
         <dl class="kv"><dt>API Keys</dt><dd>{{ keys|length }}</dd></dl>
         <dl class="kv"><dt>Lifetime Spend</dt><dd>${{ wallet.lifetime_spent_nano|usd }}</dd></dl>
       </div>

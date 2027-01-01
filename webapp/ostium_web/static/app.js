@@ -125,3 +125,47 @@ function toggleTheme() {
   applyTheme(currentTheme() === 'light' ? 'dark' : 'light');
 }
 document.addEventListener('DOMContentLoaded', updateThemeToggle);
+
+
+/* ── Live wallet balance refresh ───────────────────────────────────────────
+ * Polls /api/me while any [data-wallet] element is on the page, so admin
+ * credits/top-ups appear in an already-open dashboard/billing/account tab.
+ * Exact integer nano-USD formatting (no floats for money). */
+function usdExactFromNano(nano) {
+  const n = Number(nano || 0);
+  const abs = Math.abs(n);
+  const whole = Math.floor(abs / 1e9);
+  const frac = abs % 1e9;
+  let s = String(whole);
+  if (frac !== 0) s += '.' + String(frac).padStart(9, '0').replace(/0+$/, '');
+  return (n < 0 ? '-' : '') + s;
+}
+async function refreshWalletBalances() {
+  if (!document.querySelector('[data-wallet]')) return;
+  try {
+    const res = await fetch('/api/me', {
+      credentials: 'same-origin',
+      headers: { 'Accept': 'application/json' },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const wallet = data && data.wallet ? data.wallet : {};
+    document.querySelectorAll('[data-wallet]').forEach(function (el) {
+      const key = el.dataset.wallet;
+      if (Object.prototype.hasOwnProperty.call(wallet, key)) {
+        el.textContent = '$' + usdExactFromNano(wallet[key]);
+      }
+    });
+  } catch (e) {
+    /* offline/transient error — keep displayed values */
+  }
+}
+document.addEventListener('DOMContentLoaded', function () {
+  if (document.querySelector('[data-wallet]')) {
+    refreshWalletBalances();
+    window.setInterval(refreshWalletBalances, 8000);
+  }
+});
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) refreshWalletBalances();
+});

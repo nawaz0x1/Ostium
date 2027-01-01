@@ -3238,6 +3238,53 @@ class Store:
                 now,
             )
 
+    def admin_set_user_password(
+        self,
+        actor_staff_id: int,
+        target_user_id: int,
+        new_password: str,
+        reason: str,
+        ip: str | None = None,
+    ) -> None:
+        """Admin/maintainer sets a user's password; revokes all target sessions; audits without secret."""
+        if not isinstance(new_password, str) or len(new_password) < 8:
+            raise validation("password must be at least 8 characters")
+        if len(new_password) > 512:
+            raise validation("password is too long")
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            raise validation("reason is required")
+        new_hash = hash_password(new_password)
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            actor = conn.execute(
+                "SELECT role, status FROM users WHERE id = ?", (actor_staff_id,)
+            ).fetchone()
+            if actor is None or actor["status"] != "active" or actor["role"] not in ("maintainer", "admin"):
+                raise forbidden("staff privileges required")
+            target = conn.execute(
+                "SELECT id, role, status FROM users WHERE id = ?", (target_user_id,)
+            ).fetchone()
+            if target is None:
+                raise not_found("target user not found")
+            if target["role"] == "admin" and actor["role"] != "admin":
+                raise forbidden("only admins can change the password of an admin account")
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (new_hash, now, target_user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "user.password_reset",
+                "user",
+                str(target_user_id),
+                _json_compact({"sessions_revoked": True, "reason": clean_reason}),
+                ip,
+                now,
+            )
+
     def update_user_status(
         self,
         actor_staff_id: int,

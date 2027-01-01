@@ -413,6 +413,7 @@
                 {% if is_admin %}<button class="btn btn-sm btn-ghost" type="button" onclick="openRoleModal({{ u.id }})">Role</button>{% endif %}
                 {% if is_admin or u.role != 'admin' %}<button class="btn btn-sm btn-ghost" type="button" onclick="openStatusModal({{ u.id }}, '{{ 'suspended' if u.status == 'active' else 'active' }}')">{{ 'Suspend' if u.status == 'active' else 'Activate' }}</button>{% endif %}
                 <button class="btn btn-sm btn-ghost" type="button" onclick="openEmailModal({{ u.id }})">Email</button>
+                <button class="btn btn-sm btn-ghost" type="button" onclick="openPasswordModal({{ u.id }})" title="Set a new password for this user">Password</button>
                 <button class="btn btn-sm btn-ghost" type="button" onclick="openNotesModal({{ u.id }})">Notes ({{ notes_by_user[u.id]|length }})</button>
                 <button class="btn btn-sm btn-dark" type="button" onclick="openCreateUserKeyModal({{ u.id }})">+ API Key</button>
               </div></td>
@@ -1482,6 +1483,29 @@ function openEmailModal(userId) {
     onSubmit: (p) => apiCall('/admin/api/users/' + userId + '/email', p, 'POST'),
   });
 }
+function openPasswordModal(userId) {
+  const u = findUser(userId); if (!u) return;
+  openFormModal({
+    title: 'Set Password — ' + u.email,
+    submitText: 'Set Password',
+    fields: [
+      { name: 'new_password', label: 'New password (min 8 characters)', type: 'password', required: true },
+      { name: 'confirm_password', label: 'Confirm new password', type: 'password', required: true },
+      { name: 'reason', label: 'Reason (required, audited)', wide: true, required: true },
+    ],
+    onSubmit: (p) => {
+      const pw = String(p.new_password || '');
+      if (pw.length < 8) { alert('Password must be at least 8 characters.'); return false; }
+      if (pw !== String(p.confirm_password || '')) { alert('Passwords do not match.'); return false; }
+      if (!String(p.reason || '').trim()) { alert('Reason is required.'); return false; }
+      return apiCall('/admin/api/users/' + userId + '/password', {
+        new_password: pw,
+        reason: String(p.reason || '').trim(),
+      }, 'POST');
+    },
+  });
+}
+
 function openNotesModal(userId) {
   const u = findUser(userId); if (!u) return;
   const notes = (ADMIN.notes_by_user || {})[String(userId)] || (ADMIN.notes_by_user || {})[userId] || [];

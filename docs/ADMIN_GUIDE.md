@@ -115,6 +115,7 @@ Table shows all users with role, status, available/reserved balance, lifetime to
 - **Role** (admin only) — user/maintainer/admin, reason required, last-admin guard, target sessions invalidated.
 - **Suspend / Activate** — sets `active`/`suspended`, invalidates sessions; admin-only for admin accounts.
 - **Email** — change email (marks unverified, invalidates sessions; admin-only for admin accounts).
+- **Password** — set a new password for any user (min 8 chars, reason required, Argon2id hash; revokes all target sessions so they must sign in again with the new password; never logged/stored in audit details; maintainers cannot change admin passwords).
 - **Notes** — view/add internal `user_notes` (never visible to the user).
 - **+ API Key** — create an API key for that user; secret is shown once to staff, and the owner can copy/reveal it later from their dashboard (encrypted at rest). In the user dashboard keys can be **paused** (temporary disable, resumable), **resumed**, or permanently **deleted**; **legacy hash-only keys** (created before encrypted copy storage) show **Link Existing Secret** (paste the old raw key; verified against its stored SHA-256 and encrypted so Copy works later) and **Replace with Copyable Key** (new key with same settings, old key paused); admin API Keys table labels disabled keys as Paused/Disabled and supports enabling/disabling via Edit Limits or revoke.
 

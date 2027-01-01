@@ -1722,6 +1722,22 @@ def create_app(config: Config | None = None) -> FastAPI:
         )
         return {"user": updated}
 
+    @app.post("/admin/api/users/{target_user_id}/password")
+    def admin_change_user_password(
+        target_user_id: int, request: Request, payload: Any = Body(...)
+    ) -> dict[str, Any]:
+        staff = require_staff(request, store, True)
+        _assert_can_manage_target(staff, target_user_id, "change the password of")
+        body = _mapping(payload)
+        store.admin_set_user_password(
+            staff["user"]["id"],
+            target_user_id,
+            _require_str(body, "new_password"),
+            _require_str(body, "reason"),
+            client_ip(request),
+        )
+        return {"ok": True}
+
     @app.get("/admin/api/users/{target_user_id}/notes")
     def admin_list_user_notes(target_user_id: int, request: Request) -> dict[str, Any]:
         require_staff(request, store, False)

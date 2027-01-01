@@ -146,9 +146,10 @@ service. Never overwrite `.env`, `data/`, `.venv`. Full commands: `docs/DEPLOYME
   Upstream Models/costs; Public Models (edit metadata, **editable public slug**, auto/manual
   markup, manual prices, targets, load balancing, visibility/access, custom **model icon/logo +
   vendor label**, **permanent Delete** keeping usage history); Users/credits/roles/status/notes;
-  API Keys/limits; Settings (**Branding/logo/default theme/accent color**, **domain/API host/public
+  User management includes **Password reset** (Argon2id, audited, sessions revoked); API Keys/limits; Settings (**Branding/logo/default theme/accent color**, **domain/API host/public
   URLs**, **Contact page** content, pricing, sync schedule, rate-limit defaults, gateway
   behavior); Payments (crypto gateway manual/NOWPayments + invoices); Import/Export; Audit Log.
+- **Live balance updates:** user dashboard/account/billing poll `/api/me` every 8s + on tab focus; gateway live billing reads wallet from SQLite per request.
 - **User area:** sidebar workspace; dashboard with spend/token bar charts (Today/Yesterday/Week/
   Month/Year/Last 6 months, enlarged axis labels); API keys (editable default names `Key 1`,
   `Key 2`, …, inline **Rename** later, copy/reveal encrypted, pause/resume, delete, legacy
