@@ -4,7 +4,9 @@ This guide covers deploying Ostium on a Linux server, updating it, migrating an 
 database, and exactly which files must be kept vs which can be safely deleted.
 
 Related: [`SETUP.md`](SETUP.md) (first-run/production details), [`OPERATIONS.md`](OPERATIONS.md)
-(backups/restore/troubleshooting), [`UPGRADING.md`](UPGRADING.md) (safe upgrade rules).
+(backups/restore/troubleshooting), [`UPGRADING.md`](UPGRADING.md) (safe upgrade rules),
+[`ANTSEED.md`](ANTSEED.md) (deploying an Antseed seller alongside Ostium on AWS: provider
+`Quantropy` → local Ostium gateway, ports UDP 6881/TCP 6882, systemd with nvm PATH).
 
 ---
 
