@@ -29,6 +29,104 @@ Cloudflare steps and file retention), [`UPGRADING.md`](UPGRADING.md) (safe upgra
   version in `Cargo.toml`/`webapp/pyproject.toml` + tag so the release workflow version check
   passes.
 
+## Exact run/update commands (copy-paste)
+
+### Run the whole stack locally
+```bash
+cd /home/nawaz/c_llm_gateway
+./run.sh start       # gateway :3000 + webapp :3001, uses .env and existing data/ostium.db
+./run.sh status
+./run.sh logs
+./run.sh stop
+./run.sh restart
+```
+Default local URLs: web `http://127.0.0.1:3001`, gateway `http://127.0.0.1:3000`,
+admin `http://127.0.0.1:3001/admin`, models `http://127.0.0.1:3001/models`, docs
+`http://127.0.0.1:3001/docs`, contact `http://127.0.0.1:3001/contact`. Admin login is seeded from
+`.env` (local `.env` uses `admin@ostium.local`; never commit real production credentials).
+
+### Push latest UI/features to GitHub
+```bash
+cd /home/nawaz/c_llm_gateway
+git push origin main
+git push -f origin v0.2.0-alpha.0
+```
+Push from a terminal with GitHub auth; this sandbox/agent environment has no GitHub credentials.
+Moving the tag triggers the release workflow; the `-f` is needed if remote tag points at an older
+commit.
+
+### Update AWS server (Git clone at `/opt/ostium`)
+```bash
+cd /opt/ostium
+sudo systemctl stop ostium 2>/dev/null || ./run.sh stop
+mkdir -p /backup/$(date +%F-%H%M)
+cp -a data/ostium.db* data/.enc_key /backup/$(date +%F-%H%M)/ 2>/dev/null || true
+git fetch origin main && git pull --ff-only origin main
+source .venv/bin/activate
+pip install -r webapp/requirements.txt
+# Only if crates/ changed:
+# cargo build --release -p ostium-gateway && cp target/release/ostium-gateway ./ostium-gateway && rm -rf target/
+sudo systemctl start ostium 2>/dev/null || ./run.sh start
+./run.sh status
+```
+UI/webapp-only changes (templates/static/routes/store) do NOT need a Rust rebuild. To avoid
+restarting gateway/streams: `kill $(cat data/ostium-web.pid); sleep 1; ./run.sh start`.
+After restart hard-refresh browser (**Ctrl+Shift+R**); static assets are version-busted in
+`base.html`. New migrations apply automatically on webapp start (backup first).
+
+### If AWS is a non-git release archive
+After pushing the tag and waiting for the GitHub release, download the new archive, verify
+`.sha256`, extract with `--exclude='.env' --exclude='data' --exclude='.venv'`, pip install, restart
+service. Never overwrite `.env`, `data/`, `.venv`. Full commands: `docs/DEPLOYMENT.md` §3.
+
+## AWS / EC2 environment details learned during deployment
+
+- User's instance prompt showed `ec2-user` on Amazon Linux; commands must use `dnf` (AL2023) or
+  `yum` (AL2), not `apt`.
+- Install build tools before cargo: `sudo dnf install -y git curl gcc gcc-c++ pkgconfig python3
+  python3-pip python3-devel openssl-devel` (missing `gcc` causes `linker 'cc' not found`).
+- Use `python3.11` for `.venv`: Amazon Linux default Python 3.9 fails FastAPI annotation
+  `str | None` with `TypeError: Unable to evaluate type annotation`; rebuild `.venv` with
+  `python3.11 -m venv .venv`, or temporary `pip install eval_type_backport`.
+- On ~1 GB RAM instance use `cargo build --release -p ostium-gateway -j 1` to avoid OOM kill.
+- After compiling from git: `cp target/release/ostium-gateway ./ostium-gateway && chmod +x
+  ./ostium-gateway && rm -rf target/` (keep binary before removing build junk; `run.sh` checks
+  `./ostium-gateway`).
+- Release archive download from GitHub may fail if release workflow hasn't finished or repo is
+  private; use `gh release download`/`scp` or build from Git.
+- Direct testing ports: `.env` `OSTIUM_GATEWAY_BIND=0.0.0.0:3000`,
+  `OSTIUM_WEB_BIND=0.0.0.0:3001`, `OSTIUM_SECURE_COOKIES=false` for plain HTTP; open
+  `3000-3001` in AWS Security Group. Before HTTPS/Caddy/Cloudflare switch back to `127.0.0.1` +
+  `OSTIUM_SECURE_COOKIES=true`, remove public 3000-3001 rule.
+- Closing SSH: `./run.sh start` backgrounds processes with PID files, but use the provided
+  systemd unit (`User=ec2-user`, `Type=oneshot`, `RemainAfterExit=yes`) and
+  `systemctl enable --now ostium` to survive logout + reboot. Stop manual `run.sh` instance
+  before enabling service.
+- Cloudflare Tunnel instructions are in `docs/DEPLOYMENT.md` §2.10 (`app.`→3001, `api.`→3000, no
+  inbound HTTP ports, set Admin → Settings domain/API URLs and `OSTIUM_SECURE_COOKIES=true`).
+
+## User preferences / UI direction (important for future edits)
+
+- Wants **everything configurable from Admin**: branding (site name, logo, default theme,
+  accent color), domain/API host/public URLs, contact page info, rate limits, restricted model
+  access, per-model icon/vendor/slug/delete, crypto payment gateway.
+- Wants docs kept up to date with every feature, deployment rule, and AWS/Cloudflare gotcha.
+- UI should be **intuitive, modern, high-contrast**:
+  - Dark default + working persisted **light/white mode** toggle; buttons stay dark; footer
+    links dark/high contrast in light mode; fonts larger/readable.
+  - Unified sidebar workspace; admin sidebar grouped with hash deep links and quick actions;
+    grouped settings cards; detailed hover **`?`** tooltips on settings fields.
+  - Landing page concise (no long text/feature strip), macOS-style curl terminal, compact model
+    preview with **Grid/Table** toggle + local vendor logos; `/models` also has Grid/Table toggle
+    near search/listing, logos, compact `K`/`M` context/max output, one-line price boxes.
+  - `/docs` is one page with dynamic harness selector buttons (Claude Code, Codex, OpenCode,
+    Cursor, etc.) that swap config instantly; post-key creation setup panel shows API host +
+    copyable harness snippets with the new key.
+  - Separate `/login`, `/signup`, `/models`, `/contact` pages; user can change password at
+    `/account`, rename API keys later, spend shows min 2 decimal places.
+- Avoid bringing back: C prototype files, `run_local.sh` duplicate, old light-only theme,
+  oversized landing copy, stale docs screenshots without updating docs.
+
 ## Implemented feature set
 
 - **Gateway API:** `POST /v1/chat/completions` (OpenAI JSON/SSE), `POST /v1/messages` +
