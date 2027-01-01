@@ -459,6 +459,52 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 400, bad)
 
+    def test_permanent_model_delete_from_admin(self) -> None:
+        mid = self.admin_post(
+            "/admin/api/models",
+            {
+                "slug": "delete-me-model",
+                "display_name": "Delete Me Model",
+                "enabled": True,
+                "input_per_million": "0.50",
+                "output_per_million": "1.00",
+                "cached_input_per_million": "0.05",
+                "auto_markup_enabled": False,
+            },
+            status=201,
+        )["id"]
+        self.assertIn("delete-me-model", self.client.get("/").text)
+        self.assertIn("deletePublicModel", self.client.get("/admin").text)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertGreater(
+                conn.execute("SELECT COUNT(*) FROM model_prices WHERE model_id = ?", (mid,)).fetchone()[0],
+                0,
+            )
+        result = self.admin_post(f"/admin/api/models/{mid}/delete")
+        self.assertTrue(result["deleted"])
+        self.assertEqual(result["slug"], "delete-me-model")
+        models = self.client.get("/admin/api/models").json()["data"]
+        self.assertFalse(any(m["id"] == mid for m in models))
+        self.assertNotIn("delete-me-model", self.client.get("/").text)
+        self.assertNotIn("delete-me-model", self.client.get("/models").text)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM model_prices WHERE model_id = ?", (mid,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM models WHERE id = ?", (mid,)).fetchone()[0],
+                0,
+            )
+        logs = self.client.get("/admin/api/audit-log").json()["data"]
+        actions = [l["action"] for l in logs]
+        self.assertIn("model.delete", actions)
+        # Deleting again -> 404.
+        r = self.client.post(
+            f"/admin/api/models/{mid}/delete", headers={"X-CSRF-Token": self.csrf}
+        )
+        self.assertEqual(r.status_code, 404)
+
     def test_default_key_names_rename_later_and_two_decimal_spend(self) -> None:
         user, csrf, _ = self.signup("keynames@test.local", "KeyNames123!")
         dashboard = user.get("/app")

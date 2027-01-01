@@ -1609,6 +1609,12 @@ def create_app(config: Config | None = None) -> FastAPI:
         store.set_public_model_enabled(staff["user"]["id"], model_id, False)
         return {"ok": True}
 
+    @app.post("/admin/api/models/{model_id}/delete")
+    def admin_delete_model(model_id: int, request: Request) -> dict[str, Any]:
+        """Permanently delete a public model + its prices/targets/access/branding (usage history kept)."""
+        staff = require_staff(request, store, True)
+        return store.delete_public_model(staff["user"]["id"], model_id, client_ip(request))
+
     @app.post("/admin/api/models/{model_id}/enable")
     def admin_enable_model(model_id: int, request: Request) -> dict[str, Any]:
         staff = require_staff(request, store, True)

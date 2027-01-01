@@ -272,6 +272,7 @@
                   <button class="btn btn-sm btn-ghost" type="button" onclick="openModelAccess({{ m.id }})">Access</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="toggleModelVisibility({{ m.id }}, {{ 'false' if m.enabled else 'true' }})">{{ 'Hide' if m.enabled else 'Publish' }}</button>
                   <button class="btn btn-sm btn-ghost" type="button" onclick="clearAffinity({{ m.id }})">Clear Affinity</button>
+                  <button class="btn btn-sm btn-danger" type="button" onclick="deletePublicModel({{ m.id }})" title="Permanently delete this public model">Delete</button>
                 </div>
               </td>
             </tr>
@@ -1341,6 +1342,15 @@ async function toggleModelVisibility(id, enabled) {
   try {
     if (enabled) await apiCall('/admin/api/models/' + id + '/enable', {}, 'POST');
     else await apiCall('/admin/api/models/' + id, {}, 'DELETE');
+    window.location.reload();
+  } catch (err) { alert(err.message); }
+}
+async function deletePublicModel(id) {
+  const m = findModel(id);
+  const label = m ? (m.display_name + ' (' + m.slug + ')') : ('#' + id);
+  if (!confirm('Permanently delete model ' + label + '? This removes its prices, routing targets, access list and branding. Existing usage history is kept. This cannot be undone.')) return;
+  try {
+    await apiCall('/admin/api/models/' + id + '/delete', {}, 'POST');
     window.location.reload();
   } catch (err) { alert(err.message); }
 }

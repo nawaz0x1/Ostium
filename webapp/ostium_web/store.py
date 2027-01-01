@@ -2921,6 +2921,49 @@ class Store:
             )
         return {"ok": True, "visibility": vis, "allowed_user_ids": allowed_user_ids or []}
 
+    def delete_public_model(
+        self,
+        actor_staff_id: int,
+        model_id: int,
+        ip: str | None = None,
+    ) -> dict[str, Any]:
+        """Permanently deletes a public model and its pricing/targets/access/branding rows.
+
+        Historical `usage_events` are NOT deleted (they store `model_slug` and snapshot rates),
+        so past usage/profit reporting still works. The catalog version is bumped so the Rust
+        gateway removes the model immediately.
+        """
+        now = unix_now()
+        with self.db.connect() as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT id, slug, display_name FROM models WHERE id = ?", (model_id,)
+            ).fetchone()
+            if row is None:
+                raise not_found(f"model {model_id} not found")
+            slug = row["slug"]
+            display_name = row["display_name"]
+            # model_prices uses ON DELETE RESTRICT, so remove dependent history explicitly first.
+            conn.execute("DELETE FROM model_prices WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM model_targets WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM routing_affinities WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM model_access WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM model_visibility WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM model_markup_toggles WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM model_branding WHERE model_id = ?", (model_id,))
+            conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+            self._bump_catalog_version_tx(conn, now)
+            self._insert_audit_tx(
+                conn,
+                actor_staff_id,
+                "model.delete",
+                "model",
+                str(model_id),
+                _json_compact({"slug": slug, "display_name": display_name, "permanent": True}),
+                ip,
+                now,
+            )
+        return {"ok": True, "deleted": True, "id": model_id, "slug": slug}
+
     def set_public_model_enabled(
         self, actor_staff_id: int, model_id: int, enabled: bool
     ) -> None:
