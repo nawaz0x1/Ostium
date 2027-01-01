@@ -762,3 +762,23 @@ html[data-theme="light"] .footer-links a:hover { color: var(--accent-deep); }
 }
 .help-tip:hover::after, .help-tip:focus::after, .help-tip:hover::before, .help-tip:focus::before { opacity: 1; visibility: visible; }
 .toggle-card .help-tip { width: 17px; height: 17px; }
+
+/* ── Big red top warning bar while shadow billing is enabled ────────────── */
+.shadow-billing-bar {
+  background: #c81e1e;
+  color: #ffffff;
+  border-top: 2px solid #7a0b0b;
+  border-bottom: 3px solid #0b0a08;
+  box-shadow: 0 4px 0 rgba(0,0,0,.18);
+  font-family: var(--font-mono);
+}
+.shadow-billing-inner {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 16px;
+  padding: 11px 0; font-size: 0.86rem; font-weight: 800; letter-spacing: 0.02em; text-align: center;
+  text-transform: uppercase;
+}
+.shadow-billing-inner strong { color: #ffffff; font-size: 0.92rem; letter-spacing: 0.04em; }
+.shadow-billing-inner span { color: #ffe4e1; font-weight: 700; }
+.shadow-billing-inner a { color: #fff4c2; font-weight: 900; text-decoration: underline; text-underline-offset: 3px; }
+.shadow-billing-inner a:hover { color: #ffffff; }
+html[data-theme="light"] .shadow-billing-bar { background: #b91c1c; color: #ffffff; }

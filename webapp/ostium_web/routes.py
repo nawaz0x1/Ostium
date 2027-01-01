@@ -613,6 +613,10 @@ def create_app(config: Config | None = None) -> FastAPI:
             if raw.get("site_default_theme") in ("dark", "light")
             else "dark",
             "accent_color": raw.get("accent_color") or "#f5a623",
+            "shadow_billing_enabled": (raw.get("shadow_billing_enabled") or "true")
+            .strip()
+            .lower()
+            in ("true", "1", "yes", "on"),
         }
 
     @app.get("/", response_class=HTMLResponse)

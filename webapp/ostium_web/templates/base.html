@@ -11,7 +11,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{{ configured_theme }}">
   <title>{% block title %}{{ page_title or (brand_name ~ ' — LLM API Gateway') }}{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css?v=17">
+  <link rel="stylesheet" href="/static/app.css?v=18">
   <style>
     :root, html[data-theme="light"] {
       --accent: {{ accent }};
@@ -77,6 +77,20 @@
     </div>
   </header>
 
+  {% if shadow_billing_enabled and current_user %}
+  <div class="shadow-billing-bar" role="alert">
+    <div class="wrap shadow-billing-inner">
+      <strong>⚠ Shadow billing is ON</strong>
+      <span>Usage is metered and shown, but wallet balances are not deducted yet.</span>
+      {% if current_user.role in ['admin', 'maintainer'] %}
+        <a href="/admin#settings">Change it in Admin → Settings → Accounts &amp; Gateway Behavior → Shadow billing</a>
+      {% else %}
+        <span>Ask an administrator to disable Shadow billing in Admin → Settings → Accounts &amp; Gateway Behavior.</span>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+
   <main id="main" class="wrap page">
     {% if flash is defined and flash %}
       <div class="alert alert-ok" role="status">{{ flash }}</div>
@@ -105,7 +119,7 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>
