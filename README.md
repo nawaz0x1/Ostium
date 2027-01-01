@@ -16,6 +16,7 @@
 - **Operators (`admin` / `maintainer`)** connect upstream providers (encrypted at rest with AES-256-GCM), attach one or more weighted providers per public model, and configure **manual prices** or **automatic provider price sync + 50% percentage markup + fixed-point (`in` / `out` / `cached`) add-ons**.
 
 > **Architecture, setup & contributor docs:**
+> - [`docs/HANDOFF.md`](docs/HANDOFF.md) — **Current project snapshot & new-session handoff**: feature inventory, latest UI/API changes, AWS/Cloudflare deployment notes, commands, godchas/invariants and remaining push/deploy steps.
 > - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — **Server deployment, updates, migrations, Cloudflare Tunnel public access, and which files to keep vs delete** (release archive + Git deploy, systemd/Caddy/Cloudflare Tunnel, existing DB migration, reset rules).
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).
 > - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — **How everything works now** (design choices, request lifecycle, routing/affinity, billing, Python webapp layers, security, code map).
@@ -262,6 +263,7 @@ webapp/
 benchmarks/
   db_bench.py               # Standalone SQLite WAL read/write/mixed/gateway capacity benchmark
 docs/
+  HANDOFF.md                # Current project state, feature inventory and new-session handoff notes
   DEPLOYMENT.md             # Server deployment, updates, migrations, keep/delete file matrix
   SETUP.md                  # Step-by-step local + production setup and run guide
   DB_BENCHMARK.md           # SQLite read/write capacity benchmark methodology & sample results

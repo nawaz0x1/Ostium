@@ -1,5 +1,7 @@
 # Ostium — Agent & Contributor Architecture Guide
 
+> **Starting a new session or switching agents?** Read [`docs/HANDOFF.md`](docs/HANDOFF.md) first — it records the current feature set, local/AWS deployment state, manual update steps, known gotchas and invariants. This file defines the architecture rules that must not be broken.
+
 > **Start here!** This guide explains how the Rust workspace is organized, the core financial/security invariants that must never be broken, how automatic provider price checking + percentage markup works, and where upcoming M2–M5 milestones plug in.
 > - Step-by-step local & production setup guide: [`docs/SETUP.md`](docs/SETUP.md)
 > - Full product & milestone specification: [`docs/PLAN.md`](docs/PLAN.md)

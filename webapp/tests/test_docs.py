@@ -35,6 +35,8 @@ class DocsTest(unittest.TestCase):
             "docs/OPERATIONS.md": ["Backup", "Troubleshooting", "shadow_billing_enabled"],
             "docs/TESTING.md": ["pytest", "test_anthropic.py", "test_gateway_limits.py"],
             "docs/WEBAPP_TRANSITION.md": ["AES-256-GCM", "Argon2id", "nano-USD", "rollback"],
+            "docs/HANDOFF.md": ["Current snapshot", "AWS", "Gotchas / invariants to preserve"],
+            "docs/DEPLOYMENT.md": ["Cloudflare Tunnel", "migrations/", "User=ec2-user"],
             "docs/PLAN.md": ["Implementation status update"],
         }
         for rel, needles in expected.items():
