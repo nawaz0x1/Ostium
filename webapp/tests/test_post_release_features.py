@@ -459,6 +459,17 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 400, bad)
 
+    def test_shadow_billing_notice_and_live_billing_toggle(self) -> None:
+        user, _, _ = self.signup("shadow@test.local", "ShadowPass123!")
+        dash = user.get("/app").text
+        self.assertIn("Shadow billing is ON", dash)
+        self.assertIn("not deducted yet", dash)
+        # Admin switches to live billing -> notice disappears from re-rendered dashboard.
+        self.admin_post("/admin/api/settings", {"shadow_billing_enabled": False})
+        dash_live = user.get("/app").text
+        self.assertNotIn("Shadow billing is ON", dash_live)
+        self.assertEqual(self.client.get("/admin/api/settings").json()["shadow_billing_enabled"], "false")
+
     def test_admin_password_reset_revokes_sessions_and_live_balance_polling(self) -> None:
         user, _, u = self.signup("resetpw@test.local", "OldUserPass123!")
         self.assertEqual(user.get("/api/me").status_code, 200)

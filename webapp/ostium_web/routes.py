@@ -861,6 +861,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             accessible_models = []
         default_model = accessible_models[0]["slug"] if accessible_models else "your-model-slug"
         gateway_base = _public_gateway_base(request, store)
+        shadow_billing = (store.get_setting("shadow_billing_enabled") or "true").strip().lower() in (
+            "true",
+            "1",
+            "yes",
+            "on",
+        )
         existing_names = {k["name"] for k in keys}
         key_seq = 1
         while f"Key {key_seq}" in existing_names:
@@ -880,6 +886,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "gateway_base": gateway_base,
                 "default_model": default_model,
                 "default_key_name": default_key_name,
+                "shadow_billing": shadow_billing,
                 **{k: v for k, v in _site_context().items()},
             },
         )
