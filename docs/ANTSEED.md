@@ -109,7 +109,7 @@ Do not share the private key.
 Default display name looks like `antseed-neon-otter-44f4`. Set a custom name:
 
 ```bash
-antseed config set identity.displayName "Quantropy"
+antseed config set identity.displayName "Quantflow"
 antseed config show | head -8
 sudo systemctl restart antseed-seller
 ```
@@ -166,10 +166,10 @@ antseed config seller remove-service <provider> <serviceId>
 antseed config seller remove-provider <provider>
 ```
 
-### 4.3 Add provider `Quantropy`
+### 4.3 Add provider `Quantflow`
 
 ```bash
-antseed config seller add-provider Quantropy \
+antseed config seller add-provider Quantflow \
   --plugin openai \
   --base-url http://127.0.0.1:3000
 ```
@@ -179,12 +179,12 @@ antseed config seller add-provider Quantropy \
 Example config used on this server (maps buyer-facing service IDs to Ostium upstream IDs):
 
 ```bash
-antseed config seller add-service Quantropy deepseek-v4.1-flash \
+antseed config seller add-service Quantflow deepseek-v4.1-flash \
   --upstream "deepseek/DeepSeek-V4.1-Flash" \
   --input 0.20 --cached 0.003 --output 0.40 \
   --categories coding
 
-antseed config seller add-service Quantropy deepseek-v4.1-flash-abliterated \
+antseed config seller add-service Quantflow deepseek-v4.1-flash-abliterated \
   --upstream "deepseek/DeepSeek-V4.1-Flash-abliterated" \
   --input 0.45 --cached 0.005 --output 0.90 \
   --categories coding
@@ -194,8 +194,52 @@ antseed config seller add-service Quantropy deepseek-v4.1-flash-abliterated \
 > (zero margin). Set your selling prices above your Ostium cost if you want margin, e.g.:
 
 ```bash
-antseed seller settings set --price Quantropy/deepseek-v4.1-flash=0.30/0.60/0.005
+antseed seller settings set --price Quantflow/deepseek-v4.1-flash=0.30/0.60/0.005
 ```
+
+### 4.4b Change prices later (no ETH/restart cost)
+
+Format: `[provider/]model=<input>/<output>/<cached>` in **USD per 1M tokens**
+(input first, then output, then cached input). Always include the provider name.
+
+```bash
+# Current example prices:
+# deepseek-v4.1-flash:             input 0.20 / output 0.40 / cached 0.003
+# deepseek-v4.1-flash-abliterated: input 0.45 / output 0.90 / cached 0.005
+
+# Raise the first service to 50% margin (0.30 / 0.60 / 0.005):
+antseed seller settings set --price Quantflow/deepseek-v4.1-flash=0.30/0.60/0.005
+
+# Both services in one command:
+antseed seller settings set \
+  --price Quantflow/deepseek-v4.1-flash=0.30/0.60/0.005 \
+  --price Quantflow/deepseek-v4.1-flash-abliterated=0.45/0.90/0.005
+
+# Apply changes (seller reloads config/meta on restart):
+sudo systemctl restart antseed-seller
+sudo systemctl status antseed-seller --no-pager
+```
+
+Verify the prices after restart:
+
+```bash
+antseed config seller show
+curl -s http://localhost:6882/metadata | python3 -m json.tool | grep -A6 -i pricing
+```
+
+Notes:
+- Cached input price must be **less than or equal to** input price.
+- Use `antseed seller settings set --price ...` (not raw `config seller set ...`) for dotted
+  service ids like `kimi-k2.6`.
+- Buyers see updated prices in the seller metadata after the restart; changing price does not
+  require re-registering on-chain or spending ETH.
+- Other seller settings:
+  ```bash
+  antseed seller settings                  # show current settings
+  antseed seller settings set --max-buyers 5
+  antseed seller settings set --display-name "Quantflow"   # seller display override (if applicable)
+  antseed config set identity.displayName "Quantflow"      # peer identity display name
+  ```
 
 Check config:
 
@@ -210,7 +254,7 @@ Expected fields:
   "reserveFloor": 10,
   "maxConcurrentBuyers": 50,
   "providers": {
-    "Quantropy": {
+    "Quantflow": {
       "plugin": "openai",
       "baseUrl": "http://127.0.0.1:3000",
       "services": {
@@ -442,14 +486,14 @@ securely off-host (not in git).
 |---|---|
 | `systemd status=127` / service auto-restarts | `antseed` shebang can’t find `node`; add nvm bin to `Environment=PATH=...` and `Environment=HOME=/home/ec2-user`, reload/restart. |
 | `EnvironmentFile` ignored / missing vars | Env file must be plain `KEY=value` lines (no `export`, no quotes needed); `chmod 600`; verify with `sudo systemctl cat antseed-seller` and `grep -E '^[A-Z_]+=' ~/.config/antseed/env | cut -d= -f1` (don’t print values). |
-| `Invalid seller config key` | Use `add-service` / `remove-service` / `seller settings set`; use exact provider names (`Quantropy`) and service IDs. |
+| `Invalid seller config key` | Use `add-service` / `remove-service` / `seller settings set`; use exact provider names (`Quantflow`) and service IDs. |
 | Old provider still configured | `antseed config seller show`; `remove-service <provider> <service>` then `remove-provider <provider>`. |
 | `seller.publicAddress is empty` | `antseed config seller set publicAddress "<public-ip>:6882"`. |
 | `insufficient funds` on register | Send ETH on **Base** to wallet address; error `want <wei>` gives exact amount. |
 | `doctor` fails locally | Seller isn’t running/listening on 6882; check `systemctl status`, `ss -lntup | grep 6882`, journal. Run `doctor` only after seller starts. |
 | `doctor` passes locally, buyers can’t connect | Open AWS Security Group TCP 6882 + UDP 6881 from `0.0.0.0/0`, host firewalld, verify from external `nc -vz`, check Elastic IP/publicAddress. |
 | Buyer requests fail via Ostium upstream | Check Ostium key `OPENAI_API_KEY` works from server (`curl .../v1/models -H Authorization`), gateway is on `127.0.0.1:3000`, model not restricted/key allowlist includes it, Ostium billing/credit if live mode. |
-| Price change not applied | `antseed seller settings set --price Quantropy/<model>=<in>/<out>/<cached>` then restart service; avoid old CLI dot-splitting bugs by using `settings set`, not `config seller set` on dotted service IDs. |
+| Price change not applied | `antseed seller settings set --price Quantflow/<model>=<in>/<out>/<cached>` then restart service; avoid old CLI dot-splitting bugs by using `settings set`, not `config seller set` on dotted service IDs. |
 | `Peers connected: 0` initially | Normal right after start; DHT discovery can take a few minutes. Check `network peer` / `network browse`. |
 | Public IP changed | Update `publicAddress` or attach an Elastic IP; EC2 public IPs can change on stop/start. |
 
@@ -460,7 +504,7 @@ securely off-host (not in git).
 - [ ] Node 20+, `@antseed/cli` installed
 - [ ] `ANTSEED_IDENTITY_HEX` + `OPENAI_API_KEY` in `~/.config/antseed/env` (`chmod 600`)
 - [ ] Ostium gateway reachable on `127.0.0.1:3000` and API key works
-- [ ] Provider `Quantropy` (openai, `baseUrl http://127.0.0.1:3000`) with services/prices
+- [ ] Provider `Quantflow` (openai, `baseUrl http://127.0.0.1:3000`) with services/prices
 - [ ] ETH on Base sent to seller wallet; `Seller eligible: true`
 - [ ] AWS SG inbound: UDP 6881, TCP 6882 (+ SSH); host firewall if active
 - [ ] `publicAddress = <Elastic-IP-or-domain>:6882`

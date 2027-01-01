@@ -16,7 +16,7 @@
 - **Operators (`admin` / `maintainer`)** connect upstream providers (encrypted at rest with AES-256-GCM), attach one or more weighted providers per public model, and configure **manual prices** or **automatic provider price sync + 50% percentage markup + fixed-point (`in` / `out` / `cached`) add-ons**.
 
 > **Architecture, setup & contributor docs:**
-> - [`docs/ANTSEED.md`](docs/ANTSEED.md) — **Full Antseed seller deployment on AWS**: Node/CLI, own identity key/env file, Ostium gateway as upstream (`Quantropy`), services/prices, Base ETH registration, AWS ports UDP 6881/TCP 6882, systemd unit with nvm PATH, doctor/reachability and troubleshooting.
+> - [`docs/ANTSEED.md`](docs/ANTSEED.md) — **Full Antseed seller deployment on AWS**: Node/CLI, own identity key/env file, Ostium gateway as upstream (`Quantflow`), services/prices, Base ETH registration, AWS ports UDP 6881/TCP 6882, systemd unit with nvm PATH, doctor/reachability and troubleshooting.
 > - [`docs/HANDOFF.md`](docs/HANDOFF.md) — **Current project snapshot & new-session handoff**: feature inventory, latest UI/API changes, AWS/Cloudflare deployment notes, commands, godchas/invariants and remaining push/deploy steps.
 > - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — **Server deployment, updates, migrations, Cloudflare Tunnel public access, and which files to keep vs delete** (release archive + Git deploy, systemd/Caddy/Cloudflare Tunnel, existing DB migration, reset rules).
 > - [`docs/SETUP.md`](docs/SETUP.md) — **Step-by-Step Local & Production Setup Guide** (first-run walkthrough, provider sync & 50% + fixed auto-markup config, admin console, SDK examples, systemd, Caddy SSE config, and Litestream backups).

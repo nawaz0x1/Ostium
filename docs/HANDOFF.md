@@ -5,7 +5,7 @@ Use this file when starting a new chat/session or switching agents. Read it toge
 Cloudflare steps and file retention), [`UPGRADING.md`](UPGRADING.md) (safe upgrade rules), and
 [`API_REFERENCE.md`](API_REFERENCE.md) / [`ADMIN_GUIDE.md`](ADMIN_GUIDE.md).
 
-For Antseed seller setup on AWS see [`ANTSEED.md`](ANTSEED.md) (provider `Quantropy`,
+For Antseed seller setup on AWS see [`ANTSEED.md`](ANTSEED.md) (provider `Quantflow`,
 `baseUrl http://127.0.0.1:3000`, services deepseek-v4.1-flash / deepseek-v4.1-flash-abliterated,
 ports UDP 6881 + TCP 6882, systemd PATH/HOME drop-in for nvm Node, publicAddress).
 

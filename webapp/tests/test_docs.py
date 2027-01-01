@@ -36,7 +36,7 @@ class DocsTest(unittest.TestCase):
             "docs/TESTING.md": ["pytest", "test_anthropic.py", "test_gateway_limits.py"],
             "docs/WEBAPP_TRANSITION.md": ["AES-256-GCM", "Argon2id", "nano-USD", "rollback"],
             "docs/HANDOFF.md": ["Current snapshot", "AWS", "Gotchas / invariants to preserve"],
-            "docs/ANTSEED.md": ["Quantropy", "6881", "6882", "ANTSEED_IDENTITY_HEX", "status=127"],
+            "docs/ANTSEED.md": ["Quantflow", "6881", "6882", "ANTSEED_IDENTITY_HEX", "status=127"],
             "docs/DEPLOYMENT.md": ["Cloudflare Tunnel", "migrations/", "User=ec2-user"],
             "docs/PLAN.md": ["Implementation status update"],
         }
