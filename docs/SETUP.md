@@ -50,7 +50,9 @@ Because the processes are separate, restarting the Python `ostium-web` for UI or
 
 ## 2. Prerequisites
 
-> **Python 3.10+ required (3.11/3.12 recommended)** for `ostium-web` — FastAPI evaluates modern `X | None` type annotations at startup. On Python 3.9 the webapp fails with `TypeError: Unable to evaluate type annotation`; rebuild `.venv` with Python 3.11+ (or `pip install eval_type_backport` as a temporary shim). On Amazon Linux/EC2 see [`DEPLOYMENT.md`](DEPLOYMENT.md) for `dnf` package names, `gcc`/`openssl-devel`, AWS Security Group direct-port testing, Python 3.11 setup and the `User=ec2-user` systemd unit.
+# Python 3.11+ note
+
+> **Use Python 3.11+ for `ostium-web` (full codebase supports 3.11/3.12/3.13/3.14).** FastAPI evaluates modern `X | None` type annotations at startup, so Python 3.9 (default on older Amazon Linux) fails with `TypeError: Unable to evaluate type annotation`. Rebuild `.venv` with Python 3.11+ (`rm -rf .venv && python3.11 -m venv .venv && pip install -r webapp/requirements.txt`) or as a temporary shim on 3.9 install `eval_type_backport`. On Amazon Linux/EC2 see [`DEPLOYMENT.md`](DEPLOYMENT.md) for `dnf` packages, `gcc`/`openssl-devel`, AWS Security Group direct-port testing, Python 3.11 setup and the `User=ec2-user` systemd unit (so Ostium survives closing SSH/reboots).
 
 - **OS:** Linux (x86_64 or aarch64), macOS, or WSL2.
 - **Rust Toolchain (gateway):** Rust `1.85+` (Edition 2024 supported). Install via [rustup](https://rustup.rs):
