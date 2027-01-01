@@ -1269,6 +1269,7 @@ function editModel(id) {
   openFormModal({
     title: 'Edit Public Model #' + id + ' — ' + m.slug,
     fields: [
+      { name: 'slug', label: 'Public model slug / model ID', value: m.slug, required: true, wide: true, hint: 'Clients send this as the model field. Changing it changes the public model ID; API-key model allowlists referencing the old slug are updated automatically. Existing clients must switch to the new slug.' },
       { name: 'display_name', label: 'Display name', value: m.display_name, required: true },
       { name: 'description', label: 'Description', wide: true, value: m.description || '' },
       { name: 'context_length', label: 'Context length', type: 'number', min: 1, value: m.context_length },
@@ -1291,6 +1292,8 @@ function editModel(id) {
     ],
     onSubmit: (p) => {
       p.markup_percent = normalizeMarkupPercent(p.markup_percent);
+      p.slug = String(p.slug || '').trim();
+      if (p.slug !== m.slug && !confirm('Change public model slug from "' + m.slug + '" to "' + p.slug + '"? Existing clients must update to the new model ID. API-key allowlists are migrated automatically.')) return false;
       return apiCall('/admin/api/models/' + id, p, 'PUT');
     },
   });

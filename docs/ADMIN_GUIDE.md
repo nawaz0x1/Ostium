@@ -89,6 +89,7 @@ Each public model has an access mode controlled from **Public Models → Access*
 - The allowlist is a multi-select of existing users (`visibility: "restricted"`, `allowed_user_ids: [1, 2, ...]`). Restricted models return `404 model_not_found` to other callers so their existence is not leaked.
 - A key's own `allowed_model_ids` allowlist still applies on top of user-level access: both must allow the model when the key has an allowlist configured.
 - Changing access bumps `catalog_version` so the Rust gateway hot-reloads its catalog snapshot.
+- **Edit Model → Public model slug / model ID** can be changed (letters, numbers, `. _ : / @ + -`; max 128 chars). The slug is what clients send as `"model"`. Renaming updates the public catalog immediately (`catalog_version` bump), rejects duplicate slugs, keeps price/target/branding rows (bound by model ID), and automatically rewrites any API-key `allowed_models` allowlist entry from the old slug to the new one. Existing clients must switch to the new model ID.
 - **Delete** on a Public Models row permanently removes the model from the catalog and deletes its prices, routing targets, affinity bindings, access allowlist, markup toggles, and branding. Past `usage_events` remain for historical usage/profit reporting; the action is audited as `model.delete` and cannot be undone. (Use **Hide** instead if you only want to unpublish temporarily.)
 
 ## 4b. Load Balancing & Sticky Session Routing

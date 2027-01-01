@@ -459,6 +459,58 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 400, bad)
 
+    def test_edit_model_slug_updates_catalog_and_key_allowlists(self) -> None:
+        mid = self.admin_post(
+            "/admin/api/models",
+            {"slug": "old-model-slug", "display_name": "Slug Model", "enabled": True},
+            status=201,
+        )["id"]
+        user, csrf, _ = self.signup("slugkey@test.local", "SlugKeyPass123!")
+        r = user.post(
+            "/api/keys",
+            json={"name": "Allow Old", "allowed_models": ["old-model-slug", "other-model"]},
+            headers={"X-CSRF-Token": csrf},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        key_id = r.json()["key"]["id"]
+
+        # Rename slug via partial PUT (admin Edit Model modal sends slug + fields).
+        self.admin_put(
+            f"/admin/api/models/{mid}",
+            {"slug": "new-model-slug", "display_name": "Slug Model"},
+        )
+        models = self.client.get("/admin/api/models").json()["data"]
+        model = next(m for m in models if m["id"] == mid)
+        self.assertEqual(model["slug"], "new-model-slug")
+        self.assertIn("new-model-slug", self.client.get("/").text)
+        self.assertIn("new-model-slug", self.client.get("/docs").text)
+        self.assertNotIn("old-model-slug", self.client.get("/").text)
+        keys = user.get("/api/keys").json()["data"]
+        key = next(k for k in keys if k["id"] == key_id)
+        self.assertEqual(key["allowed_models"], ["new-model-slug", "other-model"])
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Public model slug", admin_html)
+        self.assertIn("new-model-slug", admin_html)
+
+        # Duplicate slug rejected (409), invalid slug rejected (400).
+        self.admin_post(
+            "/admin/api/models",
+            {"slug": "taken-slug", "display_name": "Taken", "enabled": True},
+            status=201,
+        )
+        r = self.client.put(
+            f"/admin/api/models/{mid}",
+            json={"slug": "taken-slug"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 409, r.text)
+        r = self.client.put(
+            f"/admin/api/models/{mid}",
+            json={"slug": "bad slug with spaces"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400, r.text)
+
     def test_permanent_model_delete_from_admin(self) -> None:
         mid = self.admin_post(
             "/admin/api/models",

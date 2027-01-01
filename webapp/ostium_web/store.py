@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -2730,6 +2731,15 @@ class Store:
                     raise validation("allowed_user_ids must be a list of user IDs") from exc
                 if uid not in new_allowed:
                     new_allowed.append(uid)
+        new_slug = None
+        if "slug" in updates:
+            new_slug = str(updates.get("slug") or "").strip()
+            if not new_slug or len(new_slug) > 128:
+                raise validation("model slug must be 1-128 characters")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,127}", new_slug):
+                raise validation(
+                    "model slug may contain letters, numbers, . _ : / @ + - and must start alphanumeric"
+                )
         basis = updates.get("auto_price_basis")
         if basis is not None and basis not in ("max", "weighted"):
             raise validation("auto_price_basis must be 'max' or 'weighted'")
@@ -2749,6 +2759,14 @@ class Store:
             def pick(key: str, current: Any) -> Any:
                 return updates[key] if key in updates else current
 
+            old_slug = existing["slug"]
+            slug = new_slug if new_slug is not None else old_slug
+            if slug != old_slug:
+                dup = conn.execute(
+                    "SELECT id FROM models WHERE slug = ? AND id != ?", (slug, model_id)
+                ).fetchone()
+                if dup is not None:
+                    raise conflict("model slug is already in use")
             display_name = str(pick("display_name", existing["display_name"]) or "").strip()
             if not display_name:
                 raise validation("display_name is required")
@@ -2784,12 +2802,13 @@ class Store:
             sort_order = int(pick("sort_order", existing["sort_order"]) or 0)
 
             conn.execute(
-                "UPDATE models SET display_name = ?, description = ?, context_length = ?, "
+                "UPDATE models SET slug = ?, display_name = ?, description = ?, context_length = ?, "
                 "max_output_tokens = ?, capabilities = ?, deprecation_date = ?, auto_markup_enabled = ?, "
                 "markup_bps = ?, fixed_markup_input_nano = ?, fixed_markup_output_nano = ?, "
                 "fixed_markup_cached_input_nano = ?, fixed_markup_cache_write_nano = ?, "
                 "auto_price_basis = ?, enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?",
                 (
+                    slug,
                     display_name,
                     desc,
                     ctx,
@@ -2809,6 +2828,27 @@ class Store:
                     model_id,
                 ),
             )
+            if slug != old_slug:
+                # Keep API-key model allowlists working after a public slug rename.
+                key_rows = conn.execute(
+                    "SELECT id, allowed_model_ids FROM api_keys WHERE allowed_model_ids IS NOT NULL"
+                ).fetchall()
+                for kr in key_rows:
+                    try:
+                        allowed_list = json.loads(kr["allowed_model_ids"])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(allowed_list, list) or old_slug not in allowed_list:
+                        continue
+                    replaced = []
+                    for item in allowed_list:
+                        val = slug if item == old_slug else item
+                        if val not in replaced:
+                            replaced.append(val)
+                    conn.execute(
+                        "UPDATE api_keys SET allowed_model_ids = ? WHERE id = ?",
+                        (_json_compact(replaced), kr["id"]),
+                    )
             if (
                 "percentage_markup_enabled" in updates
                 or "fixed_markup_enabled" in updates
@@ -2877,6 +2917,8 @@ class Store:
                 str(model_id),
                 _json_compact(
                     {
+                        "slug": slug,
+                        "previous_slug": old_slug if slug != old_slug else None,
                         "display_name": display_name,
                         "auto_markup_enabled": auto_enabled,
                         "markup_bps": markup_bps,

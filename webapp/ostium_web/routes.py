@@ -1536,6 +1536,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         staff = require_staff(request, store, True)
         body = _mapping(payload)
         updates: dict[str, Any] = {}
+        if "slug" in body:
+            updates["slug"] = body["slug"]
         if "display_name" in body:
             updates["display_name"] = body["display_name"]
         if "description" in body:
