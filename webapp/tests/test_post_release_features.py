@@ -478,6 +478,26 @@ class PostReleaseFeaturesTest(unittest.TestCase):
         self.assertEqual(settings["site_logo_text"], "N")
         self.assertEqual(settings["site_default_theme"], "light")
         self.assertEqual(settings["accent_color"], "#00b3ff")
+        self.assertEqual(settings["site_logo_box_enabled"], "true")
+        self.assertEqual(settings["site_logo_box_color"], "#ffffff")
+        landing = self.client.get("/").text
+        self.assertIn("logo-box-on", landing)
+        self.assertIn("background: #ffffff", landing)
+        # Logo box can be disabled and recolored from admin settings.
+        self.admin_post(
+            "/admin/api/settings",
+            {"site_logo_box_enabled": False, "site_logo_box_color": "#112233"},
+        )
+        settings = self.client.get("/admin/api/settings").json()
+        self.assertEqual(settings["site_logo_box_enabled"], "false")
+        self.assertEqual(settings["site_logo_box_color"], "#112233")
+        self.assertNotIn("logo-box-on", self.client.get("/").text)
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"site_logo_box_color": "not-a-color"},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
         landing = self.client.get("/").text
         self.assertIn("Nebula AI", landing)
         self.assertIn("data:image/png;base64,iVBORw0KGgo=", landing)

@@ -13,7 +13,7 @@
   <title>{% block title %}{{ page_title or ((site_title or brand_name) ~ ' — LLM API Gateway') }}{% endblock %}</title>
   <link rel="icon" href="{{ logo_url }}">
   <link rel="apple-touch-icon" href="{{ logo_url }}">
-  <link rel="stylesheet" href="/static/app.css?v=29">
+  <link rel="stylesheet" href="/static/app.css?v=30">
   <style>
     :root, html[data-theme="light"] {
       --accent: {{ accent }};
@@ -72,7 +72,7 @@
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a class="brand" href="/" aria-label="{{ brand_name }} home">
-        {% if logo_url %}<img class="brand-logo" src="{{ logo_url }}" alt="{{ brand_name }} logo">{% else %}<span class="brand-mark" aria-hidden="true">{{ logo_text }}</span>{% endif %}
+        {% if logo_url %}<span class="brand-logo-box{% if site_logo_box_enabled %} logo-box-on{% endif %}"{% if site_logo_box_enabled %} style="background: {{ site_logo_box_color or '#ffffff' }}"{% endif %}><img class="brand-logo" src="{{ logo_url }}" alt="{{ brand_name }} logo"></span>{% else %}<span class="brand-mark" aria-hidden="true">{{ logo_text }}</span>{% endif %}
         <span class="brand-text">{{ brand_name }}</span>
       </a>
 
@@ -150,7 +150,7 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

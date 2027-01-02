@@ -63,6 +63,15 @@ def validate_setting_value(key: str, value: str) -> str:
         if len(val) == 4:
             val = "#" + "".join(ch * 2 for ch in val[1:])
         return val
+    if key == "site_logo_box_color":
+        val = value.strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{3}([0-9a-f]{3})?", val):
+            raise validation("site_logo_box_color must be a hex color like #ffffff")
+        if len(val) == 4:
+            val = "#" + "".join(ch * 2 for ch in val[1:])
+        return val
+    if key == "site_login_box_placeholder":
+        return value
     if key == "site_default_theme":
         val = value.strip().lower()
         if val not in ("system", "dark", "light"):
@@ -90,7 +99,7 @@ def validate_setting_value(key: str, value: str) -> str:
         return raw_domain
     if key in ("shadow_billing_enabled", "signup_enabled", "public_models_endpoint", "rate_limits_enabled",
                "percentage_markup_enabled", "fixed_markup_enabled", "contact_enabled",
-               "auto_price_sync_enabled", "enabled"):
+               "auto_price_sync_enabled", "site_logo_box_enabled", "enabled"):
         low = value.strip().lower()
         if low in ("true", "1", "yes", "on"):
             return "true"

@@ -311,6 +311,8 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     )
     out.setdefault("site_logo_url", "")
     out.setdefault("site_logo_text", "O")
+    out.setdefault("site_logo_box_enabled", "true")
+    out.setdefault("site_logo_box_color", "#ffffff")
     out.setdefault("site_default_theme", "system")
     out.setdefault("accent_color", "#f5a623")
     out.setdefault("contact_enabled", "true")
@@ -744,6 +746,11 @@ def create_app(config: Config | None = None) -> FastAPI:
             ).strip(),
             "site_logo_url": raw.get("site_logo_url") or "",
             "site_logo_text": raw.get("site_logo_text") or "O",
+            "site_logo_box_enabled": (raw.get("site_logo_box_enabled") or "true")
+            .strip()
+            .lower()
+            in ("true", "1", "yes", "on"),
+            "site_logo_box_color": raw.get("site_logo_box_color") or "#ffffff",
             "site_default_theme": raw.get("site_default_theme")
             if raw.get("site_default_theme") in ("system", "dark", "light")
             else "system",
@@ -2142,6 +2149,20 @@ def create_app(config: Config | None = None) -> FastAPI:
             if not logo_text or len(logo_text) > 4:
                 raise WebError(400, "site_logo_text must be 1-4 characters")
             pairs.append(("site_logo_text", logo_text))
+        if "site_logo_box_enabled" in body and body["site_logo_box_enabled"] is not None:
+            pairs.append(
+                (
+                    "site_logo_box_enabled",
+                    "true" if _opt_bool(body, "site_logo_box_enabled", True) else "false",
+                )
+            )
+        if "site_logo_box_color" in body and body["site_logo_box_color"] is not None:
+            box_color = str(body["site_logo_box_color"]).strip().lower()
+            if not re.fullmatch(r"#[0-9a-f]{3}([0-9a-f]{3})?", box_color):
+                raise WebError(400, "site_logo_box_color must be a hex color like #ffffff")
+            if len(box_color) == 4:
+                box_color = "#" + "".join(ch * 2 for ch in box_color[1:])
+            pairs.append(("site_logo_box_color", box_color))
         if "site_default_theme" in body and body["site_default_theme"] is not None:
             default_theme = str(body["site_default_theme"]).strip().lower()
             if default_theme not in ("system", "dark", "light"):

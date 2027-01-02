@@ -581,14 +581,24 @@
           </div>
           <div class="field wide">
             <label for="setLogoUrl">Logo image URL or data URL (optional)</label>
-            <input id="setLogoUrl" type="text" value="{{ settings.site_logo_url or '' }}" placeholder="https://cdn.example.com/logo.png or data:image/png;base64,..." {% if not is_admin %}disabled{% endif %}>
-            <div class="stat-sub">When set, replaces the square logo mark in the header. Allowed: <code>https://</code>, <code>http://</code>, <code>/path</code>, or <code>data:image/…;base64,</code>.</div>
+            <input id="setLogoUrl" type="text" value="{{ settings.site_logo_url or '' }}" placeholder="Blank = built-in Quantflow logo (https://... or /static/...)" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">When set, replaces the built-in Quantflow logo in the header. Allowed: <code>https://</code>, <code>http://</code>, <code>/path</code>, or <code>data:image/…;base64,</code>.</div>
+          </div>
+          <div class="field">
+            <label for="setLogoBoxEnabled">Logo box</label>
+            <label class="check-field"><input id="setLogoBoxEnabled" type="checkbox" {% if settings.site_logo_box_enabled != 'false' and settings.site_logo_box_enabled != '0' %}checked{% endif %} {% if not is_admin %}disabled{% endif %}> Show logo inside a rounded colored box</label>
+            <div class="stat-sub">Turn off to display the logo directly on the header background.</div>
+          </div>
+          <div class="field">
+            <label for="setLogoBoxColor">Logo box color (hex)</label>
+            <input id="setLogoBoxColor" type="text" value="{{ settings.site_logo_box_color or '#ffffff' }}" placeholder="#ffffff" maxlength="7" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Background color of the logo box when enabled, e.g. <code>#ffffff</code>.</div>
           </div>
         </div>
         <div class="brand-preview">
           <span class="brand-preview-label">Preview</span>
           <span class="brand-preview-chip">
-            {% if settings.site_logo_url %}<img class="brand-logo" src="{{ settings.site_logo_url }}" alt="Logo preview">{% else %}<span class="brand-mark" aria-hidden="true">{{ settings.site_logo_text or 'O' }}</span>{% endif %}
+            <span class="brand-logo-box{% if settings.site_logo_box_enabled != 'false' and settings.site_logo_box_enabled != '0' %} logo-box-on{% endif %}"{% if settings.site_logo_box_enabled != 'false' and settings.site_logo_box_enabled != '0' %} style="background: {{ settings.site_logo_box_color or '#ffffff' }}"{% endif %}><img class="brand-logo" src="{{ settings.site_logo_url or '/static/brand/quantflow-logo.svg' }}" alt="Logo preview"></span>
             <strong>{{ settings.site_name or 'Quantflow' }}</strong>
           </span>
           <span class="accent-swatch" style="background: {{ settings.accent_color or '#f5a623' }}"></span>
@@ -1665,6 +1675,8 @@ async function saveAllSettings() {
     site_browser_title: (document.getElementById('setBrowserTitle').value || '').trim(),
     site_logo_url: (document.getElementById('setLogoUrl').value || '').trim(),
     site_logo_text: (document.getElementById('setLogoText').value || '').trim(),
+    site_logo_box_enabled: document.getElementById('setLogoBoxEnabled').checked,
+    site_logo_box_color: (document.getElementById('setLogoBoxColor').value || '').trim(),
     site_default_theme: document.getElementById('setDefaultTheme').value,
     accent_color: (document.getElementById('setAccentColor').value || '').trim(),
     landing_headline: (document.getElementById('setLandingHeadline').value || '').trim(),
