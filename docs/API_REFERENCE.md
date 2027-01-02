@@ -128,7 +128,7 @@ Cookies: `ostium_session` (`HttpOnly; SameSite=Lax`, plus `Secure` when `OSTIUM_
 ```bash
 curl -s -c /tmp/ostium.cookies http://127.0.0.1:3001/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"email":"admin@ostium.local","password":"ChangeMeStrongPassword123!"}' | jq .
+  -d '{"email":"admin@ostium.local","password":"replace-with-your-admin-password"}' | jq .
 ```
 
 ### User self-service API (session required)
@@ -209,7 +209,7 @@ Example: configure 50% + fixed markup and publish a model:
 ```bash
 CSRF=$(curl -s -c /tmp/cookies http://127.0.0.1:3001/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"email":"admin@ostium.local","password":"ChangeMeStrongPassword123!"}' | jq -r .csrf_token)
+  -d '{"email":"admin@ostium.local","password":"replace-with-your-admin-password"}' | jq -r .csrf_token)
 
 curl -s -b /tmp/cookies -X POST http://127.0.0.1:3001/admin/api/settings \
   -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \

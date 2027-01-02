@@ -15,38 +15,58 @@ from urllib.parse import urlsplit
 
 import requests
 
+import os
+
 from .pricing import parse_upstream_models_payload
 from .store import Store, StoreError, normalise_rates
+from .url_policy import validate_http_url
 
 
 class SyncError(Exception):
     pass
 
 
+def _allow_private_upstreams() -> bool:
+    return os.environ.get("OSTIUM_ALLOW_PRIVATE_UPSTREAMS", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _validate_provider_url(url: str) -> None:
-    """SSRF guard: https/http only, rejects link-local/metadata/reserved targets and redirects."""
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise SyncError("provider base_url must be a valid http:// or https:// URL")
+    """SSRF guard: https/http only, rejects metadata/link-local/reserved targets and redirects.
+
+    Loopback/private upstreams are rejected by default and allowed only with explicit
+    ``OSTIUM_ALLOW_PRIVATE_UPSTREAMS=1`` (for self-hosted operator deployments).
+    """
     try:
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        clean = validate_http_url(url, "provider base_url", allow_query=False, allow_fragment=False)
     except ValueError as exc:
-        raise SyncError("provider base_url has an invalid port") from exc
+        raise SyncError(str(exc)) from exc
+    parts = urlsplit(clean)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise SyncError(f"could not resolve provider host: {exc}") from exc
+    allow_private = _allow_private_upstreams()
     for info in infos:
         addr = str(info[4][0])
         try:
             ip = ipaddress.ip_address(addr.split("%")[0])
         except ValueError:
             continue
-        # Loopback/private networks are allowed for self-hosted upstreams; block
-        # link-local (169.254.169.254 cloud metadata, fe80::), unspecified, multicast,
-        # and reserved address ranges.
-        if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        if (
+            ip.is_link_local
+            or ip.is_unspecified
+            or ip.is_multicast
+            or ip.is_reserved
+        ):
             raise SyncError("provider base_url resolves to a disallowed network address")
+        if not allow_private and (ip.is_loopback or ip.is_private or ip.is_global is False):
+            raise SyncError(
+                "provider base_url resolves to a private/loopback address "
+                "(set OSTIUM_ALLOW_PRIVATE_UPSTREAMS=1 to allow self-hosted upstreams)"
+            )
 
 
 def _safe_headers(raw: Any) -> dict[str, str]:

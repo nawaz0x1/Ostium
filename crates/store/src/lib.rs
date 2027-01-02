@@ -60,6 +60,18 @@ pub enum StoreError {
     Forbidden(String),
     #[error("validation error: {0}")]
     Validation(String),
+    #[error("insufficient wallet balance: need {required_nano}, available {available_nano}")]
+    InsufficientFunds {
+        available_nano: i64,
+        required_nano: i64,
+    },
+    #[error("API key spend limit exceeded")]
+    SpendLimitExceeded,
+}
+
+fn dummy_password_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DUMMY.get_or_init(|| hash_password("ostium-dummy-password-not-used").unwrap_or_default())
 }
 
 pub fn unix_now() -> i64 {
@@ -99,8 +111,20 @@ impl OstiumStore {
             .max_connections(max_conns)
             .connect_with(opts)
             .await?;
+        let is_fresh_db: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settings'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(1);
 
         sqlx::migrate!("../../migrations").run(&pool).await?;
+        if is_fresh_db == 0 {
+            // Security default: fresh deployments bill live until an admin explicitly enables shadow mode.
+            sqlx::query("UPDATE settings SET value = 'false' WHERE key = 'shadow_billing_enabled'")
+                .execute(&pool)
+                .await?;
+        }
 
         Ok(Self {
             pool,
@@ -141,7 +165,7 @@ impl OstiumStore {
         ip: Option<&str>,
     ) -> Result<(), StoreError> {
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = unix_now();
         for (k, v) in updates {
             sqlx::query(
@@ -253,7 +277,7 @@ impl OstiumStore {
         let verified_at = verified.then_some(now);
 
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let dup = sqlx::query("SELECT id FROM users WHERE email = ?")
             .bind(&email)
@@ -349,24 +373,27 @@ impl OstiumStore {
         email: &str,
         password: &str,
     ) -> Result<UserRecord, StoreError> {
+        if password.len() > 4096 {
+            return Err(StoreError::Unauthorized("invalid email or password".into()));
+        }
         let row = sqlx::query(
             "SELECT id, email, password_hash, role, status, email_verified_at, created_at, updated_at
              FROM users WHERE email = ?",
         )
-        .bind(email.trim())
+        .bind(email.trim().to_lowercase())
         .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::Unauthorized("invalid email or password".into()))?;
-
-        let status: String = row.get("status");
-        if status != "active" {
-            return Err(StoreError::Forbidden(format!("account is {status}")));
-        }
-        let pw_hash: Option<String> = row.get("password_hash");
-        let Some(pw_hash) = pw_hash else {
+        .await?;
+        let Some(row) = row else {
+            let _ = verify_password(password, dummy_password_hash());
             return Err(StoreError::Unauthorized("invalid email or password".into()));
         };
-        if !verify_password(password, &pw_hash) {
+        let status: String = row.get("status");
+        let pw_hash: Option<String> = row.get("password_hash");
+        let password_ok = pw_hash
+            .as_deref()
+            .map(|h| verify_password(password, h))
+            .unwrap_or(false);
+        if !password_ok || status != "active" {
             return Err(StoreError::Unauthorized("invalid email or password".into()));
         }
         Ok(Self::map_user_row(&row))
@@ -467,7 +494,7 @@ impl OstiumStore {
         let hash = sha256_hex(raw_token.trim());
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
             "SELECT id, user_id FROM email_tokens
              WHERE token_hash = ? AND kind = 'verify' AND used_at IS NULL AND expires_at > ?",
@@ -521,7 +548,7 @@ impl OstiumStore {
         }
 
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = unix_now();
 
         let actor_row = sqlx::query("SELECT role, status FROM users WHERE id = ?")
@@ -646,7 +673,7 @@ impl OstiumStore {
         }
 
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = unix_now();
 
         let w = sqlx::query(
@@ -666,6 +693,11 @@ impl OstiumStore {
         let new_avail = avail
             .checked_add(amount_nano)
             .ok_or_else(|| StoreError::Validation("wallet overflow".into()))?;
+        if new_avail < 0 {
+            return Err(StoreError::Validation(
+                "adjustment would make the wallet balance negative".into(),
+            ));
+        }
         let new_topped = if kind == "topup" && amount_nano > 0 {
             topped.saturating_add(amount_nano)
         } else {
@@ -921,7 +953,7 @@ impl OstiumStore {
         let now = unix_now();
 
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let res = sqlx::query(
             "INSERT INTO providers (name, slug, base_url, api_key_enc, kind, enabled, timeout_ms, stream_usage, created_at, updated_at)
              VALUES (?, ?, ?, ?, 'openai', ?, ?, ?, ?, ?)",
@@ -1048,7 +1080,7 @@ impl OstiumStore {
         }
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         sqlx::query(
             "INSERT INTO provider_models (
@@ -1172,7 +1204,7 @@ impl OstiumStore {
         let now = unix_now();
 
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let res = sqlx::query(
             "INSERT INTO models (
@@ -1272,7 +1304,7 @@ impl OstiumStore {
         fixed_markup.validate().map_err(StoreError::Validation)?;
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let updated = sqlx::query(
             "UPDATE models
@@ -1338,7 +1370,7 @@ impl OstiumStore {
     ) -> Result<(), StoreError> {
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         if disable_auto_markup {
             sqlx::query("UPDATE models SET auto_markup_enabled = 0, updated_at = ? WHERE id = ?")
@@ -1397,7 +1429,7 @@ impl OstiumStore {
         }
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         sqlx::query(
             "INSERT INTO model_targets (model_id, provider_model_id, weight, priority, enabled, created_at)
@@ -1575,7 +1607,7 @@ impl OstiumStore {
     ) -> Result<PriceSyncReport, StoreError> {
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let prov_row = sqlx::query("SELECT slug FROM providers WHERE id = ?")
             .bind(provider_id)
@@ -1803,7 +1835,7 @@ impl OstiumStore {
     ) -> Result<RepriceReport, StoreError> {
         let now = unix_now();
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let report = Self::recompute_auto_markup_prices_tx(&mut tx, actor_staff_id, now).await?;
         if report.models_repriced > 0 {
             Self::bump_catalog_version_tx(&mut tx, now).await?;
@@ -2033,7 +2065,7 @@ impl OstiumStore {
         let settings = RuntimeSettings {
             catalog_version: parse_i64("catalog_version", 1),
             public_models_endpoint: parse_bool("public_models_endpoint", true),
-            shadow_billing_enabled: parse_bool("shadow_billing_enabled", true),
+            shadow_billing_enabled: parse_bool("shadow_billing_enabled", false),
             affinity_enabled: parse_bool("affinity_enabled", true),
             affinity_ttl_sec: parse_i64("affinity_ttl_sec", 3600).max(60),
             auto_price_sync_enabled: parse_bool("auto_price_sync_enabled", false),
@@ -2315,6 +2347,16 @@ impl OstiumStore {
         Ok(())
     }
 
+    /// Removes expired routing affinity bindings so long-lived keys cannot grow the DB forever.
+    pub async fn purge_expired_affinities(&self) -> Result<u64, StoreError> {
+        let now = unix_now();
+        let res = sqlx::query("DELETE FROM routing_affinities WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn clear_model_affinities(&self, model_id: i64) -> Result<u64, StoreError> {
         let _guard = self.write_lock.lock().await;
         let res = sqlx::query("DELETE FROM routing_affinities WHERE model_id = ?")
@@ -2326,9 +2368,186 @@ impl OstiumStore {
 
     // ── Usage Events & Shadow / Live Settlement ─────────────────────────────
 
-    pub async fn record_usage_event(&self, ev: &UsageEventInput) -> Result<(), StoreError> {
+    /// Atomically reserves funds for an in-flight request (and enforces the key spend cap).
+    /// `expected_charge_nano` is the planned hold amount; returns the reserved amount.
+    pub async fn create_hold(
+        &self,
+        request_id: &str,
+        user_id: i64,
+        api_key_id: Option<i64>,
+        amount_nano: i64,
+        expires_at: i64,
+    ) -> Result<i64, StoreError> {
+        if amount_nano < 0 {
+            return Err(StoreError::Validation(
+                "hold amount cannot be negative".into(),
+            ));
+        }
         let _guard = self.write_lock.lock().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = unix_now();
+        if let Some(key_id) = api_key_id {
+            let key = sqlx::query("SELECT spend_limit_nano, spent_nano FROM api_keys WHERE id = ?")
+                .bind(key_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(k) = key
+                && let Some(limit) = k.get::<Option<i64>, _>("spend_limit_nano")
+            {
+                let spent: i64 = k.get("spent_nano");
+                let active_holds: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(amount_nano), 0) FROM holds WHERE api_key_id = ? AND status = 'active'",
+                )
+                .bind(key_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let projected = (spent as i128)
+                    .saturating_add(active_holds as i128)
+                    .saturating_add(amount_nano as i128);
+                if projected > limit as i128 {
+                    return Err(StoreError::SpendLimitExceeded);
+                }
+            }
+        }
+        let w = sqlx::query("SELECT available_nano FROM wallets WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("wallet not found for user {user_id}")))?;
+        let avail: i64 = w.get("available_nano");
+        if avail < amount_nano {
+            return Err(StoreError::InsufficientFunds {
+                available_nano: avail.max(0),
+                required_nano: amount_nano,
+            });
+        }
+        let hold_id = format!("hold_{}", generate_random_token().0);
+        sqlx::query(
+            "INSERT INTO holds (id, request_id, user_id, api_key_id, amount_nano, status, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+        )
+        .bind(&hold_id)
+        .bind(request_id)
+        .bind(user_id)
+        .bind(api_key_id)
+        .bind(amount_nano)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE wallets SET available_nano = available_nano - ?, reserved_nano = reserved_nano + ?, updated_at = ? WHERE user_id = ?",
+        )
+        .bind(amount_nano)
+        .bind(amount_nano)
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(amount_nano)
+    }
+
+    /// Releases an active hold back to `available_nano` without charging.
+    pub async fn release_hold(&self, request_id: &str, status: &str) -> Result<(), StoreError> {
+        if !matches!(status, "released" | "expired") {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let hold = sqlx::query(
+            "SELECT id, user_id, amount_nano FROM holds WHERE request_id = ? AND status = 'active'",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(h) = hold {
+            let amount: i64 = h.get("amount_nano");
+            let user_id: i64 = h.get("user_id");
+            let hold_id: String = h.get("id");
+            let now = unix_now();
+            sqlx::query(
+                "UPDATE wallets SET available_nano = available_nano + ?, reserved_nano = reserved_nano - ?, updated_at = ? WHERE user_id = ?",
+            )
+            .bind(amount)
+            .bind(amount)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE holds SET status = ?, closed_at = ? WHERE id = ?")
+                .bind(status)
+                .bind(now)
+                .bind(&hold_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Startup/periodic sweep: releases every expired active hold back to the wallet.
+    pub async fn release_expired_holds(&self) -> Result<u64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = unix_now();
+        let rows = sqlx::query(
+            "SELECT id, user_id, amount_nano FROM holds WHERE status = 'active' AND expires_at <= ?",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut released = 0u64;
+        for h in rows {
+            let amount: i64 = h.get("amount_nano");
+            let user_id: i64 = h.get("user_id");
+            let hold_id: String = h.get("id");
+            sqlx::query(
+                "UPDATE wallets SET available_nano = available_nano + ?, reserved_nano = reserved_nano - ?, updated_at = ? WHERE user_id = ?",
+            )
+            .bind(amount)
+            .bind(amount)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE holds SET status = 'expired', closed_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(&hold_id)
+                .execute(&mut *tx)
+                .await?;
+            released += 1;
+        }
+        tx.commit().await?;
+        Ok(released)
+    }
+
+    pub async fn record_usage_event(&self, ev: &UsageEventInput) -> Result<(), StoreError> {
+        if ev.charge_nano < 0
+            || ev.cost_nano < 0
+            || ev.sell_rates.input_nano < 0
+            || ev.sell_rates.output_nano < 0
+            || ev.sell_rates.cached_input_nano < 0
+            || ev.sell_rates.cache_write_nano < 0
+            || ev.cost_rates.input_nano < 0
+            || ev.cost_rates.output_nano < 0
+            || ev.cost_rates.cached_input_nano < 0
+            || ev.cost_rates.cache_write_nano < 0
+        {
+            return Err(StoreError::Validation(
+                "negative billing amounts are not allowed".into(),
+            ));
+        }
+        let tokens = |v: u64| -> i64 { i64::try_from(v).unwrap_or(i64::MAX) };
+        let in_tok = tokens(ev.usage.input_tokens);
+        let cached_tok = tokens(ev.usage.cached_input_tokens);
+        let cache_write_tok = tokens(ev.usage.cache_write_tokens);
+        let out_tok = tokens(ev.usage.output_tokens);
+        let reasoning_tok = tokens(ev.usage.reasoning_tokens);
+        let total_tok = tokens(ev.usage.total_tokens);
+
+        let _guard = self.write_lock.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         // Idempotency by request_id
         let exists = sqlx::query("SELECT id FROM usage_events WHERE request_id = ?")
@@ -2339,6 +2558,95 @@ impl OstiumStore {
             return Ok(());
         }
 
+        let hold = sqlx::query(
+            "SELECT id, amount_nano FROM holds WHERE request_id = ? AND status = 'active'",
+        )
+        .bind(&ev.request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let hold_id: Option<String> = hold.as_ref().map(|h| h.get("id"));
+        let hold_amount: i64 = hold.as_ref().map(|h| h.get("amount_nano")).unwrap_or(0);
+
+        let mut billed_charge = ev.charge_nano;
+        if !ev.shadow_billed {
+            let w = sqlx::query(
+                "SELECT available_nano, reserved_nano, lifetime_spent_nano FROM wallets WHERE user_id = ?",
+            )
+            .bind(ev.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let avail: i64 = w.get("available_nano");
+            let reserved: i64 = w.get("reserved_nano");
+            let spent: i64 = w.get("lifetime_spent_nano");
+            if reserved < hold_amount {
+                return Err(StoreError::Validation(
+                    "wallet reserved balance is lower than active hold".into(),
+                ));
+            }
+            let released_available = avail
+                .checked_add(hold_amount)
+                .ok_or_else(|| StoreError::Validation("wallet overflow".into()))?;
+            let released_reserved = reserved - hold_amount;
+            // Never let a wallet go negative; charge is capped at currently available funds.
+            billed_charge = ev.charge_nano.min(released_available.max(0));
+            let new_avail = released_available - billed_charge;
+            let new_spent = spent
+                .checked_add(billed_charge)
+                .ok_or_else(|| StoreError::Validation("wallet overflow".into()))?;
+            let balance_after = new_avail + released_reserved;
+            sqlx::query(
+                "UPDATE wallets SET available_nano = ?, reserved_nano = ?, lifetime_spent_nano = ?, updated_at = ? WHERE user_id = ?",
+            )
+            .bind(new_avail)
+            .bind(released_reserved)
+            .bind(new_spent)
+            .bind(ev.completed_at)
+            .bind(ev.user_id)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(hid) = &hold_id {
+                sqlx::query("UPDATE holds SET status = 'settled', closed_at = ? WHERE id = ?")
+                    .bind(ev.completed_at)
+                    .bind(hid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if billed_charge > 0 {
+                sqlx::query(
+                    "INSERT INTO ledger_entries (
+                        user_id, kind, amount_nano, balance_after_nano, usage_id, idempotency_key, description, created_at
+                     ) VALUES (?, 'usage', ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(ev.user_id)
+                .bind(-billed_charge)
+                .bind(balance_after)
+                .bind(&ev.request_id)
+                .bind(format!("usage:{}", ev.request_id))
+                .bind(format!("{} ({})", ev.model_slug, ev.endpoint))
+                .bind(ev.completed_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else if let Some(hid) = &hold_id {
+            // Defensive: shadow requests should not normally hold funds.
+            let amount = hold_amount;
+            sqlx::query(
+                "UPDATE wallets SET available_nano = available_nano + ?, reserved_nano = reserved_nano - ?, updated_at = ? WHERE user_id = ?",
+            )
+            .bind(amount)
+            .bind(amount)
+            .bind(ev.completed_at)
+            .bind(ev.user_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE holds SET status = 'released', closed_at = ? WHERE id = ?")
+                .bind(ev.completed_at)
+                .bind(hid)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let margin = billed_charge.saturating_sub(ev.cost_nano);
         sqlx::query(
             "INSERT INTO usage_events (
                 request_id, user_id, api_key_id, source, model_id, model_slug,
@@ -2365,12 +2673,12 @@ impl OstiumStore {
         .bind(i64::from(ev.status_code))
         .bind(&ev.finish_reason)
         .bind(&ev.error_code)
-        .bind(ev.usage.input_tokens as i64)
-        .bind(ev.usage.cached_input_tokens as i64)
-        .bind(ev.usage.cache_write_tokens as i64)
-        .bind(ev.usage.output_tokens as i64)
-        .bind(ev.usage.reasoning_tokens as i64)
-        .bind(ev.usage.total_tokens as i64)
+        .bind(in_tok)
+        .bind(cached_tok)
+        .bind(cache_write_tok)
+        .bind(out_tok)
+        .bind(reasoning_tok)
+        .bind(total_tok)
         .bind(i64::from(ev.usage.estimated))
         .bind(ev.sell_rates.input_nano)
         .bind(ev.sell_rates.output_nano)
@@ -2380,9 +2688,9 @@ impl OstiumStore {
         .bind(ev.cost_rates.output_nano)
         .bind(ev.cost_rates.cached_input_nano)
         .bind(ev.cost_rates.cache_write_nano)
-        .bind(ev.charge_nano)
+        .bind(billed_charge)
         .bind(ev.cost_nano)
-        .bind(ev.margin_nano)
+        .bind(margin)
         .bind(i64::from(ev.shadow_billed))
         .bind(ev.latency_ms)
         .bind(ev.ttft_ms)
@@ -2393,53 +2701,13 @@ impl OstiumStore {
         .await?;
 
         if let Some(key_id) = ev.api_key_id {
-            let add_spent = if ev.shadow_billed { 0 } else { ev.charge_nano };
+            let add_spent = if ev.shadow_billed { 0 } else { billed_charge };
             sqlx::query(
                 "UPDATE api_keys SET last_used_at = ?, spent_nano = spent_nano + ? WHERE id = ?",
             )
             .bind(ev.completed_at)
             .bind(add_spent)
             .bind(key_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        if !ev.shadow_billed && ev.charge_nano > 0 {
-            let w = sqlx::query(
-                "SELECT available_nano, reserved_nano, lifetime_spent_nano FROM wallets WHERE user_id = ?",
-            )
-            .bind(ev.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let avail: i64 = w.get("available_nano");
-            let reserved: i64 = w.get("reserved_nano");
-            let spent: i64 = w.get("lifetime_spent_nano");
-            let new_avail = avail - ev.charge_nano;
-            let new_spent = spent.saturating_add(ev.charge_nano);
-            let balance_after = new_avail + reserved;
-
-            sqlx::query(
-                "UPDATE wallets SET available_nano = ?, lifetime_spent_nano = ?, updated_at = ? WHERE user_id = ?",
-            )
-            .bind(new_avail)
-            .bind(new_spent)
-            .bind(ev.completed_at)
-            .bind(ev.user_id)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO ledger_entries (
-                    user_id, kind, amount_nano, balance_after_nano, usage_id, idempotency_key, description, created_at
-                 ) VALUES (?, 'usage', ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(ev.user_id)
-            .bind(-ev.charge_nano)
-            .bind(balance_after)
-            .bind(&ev.request_id)
-            .bind(format!("usage:{}", ev.request_id))
-            .bind(format!("{} ({})", ev.model_slug, ev.endpoint))
-            .bind(ev.completed_at)
             .execute(&mut *tx)
             .await?;
         }

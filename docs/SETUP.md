@@ -132,7 +132,7 @@ export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
 export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
 export OSTIUM_WEB_BIND="127.0.0.1:3001"
 export OSTIUM_ADMIN_EMAIL="admin@ostium.local"
-export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
+export OSTIUM_ADMIN_PASSWORD="replace-with-a-unique-strong-password"
 
 PYTHONPATH=webapp python3 -m ostium_web
 # Alternative production-style command:
@@ -184,7 +184,7 @@ curl -s http://127.0.0.1:3000/health | jq .
   export OSTIUM_DATABASE_URL="sqlite://$(pwd)/data/ostium.db"
   export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
   export OSTIUM_ADMIN_EMAIL="admin@ostium.local"
-  export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
+  export OSTIUM_ADMIN_PASSWORD="replace-with-a-unique-strong-password"
   export OSTIUM_WEB_BIND="127.0.0.1:3001"
   export OSTIUM_GATEWAY_BIND="127.0.0.1:3000"
   export OSTIUM_AUTH_RATE_LIMIT_PER_MIN=60
@@ -208,7 +208,7 @@ You can configure Ostium through the browser UI at **`http://127.0.0.1:3001`** (
 ```bash
 CSRF=$(curl -s -c /tmp/ostium_cookies.txt http://127.0.0.1:3001/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@ostium.local","password":"ChangeMeStrongPassword123!"}' \
+  -d '{"email":"admin@ostium.local","password":"replace-with-your-admin-password"}' \
   | jq -r '.csrf_token')
 echo "CSRF token: $CSRF"
 ```
@@ -485,7 +485,7 @@ console.log(res.choices[0].message.content);
 
 ## 6. Switching from Shadow Billing to Live Wallet Billing
 
-By default on a fresh database, `shadow_billing_enabled` is **`true`** (M1 reconciliation mode: token usage, charges, upstream costs, and margins are computed and recorded in `usage_events`, while `$0` balance accounts can test without `402 Payment Required`).
+By default on a fresh database, `shadow_billing_enabled` is **`false`** (live billing): users need wallet credit and requests atomically hold/settle funds. Admins can explicitly enable shadow mode in **Admin → Settings** for reconciliation testing (token usage, charges, costs, and margins are recorded in `usage_events`, while `$0` balance accounts can test without `402 Payment Required`).
 
 When you are ready to enforce live prepaid wallet balances:
 
@@ -703,7 +703,8 @@ dbs:
 | Variable | Used By | Required | Default | Description |
 |---|---|---|---|---|
 | `OSTIUM_DATABASE_URL` | both | Recommended | `sqlite://data/ostium.db` | Path to shared SQLite database (`sqlite:///abs/path.db` or `sqlite://rel/path.db`). |
-| `OSTIUM_ENCRYPTION_KEY` | both | **Yes (prod)** | Dev fallback (warns) | 64-char hex (32 bytes), 32-byte base64, or high-entropy secret for AES-256-GCM provider key encryption. |
+| `OSTIUM_ENCRYPTION_KEY` | both | **Yes (always)** | — (fail-closed; dev opt-in `OSTIUM_ALLOW_INSECURE_DEV_KEY=1`) | 64-char hex (32 bytes), 32-byte base64, or high-entropy secret for AES-256-GCM provider key encryption. |
+| `OSTIUM_ALLOW_PRIVATE_UPSTREAMS` | both | `false` | `false` | Set `1` to allow self-hosted loopback/private upstreams; link-local/metadata IPs remain blocked. |
 | `OSTIUM_GATEWAY_BIND` | `ostium-gateway` | No | `127.0.0.1:3000` | Data-plane bind socket address. |
 | `OSTIUM_WEB_BIND` | `ostium-web` | No | `127.0.0.1:3001` | Control-plane bind socket address. |
 | `OSTIUM_ADMIN_EMAIL` | `ostium-web` | First boot | — | Email for initial seeded `admin` user (idempotent if already created). |

@@ -16,12 +16,13 @@ import hashlib
 import hmac
 import json
 import os
+from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import urlsplit
 
 import requests
 
 from .money import format_nano_usd
+from .url_policy import validate_checkout_url, validate_http_url
 
 
 class PaymentError(Exception):
@@ -29,9 +30,10 @@ class PaymentError(Exception):
 
 
 def _validate_gateway_url(url: str) -> None:
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise PaymentError("payment gateway URL must be a valid http:// or https:// URL")
+    try:
+        validate_checkout_url(url, "payment gateway URL")
+    except ValueError as exc:
+        raise PaymentError(str(exc)) from exc
 
 
 def _new_invoice_ref() -> str:
@@ -123,6 +125,10 @@ def create_crypto_invoice(
             raise PaymentError("crypto gateway returned invalid JSON") from exc
         provider_id = data.get("id") or data.get("payment_id")
         invoice_url = data.get("invoice_url") or data.get("payment_url")
+        try:
+            invoice_url = validate_checkout_url(invoice_url, "checkout_url")
+        except ValueError as exc:
+            raise PaymentError(f"crypto gateway returned an unsafe checkout URL: {exc}") from exc
         pay_address = data.get("pay_address") or data.get("pay_addresses")
         if isinstance(pay_address, list):
             pay_address = pay_address[0].get("address") if pay_address and isinstance(pay_address[0], dict) else None
@@ -163,6 +169,43 @@ def _verify_nowpayments_signature(secret: str, raw_body: bytes, signature: str) 
     return False
 
 
+def _decimal_amount(value: Any, label: str) -> Decimal:
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise PaymentError(f"invalid {label} in webhook payload") from exc
+    if not d.is_finite() or d < 0:
+        raise PaymentError(f"invalid {label} in webhook payload")
+    return d
+
+
+def _validate_nowpayments_amount(invoice: dict[str, Any], data: dict[str, Any]) -> None:
+    """Rejects underpaid, wrong-currency, or unverifiable NOWPayments settlement webhooks."""
+    expected_nano = int(invoice["amount_nano"])
+    expected_usd = Decimal(expected_nano) / Decimal(1_000_000_000)
+    price_amount = data.get("price_amount")
+    price_currency = data.get("price_currency")
+    if price_amount is not None:
+        paid_usd = _decimal_amount(price_amount, "price_amount")
+        if price_currency is not None and str(price_currency).strip().lower() != "usd":
+            raise PaymentError("webhook price_currency does not match USD invoice")
+        if paid_usd < expected_usd:
+            raise PaymentError("webhook price_amount is less than invoice amount")
+        return
+    pay_amount_raw = data.get("pay_amount")
+    actually_paid_raw = data.get("actually_paid")
+    if pay_amount_raw is None or actually_paid_raw is None:
+        raise PaymentError("webhook missing verifiable payment amounts")
+    pay_currency = data.get("pay_currency")
+    if pay_currency is not None and str(pay_currency).strip().upper() != str(invoice.get("crypto_currency", "")).strip().upper():
+        raise PaymentError("webhook pay_currency does not match invoice")
+    expected_crypto = _decimal_amount(pay_amount_raw, "pay_amount")
+    paid_crypto = _decimal_amount(actually_paid_raw, "actually_paid")
+    # Allow at most a 1% rounding/fee tolerance on crypto-denominated settlement.
+    if paid_crypto < expected_crypto * Decimal("0.99"):
+        raise PaymentError("actually_paid is less than the invoice pay_amount")
+
+
 def handle_nowpayments_webhook(
     store: Any, raw_body: bytes, signature: str, event_header: str | None = None
 ) -> dict[str, Any]:
@@ -196,7 +239,19 @@ def handle_nowpayments_webhook(
     )
     if not ref:
         raise PaymentError("webhook payload missing order_id")
-    if status_raw in ("finished", "confirmed"):
+    invoice = store.get_crypto_invoice_by_ref(ref)
+    if invoice is None:
+        raise PaymentError("invoice not found")
+    if invoice.get("provider") != "nowpayments":
+        raise PaymentError("invoice provider mismatch")
+    stored_invoice_id = invoice.get("provider_invoice_id")
+    webhook_invoice_id = data.get("invoice_id")
+    if stored_invoice_id and webhook_invoice_id is not None and str(stored_invoice_id) != str(webhook_invoice_id):
+        raise PaymentError("webhook invoice_id does not match invoice")
+    if status_raw == "finished":
+        _validate_nowpayments_amount(invoice, data)
+        if confirmations is not None and confirmations < 1:
+            raise PaymentError("payment has insufficient confirmations")
         inv = store.mark_crypto_invoice_paid(
             ref,
             provider_payment_id=str(payment_id) if payment_id is not None else None,

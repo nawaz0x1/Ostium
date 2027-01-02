@@ -82,8 +82,20 @@ class Database:
         try:
             if self.db_path != ":memory:" and "mode=memory" not in self.db_path:
                 conn.execute("PRAGMA journal_mode = WAL")
+            is_fresh = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                ).fetchone()
+                is None
+            )
             for path in migration_files:
                 conn.executescript(path.read_text(encoding="utf-8"))
+            if is_fresh:
+                # Security default: fresh deployments bill live until an admin opts into shadow mode.
+                conn.execute(
+                    "UPDATE settings SET value = 'false' WHERE key = 'shadow_billing_enabled'"
+                )
+                conn.commit()
             log.info("applied %d shared SQL migration(s) from %s", len(migration_files), migrations_dir)
         finally:
             conn.close()

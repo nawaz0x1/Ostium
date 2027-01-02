@@ -283,7 +283,7 @@ Open `https://app.yourdomain.com/admin`:
 3. **Settings → Contact** — support email/links/intro text.
 4. **Payments** — crypto gateway, payout address or NOWPayments API/IPN secret.
    Webhook callback URL: `https://app.yourdomain.com/webhooks/crypto/nowpayments`.
-5. Change the initial admin password and configure providers/models.
+5. Change the initial admin password, keep `OSTIUM_SECURE_COOKIES=true`, and configure providers/models. Self-hosted loopback/LAN upstreams require `OSTIUM_ALLOW_PRIVATE_UPSTREAMS=1` (metadata/link-local addresses remain blocked). Backups are pruned automatically after `OSTIUM_BACKUP_RETENTION_DAYS` (default 14).
 
 ---
 

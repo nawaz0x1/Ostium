@@ -63,16 +63,32 @@ impl EncryptionKey {
         Ok(Self(arr))
     }
 
-    pub fn from_env_or_dev_default() -> Self {
+    /// Loads the master key from `OSTIUM_ENCRYPTION_KEY` and fails closed when missing.
+    ///
+    /// Local development may explicitly opt into the generated dev fallback with
+    /// `OSTIUM_ALLOW_INSECURE_DEV_KEY=1`; production must always supply a real 32-byte key.
+    pub fn from_env_or_dev_default() -> Result<Self, CryptoError> {
         match std::env::var("OSTIUM_ENCRYPTION_KEY") {
-            Ok(val) if !val.trim().is_empty() => {
-                Self::from_secret_str(&val).expect("valid OSTIUM_ENCRYPTION_KEY")
-            }
+            Ok(val) if !val.trim().is_empty() => Self::from_secret_str(&val),
             _ => {
-                tracing::warn!(
-                    "OSTIUM_ENCRYPTION_KEY not set; using ephemeral dev default key (set in production!)"
-                );
-                Self::from_secret_str("ostium-dev-insecure-default-key-change-me").unwrap()
+                let allow_dev = std::env::var("OSTIUM_ALLOW_INSECURE_DEV_KEY")
+                    .map(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false);
+                if allow_dev {
+                    tracing::warn!(
+                        "OSTIUM_ENCRYPTION_KEY not set; using insecure dev fallback because OSTIUM_ALLOW_INSECURE_DEV_KEY is enabled"
+                    );
+                    Self::from_secret_str("ostium-dev-insecure-default-key-change-me")
+                } else {
+                    Err(CryptoError::InvalidKey(
+                        "OSTIUM_ENCRYPTION_KEY is required (use `openssl rand -hex 32`); set OSTIUM_ALLOW_INSECURE_DEV_KEY=1 only for local development".into()
+                    ))
+                }
             }
         }
     }

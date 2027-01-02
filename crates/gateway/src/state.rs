@@ -36,7 +36,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::sync::sync_all_enabled_providers;
 
-const KEY_CACHE_TTL: Duration = Duration::from_secs(15);
+const KEY_CACHE_TTL: Duration = Duration::from_secs(5);
 const COOLDOWN_DURATION: Duration = Duration::from_secs(20);
 const MAX_HOT_AFFINITIES: usize = 100_000;
 
@@ -116,6 +116,7 @@ impl GatewayState {
     pub async fn new(store: OstiumStore) -> Result<Self, StoreError> {
         let initial_snapshot = store.load_catalog_snapshot().await?;
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .tcp_keepalive(Duration::from_secs(30))
@@ -155,6 +156,9 @@ impl GatewayState {
         let fresh = self.store.load_catalog_snapshot().await?;
         let mut write_guard = self.catalog.write().await;
         *write_guard = fresh.clone();
+        drop(write_guard);
+        // Any catalog/version bump (keys, users, allowlists, models) invalidates cached API-key auth.
+        self.key_cache.lock().await.clear();
         Ok(fresh)
     }
 
@@ -174,6 +178,20 @@ impl GatewayState {
                 ticker.tick().await;
                 if let Err(e) = state_for_catalog.refresh_catalog_if_needed().await {
                     tracing::warn!("catalog version poll failed: {e}");
+                }
+            }
+        });
+
+        let state_for_sweep = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                if let Err(e) = state_for_sweep.store.release_expired_holds().await {
+                    tracing::warn!("expired-hold sweep failed: {e}");
+                }
+                if let Err(e) = state_for_sweep.store.purge_expired_affinities().await {
+                    tracing::warn!("expired-affinity sweep failed: {e}");
                 }
             }
         });

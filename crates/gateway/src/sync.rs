@@ -16,6 +16,8 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt;
+
 use ostium_core::pricing::parse_upstream_models_payload;
 use ostium_store::OstiumStore;
 use ostium_store::models::PriceSyncReport;
@@ -23,20 +25,24 @@ use reqwest::Client;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::url_policy::{ensure_upstream_allowed, validate_http_url};
+
+const MAX_SYNC_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum SyncError {
     #[error("store error: {0}")]
     Store(#[from] ostium_store::StoreError),
     #[error("HTTP transport error calling upstream /models: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("upstream {provider_slug} returned HTTP {status}: {body_preview}")]
-    UpstreamStatus {
-        provider_slug: String,
-        status: u16,
-        body_preview: String,
-    },
-    #[error("upstream {0} returned invalid JSON on /models: {1}")]
-    InvalidJson(String, String),
+    #[error("invalid upstream URL: {0}")]
+    UrlPolicy(String),
+    #[error("upstream returned HTTP {status}")]
+    UpstreamStatus { status: u16 },
+    #[error("upstream returned invalid JSON on /models")]
+    InvalidJson,
+    #[error("upstream response exceeded size limit")]
+    ResponseTooLarge,
 }
 
 /// Fetches `GET {provider.base_url}/models` for a single provider, imports/updates its
@@ -51,38 +57,65 @@ pub async fn sync_provider_prices_via_http(
 ) -> Result<PriceSyncReport, SyncError> {
     let (provider, api_key) = store.get_provider_with_secret(provider_id).await?;
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
-
-    let mut req = http
-        .get(&url)
+    let parsed_url =
+        validate_http_url(&url, "provider /models URL").map_err(SyncError::UrlPolicy)?;
+    ensure_upstream_allowed(&parsed_url)
+        .await
+        .map_err(SyncError::UrlPolicy)?;
+    let client = http
+        .get(parsed_url)
         .timeout(Duration::from_millis(
             (provider.timeout_ms.clamp(2_000, 60_000)) as u64,
         ))
         .header("Accept", "application/json");
-
+    let mut req = client;
     if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
     if let Some(extra) = &provider.extra_headers {
         for (k, v) in extra {
+            let key_lower = k.trim().to_ascii_lowercase();
+            if key_lower.is_empty()
+                || key_lower
+                    .chars()
+                    .any(|c| c == ':' || c == '\r' || c == '\n' || c == ' ')
+                || v.contains('\r')
+                || v.contains('\n')
+                || matches!(
+                    key_lower.as_str(),
+                    "host" | "content-length" | "transfer-encoding" | "connection"
+                )
+            {
+                continue;
+            }
             req = req.header(k, v);
         }
     }
 
     let resp = req.send().await?;
     let status = resp.status();
-    let bytes = resp.bytes().await?;
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_SYNC_RESPONSE_BYTES
+    {
+        return Err(SyncError::ResponseTooLarge);
+    }
+    let mut stream = resp.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_SYNC_RESPONSE_BYTES {
+            return Err(SyncError::ResponseTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     if !status.is_success() {
-        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(240)]).to_string();
         return Err(SyncError::UpstreamStatus {
-            provider_slug: provider.slug,
             status: status.as_u16(),
-            body_preview: preview,
         });
     }
 
-    let payload: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| SyncError::InvalidJson(provider.slug.clone(), e.to_string()))?;
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| SyncError::InvalidJson)?;
     let upstream_models = parse_upstream_models_payload(&payload);
 
     let report = store
@@ -120,7 +153,7 @@ pub async fn sync_all_enabled_providers(
         match &res {
             Ok(rep) => {
                 tracing::info!(
-                    provider = %rep.provider_slug,
+                    provider_id = p.id,
                     models_seen = rep.upstream_models_seen,
                     costs_synced = rep.costs_synced,
                     models_repriced = rep.reprice.models_repriced,
@@ -128,7 +161,7 @@ pub async fn sync_all_enabled_providers(
                 );
             }
             Err(err) => {
-                tracing::warn!(provider = %p.slug, error = %err, "upstream provider price sync failed");
+                tracing::warn!(provider_id = p.id, error = %err, "upstream provider price sync failed");
             }
         }
         results.push(res);

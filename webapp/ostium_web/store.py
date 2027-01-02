@@ -33,11 +33,71 @@ from .crypto import (
 )
 from .db import Database, transaction
 from .money import parse_usd_to_nano
+from .url_policy import validate_data_or_image_url, validate_http_url, validate_provider_base_url, validate_public_url
 
 VALID_CREDIT_KINDS = {"topup", "adjustment", "refund", "promo"}
 VALID_ROLES = {"user", "maintainer", "admin"}
 I64_MAX = 9_223_372_036_854_775_807
 MAX_MARKUP_BPS = 100_000_000
+MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,127}$")
+
+
+def validate_model_slug(slug: Any) -> str:
+    clean = str(slug or "").strip()
+    if not clean or len(clean) > 128 or not MODEL_SLUG_RE.fullmatch(clean):
+        raise validation(
+            "model slug must be 1-128 characters, start alphanumeric, and contain only "
+            "letters, numbers, . _ : / @ + -"
+        )
+    return clean
+
+
+def validate_setting_value(key: str, value: str) -> str:
+    """Validates security-sensitive settings on config import (mirrors admin settings route)."""
+    if key.endswith("_enc"):
+        raise validation(f"encrypted secret setting '{key}' cannot be imported directly")
+    if key == "accent_color":
+        val = value.strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{3}([0-9a-f]{3})?", val):
+            raise validation("accent_color must be a hex color like #f5a623")
+        if len(val) == 4:
+            val = "#" + "".join(ch * 2 for ch in val[1:])
+        return val
+    if key == "site_default_theme":
+        val = value.strip().lower()
+        if val not in ("system", "dark", "light"):
+            raise validation("site_default_theme must be 'system', 'dark' or 'light'")
+        return val
+    if key == "site_logo_url":
+        try:
+            return validate_data_or_image_url(value, "site_logo_url")
+        except ValueError as exc:
+            raise validation(str(exc)) from exc
+    if key in ("public_web_url", "public_gateway_url"):
+        try:
+            return validate_public_url(value, key).rstrip("/")
+        except ValueError as exc:
+            raise validation(str(exc)) from exc
+    if key in ("contact_support_url", "contact_discord_url", "contact_x_url", "contact_github_url"):
+        try:
+            return validate_http_url(value, key)
+        except ValueError as exc:
+            raise validation(str(exc)) from exc
+    if key == "site_domain":
+        raw_domain = value.strip().lower().replace("https://", "").replace("http://", "").strip("/")
+        if raw_domain and not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?", raw_domain):
+            raise validation("site_domain must be a valid domain name")
+        return raw_domain
+    if key in ("shadow_billing_enabled", "signup_enabled", "public_models_endpoint", "rate_limits_enabled",
+               "percentage_markup_enabled", "fixed_markup_enabled", "contact_enabled",
+               "auto_price_sync_enabled", "enabled"):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return "true"
+        if low in ("false", "0", "no", "off"):
+            return "false"
+        raise validation(f"{key} must be true or false")
+    return value
 
 
 def re_currency(value: Any) -> str:
@@ -227,6 +287,10 @@ def compute_auto_markup_decision(
     return "updated", computed
 
 
+# Argon2id dummy hash used for timing-equalized login of unknown accounts.
+_DUMMY_PASSWORD_HASH = hash_password("ostium-dummy-password-not-used")
+
+
 class Store:
     def __init__(self, db: Database, enc_key: EncryptionKey) -> None:
         self.db = db
@@ -325,8 +389,10 @@ class Store:
         clean_email = email.strip().lower()
         if "@" not in clean_email or len(clean_email) < 3:
             raise validation("invalid email address")
-        if len(password) < 8:
+        if not isinstance(password, str) or len(password) < 8:
             raise validation("password must be at least 8 characters")
+        if len(password) > 512:
+            raise validation("password is too long")
         if role not in VALID_ROLES:
             raise validation("invalid role")
         pw_hash = hash_password(password)
@@ -384,18 +450,22 @@ class Store:
             return [self._map_user_row(r) for r in rows]
 
     def authenticate_user(self, email: str, password: str) -> dict[str, Any]:
+        if not isinstance(password, str) or len(password) > 4096:
+            raise unauthorized("invalid email or password")
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT id, email, password_hash, role, status, email_verified_at, created_at, updated_at "
                 "FROM users WHERE email = ?",
-                (email.strip(),),
+                (email.strip().lower(),),
             ).fetchone()
+        # Always perform an Argon2 verification to avoid timing/error-based account enumeration.
         if row is None:
+            # Fixed non-secret dummy PHC hash (Argon2id, matching parameters) for constant work.
+            verify_password(password, _DUMMY_PASSWORD_HASH)
             raise unauthorized("invalid email or password")
-        if row["status"] != "active":
-            raise forbidden(f"account is {row['status']}")
         pw_hash = row["password_hash"]
-        if not pw_hash or not verify_password(password, pw_hash):
+        ok = bool(pw_hash) and verify_password(password, pw_hash)
+        if not ok or row["status"] != "active":
             raise unauthorized("invalid email or password")
         return self._map_user_row(row)
 
@@ -578,6 +648,7 @@ class Store:
                 (new_role, now, target_user_id),
             )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_admin_id,
@@ -682,6 +753,10 @@ class Store:
             new_avail = avail + amount_nano
             if new_avail > 9_223_372_036_854_775_807 or new_avail < -9_223_372_036_854_775_808:
                 raise validation("wallet overflow")
+            if new_avail < 0:
+                raise validation("adjustment would make the wallet balance negative")
+            if new_avail + reserved < 0:
+                raise validation("adjustment would violate reserved funds")
             new_topped = topped + amount_nano if kind == "topup" and amount_nano > 0 else topped
             balance_after = new_avail + reserved
             conn.execute(
@@ -836,6 +911,7 @@ class Store:
                 "INSERT INTO api_key_secrets (api_key_id, secret_enc, created_at) VALUES (?, ?, ?)",
                 (key_id, sqlite3.Binary(encrypted_secret), now),
             )
+            self._bump_catalog_version_tx(conn, now)
         meta = {
             "id": key_id,
             "user_id": user_id,
@@ -906,6 +982,7 @@ class Store:
             )
             if cur.rowcount == 0:
                 raise not_found("API key not found")
+            self._bump_catalog_version_tx(conn, now)
 
     def pause_api_key(self, user_id: int, key_id: int) -> None:
         """Temporarily disables one of the user's API keys (resumable; sets enabled=0, not revoked)."""
@@ -922,6 +999,7 @@ class Store:
                 if row is None:
                     raise not_found("API key not found")
                 raise forbidden("Revoked API keys cannot be paused; create a new key")
+            self._bump_catalog_version_tx(conn, unix_now())
 
     def resume_api_key(self, user_id: int, key_id: int) -> None:
         """Re-enables a paused API key owned by the user (revoked keys cannot be resumed)."""
@@ -938,6 +1016,7 @@ class Store:
                 if row is None:
                     raise not_found("API key not found")
                 raise forbidden("Revoked API keys cannot be resumed; create a new key")
+            self._bump_catalog_version_tx(conn, unix_now())
 
     def rename_api_key(self, user_id: int, key_id: int, new_name: str) -> None:
         """Renames one of the user's API keys (owner-only; does not change the secret)."""
@@ -989,8 +1068,8 @@ class Store:
         now = unix_now()
         with self.db.connect() as conn, transaction(conn):
             old = conn.execute(
-                "SELECT id, name, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, allowed_model_ids, revoked_at "
-                "FROM api_keys WHERE id = ? AND user_id = ?",
+                "SELECT id, name, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, allowed_model_ids, "
+                "expires_at, revoked_at FROM api_keys WHERE id = ? AND user_id = ?",
                 (key_id, user_id),
             ).fetchone()
             if old is None:
@@ -1001,8 +1080,8 @@ class Store:
             encrypted_secret = self.enc_key.encrypt(raw_secret)
             cur = conn.execute(
                 "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, enabled, "
-                "allowed_model_ids, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, created_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+                "allowed_model_ids, rpm_limit, tpm_limit, max_concurrent, spend_limit_nano, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     user_id,
                     old["name"],
@@ -1013,6 +1092,7 @@ class Store:
                     old["tpm_limit"],
                     old["max_concurrent"],
                     old["spend_limit_nano"],
+                    old["expires_at"],
                     now,
                 ),
             )
@@ -1090,14 +1170,8 @@ class Store:
     # ── Providers & provider models ─────────────────────────────────────────
 
     @staticmethod
-    def _map_provider_row(row: sqlite3.Row) -> dict[str, Any]:
-        hdrs = None
-        if row["extra_headers"]:
-            try:
-                hdrs = json.loads(row["extra_headers"])
-            except json.JSONDecodeError:
-                hdrs = None
-        return {
+    def _map_provider_row(row: sqlite3.Row, include_headers: bool = False) -> dict[str, Any]:
+        out = {
             "id": row["id"],
             "name": row["name"],
             "slug": row["slug"],
@@ -1106,10 +1180,18 @@ class Store:
             "enabled": bool(row["enabled"]),
             "timeout_ms": row["timeout_ms"],
             "stream_usage": bool(row["stream_usage"]),
-            "extra_headers": hdrs,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if include_headers:
+            hdrs = None
+            if row["extra_headers"]:
+                try:
+                    hdrs = json.loads(row["extra_headers"])
+                except json.JSONDecodeError:
+                    hdrs = None
+            out["extra_headers"] = hdrs
+        return out
 
     def create_provider(
         self,
@@ -1124,11 +1206,12 @@ class Store:
     ) -> dict[str, Any]:
         clean_slug = slug.strip().lower()
         clean_name = name.strip()
-        clean_url = base_url.strip().rstrip("/")
         if not clean_slug or not clean_name:
             raise validation("provider name and slug are required")
-        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
-            raise validation("provider base_url must start with http:// or https://")
+        try:
+            clean_url = validate_provider_base_url(base_url)
+        except ValueError as exc:
+            raise validation(str(exc)) from exc
         timeout_ms = max(int(timeout_ms), 1000)
         encrypted = self.enc_key.encrypt(api_key.strip())
         now = unix_now()
@@ -1173,7 +1256,6 @@ class Store:
             "enabled": bool(enabled),
             "timeout_ms": timeout_ms,
             "stream_usage": bool(stream_usage),
-            "extra_headers": None,
             "created_at": now,
             "updated_at": now,
         }
@@ -1215,7 +1297,7 @@ class Store:
             raise not_found(f"provider {provider_id} not found")
         blob = bytes(row["api_key_enc"])
         secret = self.enc_key.decrypt(blob)
-        return self._map_provider_row(row), secret
+        return self._map_provider_row(row, include_headers=True), secret
 
     def upsert_provider_model_manual(
         self,
@@ -1452,9 +1534,9 @@ class Store:
         logo_url: str | None = None,
         vendor_name: str | None = None,
     ) -> int:
-        clean_slug = slug.strip()
+        clean_slug = validate_model_slug(slug)
         clean_name = display_name.strip()
-        if not clean_slug or not clean_name:
+        if not clean_name:
             raise validation("model slug and display_name are required")
         if markup_bps is not None and int(markup_bps) < 0:
             raise validation("markup_bps cannot be negative")
@@ -2516,14 +2598,15 @@ class Store:
             ).fetchone()
         if existing_row is None:
             raise not_found(f"provider {provider_id} not found")
-        existing = self._map_provider_row(existing_row)
+        existing = self._map_provider_row(existing_row, include_headers=True)
         name = str(updates.get("name", existing["name"])).strip()
         slug = str(updates.get("slug", existing["slug"])).strip().lower()
-        base_url = str(updates.get("base_url", existing["base_url"])).strip().rstrip("/")
         if not name or not slug:
             raise validation("provider name and slug are required")
-        if not (base_url.startswith("http://") or base_url.startswith("https://")):
-            raise validation("provider base_url must start with http:// or https://")
+        try:
+            base_url = validate_provider_base_url(updates.get("base_url", existing["base_url"]))
+        except ValueError as exc:
+            raise validation(str(exc)) from exc
         timeout_ms = max(int(updates.get("timeout_ms", existing["timeout_ms"])), 1000)
         enabled = bool(updates.get("enabled", existing["enabled"]))
         stream_usage = bool(updates.get("stream_usage", existing["stream_usage"]))
@@ -2532,6 +2615,19 @@ class Store:
         )
         extra_json = _json_compact(extra_headers) if extra_headers is not None else None
         api_key = updates.get("api_key")
+        # Credential-rebinding guard: changing a provider's URL while it holds a stored secret
+        # requires either an admin actor or re-entering/replacing the API key.
+        if base_url != existing["base_url"] and existing_row["api_key_enc"] and not (
+            isinstance(api_key, str) and api_key.strip()
+        ):
+            with self.db.connect() as conn:
+                actor = conn.execute(
+                    "SELECT role, status FROM users WHERE id = ?", (actor_staff_id,)
+                ).fetchone()
+            if actor is None or actor["status"] != "active" or actor["role"] != "admin":
+                raise validation(
+                    "re-enter the provider API key when changing base_url (or ask an admin)"
+                )
         now = unix_now()
         with self.db.connect() as conn, transaction(conn):
             try:
@@ -2590,7 +2686,9 @@ class Store:
                 None,
                 now,
             )
-        return self.get_provider_with_secret(provider_id)[0]
+        provider = self.get_provider_with_secret(provider_id)[0]
+        provider.pop("extra_headers", None)
+        return provider
 
     def delete_provider(self, actor_staff_id: int, provider_id: int) -> None:
         now = unix_now()
@@ -2733,13 +2831,7 @@ class Store:
                     new_allowed.append(uid)
         new_slug = None
         if "slug" in updates:
-            new_slug = str(updates.get("slug") or "").strip()
-            if not new_slug or len(new_slug) > 128:
-                raise validation("model slug must be 1-128 characters")
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,127}", new_slug):
-                raise validation(
-                    "model slug may contain letters, numbers, . _ : / @ + - and must start alphanumeric"
-                )
+            new_slug = validate_model_slug(updates.get("slug"))
         basis = updates.get("auto_price_basis")
         if basis is not None and basis not in ("max", "weighted"):
             raise validation("auto_price_basis must be 'max' or 'weighted'")
@@ -3125,8 +3217,8 @@ class Store:
         if target is None:
             raise not_found("target user not found")
         with self.db.connect() as conn:
-            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
-                raise forbidden("only admins can create keys for an admin account")
+            if target["role"] in ("admin", "maintainer") and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can create keys for a staff account")
         meta, secret = self.create_api_key(
             user_id,
             name,
@@ -3149,10 +3241,30 @@ class Store:
             )
         return meta, secret
 
+    def _require_staff_can_manage_key(
+        self, conn: sqlite3.Connection, actor_staff_id: int, key_id: int
+    ) -> int:
+        actor = conn.execute(
+            "SELECT role, status FROM users WHERE id = ?", (actor_staff_id,)
+        ).fetchone()
+        if actor is None or actor["status"] != "active" or actor["role"] not in ("maintainer", "admin"):
+            raise forbidden("staff privileges required")
+        key = conn.execute(
+            "SELECT k.user_id, u.role AS owner_role FROM api_keys k "
+            "JOIN users u ON u.id = k.user_id WHERE k.id = ?",
+            (key_id,),
+        ).fetchone()
+        if key is None:
+            raise not_found("API key not found")
+        if key["owner_role"] in ("admin", "maintainer") and actor["role"] != "admin":
+            raise forbidden("only admins can modify API keys owned by staff accounts")
+        return int(key["user_id"])
+
     def admin_update_api_key(
         self, actor_staff_id: int, key_id: int, updates: dict[str, Any]
     ) -> dict[str, Any]:
         with self.db.connect() as conn:
+            self._require_staff_can_manage_key(conn, actor_staff_id, key_id)
             existing = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
         if existing is None:
             raise not_found("API key not found")
@@ -3197,6 +3309,7 @@ class Store:
                     key_id,
                 ),
             )
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_staff_id,
@@ -3221,12 +3334,14 @@ class Store:
     def admin_revoke_api_key(self, actor_staff_id: int, key_id: int) -> None:
         now = unix_now()
         with self.db.connect() as conn, transaction(conn):
+            self._require_staff_can_manage_key(conn, actor_staff_id, key_id)
             cur = conn.execute(
                 "UPDATE api_keys SET enabled = 0, revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
                 (now, key_id),
             )
             if cur.rowcount == 0:
                 raise not_found("API key not found")
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_staff_id,
@@ -3267,13 +3382,14 @@ class Store:
             ).fetchone()
             if target is None:
                 raise not_found("target user not found")
-            if target["role"] == "admin" and actor["role"] != "admin":
-                raise forbidden("only admins can change the password of an admin account")
+            if target["role"] in ("admin", "maintainer") and actor["role"] != "admin":
+                raise forbidden("only admins can change the password of a staff account")
             conn.execute(
                 "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (new_hash, now, target_user_id),
             )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_staff_id,
@@ -3306,8 +3422,8 @@ class Store:
             ).fetchone()
             if target is None:
                 raise not_found("target user not found")
-            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
-                raise forbidden("only admins can change status of an admin account")
+            if target["role"] in ("admin", "maintainer") and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can change status of a staff account")
             if target["role"] == "admin" and target["status"] == "active" and status != "active":
                 active_admins = conn.execute(
                     "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'"
@@ -3319,6 +3435,7 @@ class Store:
                 (status, now, target_user_id),
             )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_staff_id,
@@ -3359,8 +3476,8 @@ class Store:
             ).fetchone()
             if target is None:
                 raise not_found("target user not found")
-            if target["role"] == "admin" and not self._is_admin_tx(conn, actor_staff_id):
-                raise forbidden("only admins can change email of an admin account")
+            if target["role"] in ("admin", "maintainer") and not self._is_admin_tx(conn, actor_staff_id):
+                raise forbidden("only admins can change email of a staff account")
             try:
                 conn.execute(
                     "UPDATE users SET email = ?, email_verified_at = NULL, updated_at = ? WHERE id = ?",
@@ -3369,6 +3486,7 @@ class Store:
             except sqlite3.IntegrityError as exc:
                 raise conflict("email is already registered") from exc
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            self._bump_catalog_version_tx(conn, now)
             self._insert_audit_tx(
                 conn,
                 actor_staff_id,
@@ -3453,7 +3571,11 @@ class Store:
 
     def export_config_bundle(self, include_secrets: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
-            settings = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings")}
+            settings = {
+                r["key"]: r["value"]
+                for r in conn.execute("SELECT key, value FROM settings")
+                if not r["key"].endswith("_enc")
+            }
             prov_rows = conn.execute(
                 "SELECT id, name, slug, base_url, api_key_enc, kind, enabled, timeout_ms, "
                 "stream_usage, extra_headers FROM providers ORDER BY id ASC"
@@ -3642,12 +3764,20 @@ class Store:
             "model_targets_imported": 0,
             "warnings": [],
         }
+        known_setting_keys: set[str] = set()
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                known_setting_keys = {
+                    r["key"] for r in conn.execute("SELECT key FROM settings").fetchall()
+                }
                 for k, v in settings.items():
                     if not isinstance(k, str) or not k.strip() or len(k) > 128:
                         raise validation(f"invalid setting entry: {k!r}")
+                    if k.endswith("_enc"):
+                        raise validation(f"encrypted secret setting '{k}' cannot be imported directly")
+                    if k not in known_setting_keys:
+                        raise validation(f"unknown setting key '{k}'")
                     if isinstance(v, bool):
                         sval = "true" if v else "false"
                     elif isinstance(v, (str, int, float)):
@@ -3669,6 +3799,7 @@ class Store:
                         if k == "default_markup_bps" and n > MAX_MARKUP_BPS:
                             raise validation("default_markup_bps out of range")
                         sval = str(n)
+                    sval = validate_setting_value(k, sval)
                     conn.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -3685,9 +3816,12 @@ class Store:
                 for p in providers:
                     slug = str(p.get("slug", "")).strip().lower()
                     name = str(p.get("name", "")).strip()
-                    base_url = str(p.get("base_url", "")).strip().rstrip("/")
-                    if not slug or not name or not (base_url.startswith("http://") or base_url.startswith("https://")):
+                    if not slug or not name:
                         raise validation(f"invalid provider entry: {slug or '?'}")
+                    try:
+                        base_url = validate_provider_base_url(p.get("base_url", ""))
+                    except ValueError as exc:
+                        raise validation(f"invalid provider entry '{slug}': {exc}") from exc
                     imported_slugs.add(slug)
                     existing = existing_providers.get(slug)
                     has_extra = "extra_headers" in p
@@ -3841,9 +3975,9 @@ class Store:
                 }
                 imported_model_slugs = set()
                 for m in models:
-                    slug = str(m.get("slug", "")).strip()
+                    slug = validate_model_slug(m.get("slug"))
                     display_name = str(m.get("display_name", "")).strip()
-                    if not slug or not display_name:
+                    if not display_name:
                         raise validation(f"invalid model entry: {slug or '?'}")
                     imported_model_slugs.add(slug)
                     caps = m.get("capabilities", {})
@@ -4134,13 +4268,17 @@ class Store:
             pairs.append(("crypto_accepted_currencies", ",".join(currencies)))
         if updates.get("api_base_url") is not None:
             url = str(updates["api_base_url"]).strip().rstrip("/")
-            if url and not (url.startswith("https://") or url.startswith("http://")):
-                raise validation("api_base_url must start with http:// or https://")
-            pairs.append(("crypto_api_base_url", url or "https://api.nowpayments.io/v1"))
+            try:
+                url = validate_public_url(url, "api_base_url") or "https://api.nowpayments.io/v1"
+            except ValueError as exc:
+                raise validation(str(exc)) from exc
+            pairs.append(("crypto_api_base_url", url))
         if updates.get("public_base_url") is not None:
             url = str(updates["public_base_url"]).strip().rstrip("/")
-            if url and not (url.startswith("https://") or url.startswith("http://")):
-                raise validation("public_base_url must start with http:// or https://")
+            try:
+                url = validate_public_url(url, "public_base_url")
+            except ValueError as exc:
+                raise validation(str(exc)) from exc
             pairs.append(("crypto_public_base_url", url))
         if updates.get("invoice_ttl_min") is not None:
             ttl = check_i64(updates["invoice_ttl_min"], "invoice_ttl_min")
@@ -4292,6 +4430,13 @@ class Store:
             ).fetchall()
         return [self._map_crypto_invoice_row(r) for r in rows]
 
+    def get_crypto_invoice_by_ref(self, invoice_ref: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM crypto_invoices WHERE invoice_ref = ?", (invoice_ref.strip(),)
+            ).fetchone()
+        return self._map_crypto_invoice_row(row) if row else None
+
     def get_crypto_invoice_for_user(self, user_id: int, invoice_ref: str) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute(
@@ -4357,8 +4502,8 @@ class Store:
             ).fetchone()
             if inv is None:
                 raise not_found("invoice not found")
-            if inv["status"] == "canceled" and actor_admin_id is None:
-                raise validation("invoice is canceled")
+            if inv["status"] in ("canceled", "expired", "failed") and actor_admin_id is None:
+                raise validation(f"invoice is {inv['status']}")
             idem = f"crypto_invoice:{ref}"
             ledger = conn.execute(
                 "SELECT id FROM ledger_entries WHERE idempotency_key = ?", (idem,)
@@ -4452,7 +4597,7 @@ class Store:
     ) -> None:
         with self.db.connect() as conn, transaction(conn):
             conn.execute(
-                "INSERT INTO crypto_webhook_events (provider, event_id, invoice_ref, payload, received_at) "
+                "INSERT OR IGNORE INTO crypto_webhook_events (provider, event_id, invoice_ref, payload, received_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (provider, event_id, invoice_ref, payload, unix_now()),
             )

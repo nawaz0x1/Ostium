@@ -233,6 +233,13 @@ class E2ESystemTest(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         self.admin_csrf = resp.json()["csrf_token"]
+        # This flow asserts shadow billing events; opt in explicitly (live billing is the default).
+        shadow_on = self.client.post(
+            "/admin/api/settings",
+            json={"shadow_billing_enabled": True},
+            headers={"X-CSRF-Token": self.admin_csrf},
+        )
+        self.assertEqual(shadow_on.status_code, 200, shadow_on.text)
 
     def _cleanup_env(self) -> None:
         if self._old_env is None:

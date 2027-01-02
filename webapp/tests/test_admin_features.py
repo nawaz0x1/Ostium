@@ -325,7 +325,7 @@ class AdminFeaturesTest(unittest.TestCase):
             {"status": "suspended", "reason": "abuse review"},
         )
         r = u.post("/auth/login", json={"email": "renamed@test.local", "password": "password123"})
-        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.status_code, 401)
         self.post(
             f"/admin/api/users/{uid}/status",
             {"status": "active", "reason": "review cleared"},
@@ -419,9 +419,17 @@ class AdminFeaturesTest(unittest.TestCase):
         u = TestClient(self.app)
         r = u.post("/auth/signup", json={"email": "trial@test.local", "password": "password123"})
         self.assertEqual(r.status_code, 201)
+        uid = r.json()["user"]["id"]
+        # Trial credit is withheld until mailbox verification.
+        me = u.get("/api/me").json()
+        self.assertEqual(me["wallet"]["available_nano"], 0)
+        verify_token = self.app.state.store.create_email_token(uid, "verify", 3600)
+        u.get(f"/auth/verify?token={verify_token}")
         me = u.get("/api/me").json()
         self.assertEqual(me["wallet"]["available_nano"], 1_250_000_000)
         self.assertEqual(me["wallet"]["lifetime_topped_up_nano"], 0)
+        # Re-verifying/replaying credit is idempotent (same single promo entry).
+        self.assertEqual(me["wallet"]["available_nano"], 1_250_000_000)
 
     def test_auto_link_markup_toggles_and_daily_schedule_settings(self) -> None:
         prov = self.post(

@@ -23,7 +23,7 @@
   <div class="api-host-banner">
     <span>API host</span>
     <code>{{ gateway_base }}</code>
-    <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy Host</button>
+    <button class="btn btn-sm" type="button" data-copy-text="{{ gateway_base }}" data-copy-alert="API host copied.">Copy Host</button>
     <a class="btn btn-sm btn-ghost" href="/docs">Setup Docs</a>
   </div>
 </div>
@@ -69,7 +69,7 @@
         {% if model.get('max_output_tokens') is not none %}<span>Max output: {{ model.get('max_output_tokens')|short_tokens }} tokens</span>{% endif %}
       </div>
       <div class="model-card-actions">
-        <button type="button" class="btn btn-sm btn-ghost" onclick="copyText('{{ slug }}').then(function(ok){ if(ok) alert('Model ID copied: {{ slug }}'); })">Copy model ID</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-copy-text="{{ slug }}" data-copy-alert="Model ID copied: {{ slug }}">Copy model ID</button>
         <a class="btn btn-sm" href="/docs">Use model →</a>
       </div>
     </article>
@@ -113,7 +113,7 @@
             <td class="num">${{ pm.get('input_cache_read', '0') }}</td>
             <td>
               <div class="row-actions" style="margin-top:0">
-                <button type="button" class="btn btn-sm btn-ghost" onclick="copyText('{{ slug }}').then(function(ok){ if(ok) alert('Model ID copied: {{ slug }}'); })">Copy</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-copy-text="{{ slug }}" data-copy-alert="Model ID copied: {{ slug }}">Copy</button>
                 <a class="btn btn-sm" href="/docs">Use</a>
               </div>
             </td>

@@ -34,10 +34,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
-    let enc_key = EncryptionKey::from_env_or_dev_default();
+    let enc_key = EncryptionKey::from_env_or_dev_default()?;
     let store = OstiumStore::connect(&db_url, enc_key).await?;
+    if let Some(path) = db_url.strip_prefix("sqlite://") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let p = format!("{path}{suffix}");
+                if std::path::Path::new(&p).exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let _ = path;
+    }
     let state = GatewayState::new(store).await?;
     state.spawn_background_tasks();
 
@@ -56,6 +74,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
     tracing::info!("ostium-gateway shutting down gracefully...");
 }

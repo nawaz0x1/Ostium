@@ -88,11 +88,19 @@ class CryptoTest(unittest.TestCase):
 
     def test_key_from_env_or_dev_default(self) -> None:
         old = os.environ.pop("OSTIUM_ENCRYPTION_KEY", None)
+        old_dev = os.environ.pop("OSTIUM_ALLOW_INSECURE_DEV_KEY", None)
         try:
+            # Fail closed when the master key is missing in production mode.
+            with self.assertRaises(CryptoError):
+                EncryptionKey.from_env_or_dev_default()
+
+            # Explicit dev opt-in permits the legacy fallback for local development.
+            os.environ["OSTIUM_ALLOW_INSECURE_DEV_KEY"] = "1"
             key_default = EncryptionKey.from_env_or_dev_default()
             expected = EncryptionKey.from_secret_str("ostium-dev-insecure-default-key-change-me")
             blob = expected.encrypt("hello")
             self.assertEqual(key_default.decrypt(blob), "hello")
+            os.environ.pop("OSTIUM_ALLOW_INSECURE_DEV_KEY", None)
 
             os.environ["OSTIUM_ENCRYPTION_KEY"] = "custom-secret"
             key_custom = EncryptionKey.from_env_or_dev_default()
@@ -103,6 +111,10 @@ class CryptoTest(unittest.TestCase):
                 os.environ.pop("OSTIUM_ENCRYPTION_KEY", None)
             else:
                 os.environ["OSTIUM_ENCRYPTION_KEY"] = old
+            if old_dev is None:
+                os.environ.pop("OSTIUM_ALLOW_INSECURE_DEV_KEY", None)
+            else:
+                os.environ["OSTIUM_ALLOW_INSECURE_DEV_KEY"] = old_dev
 
     def test_aes_gcm_roundtrip_and_wrong_key_rejection(self) -> None:
         key1 = EncryptionKey.from_secret_str("secret-master-key-1")

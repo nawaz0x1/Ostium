@@ -32,7 +32,9 @@ use ostium_core::anthropic::{
     openai_to_anthropic,
 };
 use ostium_core::catalog::{PublicModelsListResponse, compute_models_etag};
-use ostium_core::pricing::{HoldConfig, PricingError, compute_settlement, plan_hold};
+use ostium_core::pricing::{
+    HoldConfig, PricingError, SettlementQuote, compute_settlement, plan_hold,
+};
 use ostium_core::usage::{
     SseUsageAccumulator, estimate_prompt_tokens_for_hold, extract_openai_response_usage,
 };
@@ -45,6 +47,47 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::state::GatewayState;
+use crate::url_policy::{ensure_upstream_allowed, validate_http_url};
+
+const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads an upstream JSON response with a hard size cap (prevents OOM from hostile upstreams).
+async fn read_limited_body(resp: reqwest::Response, max_bytes: usize) -> Result<Bytes, ()> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(());
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ())?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+fn settlement_or_hold(
+    usage: &ostium_core::usage::BillableUsage,
+    sell: &ostium_core::pricing::TokenRates,
+    cost: &ostium_core::pricing::TokenRates,
+    fallback_charge_nano: i64,
+) -> SettlementQuote {
+    match compute_settlement(usage, sell, cost) {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::error!("settlement computation overflow/error: {e}; billing reserved hold");
+            SettlementQuote {
+                charge_nano: fallback_charge_nano,
+                cost_nano: 0,
+                margin_nano: fallback_charge_nano,
+            }
+        }
+    }
+}
 
 /// Builds the complete data-plane Axum `Router` with an 8 MB body limit (§8).
 pub fn build_gateway_router(state: GatewayState) -> Router {
@@ -733,6 +776,7 @@ async fn proxy_chat(
     }
 
     // 6. Live-billing pre-check & effective max_tokens clamp (§6.5) when shadow billing is off
+    let mut planned_hold: Option<i64> = None;
     if !snap.settings.shadow_billing_enabled {
         let wallet = match state.store.get_wallet(auth_key.user_id).await {
             Ok(w) => w,
@@ -766,10 +810,22 @@ async fn proxy_chat(
             &hold_cfg,
         ) {
             Ok(plan) => {
+                planned_hold = Some(plan.hold_nano);
                 if plan.clamped_max_tokens
                     && let Some(obj) = body_json.as_object_mut()
                 {
-                    obj.insert("max_tokens".to_string(), json!(plan.effective_max_tokens));
+                    // Overwrite every max-output field the client supplied — leaving an existing
+                    // `max_completion_tokens` untouched would bypass the affordability clamp.
+                    if obj.contains_key("max_completion_tokens") || !obj.contains_key("max_tokens")
+                    {
+                        obj.insert(
+                            "max_completion_tokens".to_string(),
+                            json!(plan.effective_max_tokens),
+                        );
+                    }
+                    if obj.contains_key("max_tokens") {
+                        obj.insert("max_tokens".to_string(), json!(plan.effective_max_tokens));
+                    }
                 }
             }
             Err(PricingError::InsufficientBalance { .. }) => {
@@ -811,9 +867,64 @@ async fn proxy_chat(
         .plan_routing(&snap, &model, &principal_scope, fingerprint.as_ref())
         .await;
 
-    // 8. Attempt upstream targets in order; failover allowed ONLY before first byte reaches client
-    let mut last_upstream_err: Option<(u16, Bytes)> = None;
+    // 7b. Atomically reserve the planned hold before touching any upstream provider.
+    let mut reserved_hold_nano: i64 = 0;
+    if let Some(hold_amount) = planned_hold {
+        let max_timeout_ms = routing_plan
+            .ordered_targets
+            .iter()
+            .map(|t| t.timeout_ms)
+            .max()
+            .unwrap_or(180_000)
+            .clamp(1_000, 3_600_000);
+        let expires_at = unix_now() + (max_timeout_ms / 1000) as i64 + 300;
+        match state
+            .store
+            .create_hold(
+                &request_id,
+                auth_key.user_id,
+                Some(auth_key.key_id),
+                hold_amount,
+                expires_at,
+            )
+            .await
+        {
+            Ok(reserved) => reserved_hold_nano = reserved,
+            Err(StoreError::InsufficientFunds { .. }) => {
+                return api_error_response(
+                    format,
+                    StatusCode::PAYMENT_REQUIRED,
+                    "billing_error",
+                    "insufficient_balance",
+                    "Insufficient wallet balance to cover this request",
+                    Some(&request_id),
+                );
+            }
+            Err(StoreError::SpendLimitExceeded) => {
+                return api_error_response(
+                    format,
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "key_spend_limit_exceeded",
+                    "API key spend limit reached",
+                    Some(&request_id),
+                );
+            }
+            Err(e) => {
+                tracing::error!("failed to reserve wallet hold: {e}");
+                return api_error_response(
+                    format,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "wallet_error",
+                    "Unable to reserve account balance",
+                    Some(&request_id),
+                );
+            }
+        }
+    }
 
+    // 8. Attempt upstream targets in order; failover allowed ONLY before first byte reaches client
     for (attempt_idx, target) in routing_plan.ordered_targets.iter().enumerate() {
         let mut upstream_json = body_json.clone();
         if let Some(obj) = upstream_json.as_object_mut() {
@@ -832,9 +943,21 @@ async fn proxy_chat(
         };
 
         let url = format!("{}/chat/completions", target.base_url.trim_end_matches('/'));
+        let parsed_url = match validate_http_url(&url, "upstream URL") {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(provider_id = target.provider_id, error = %e, "skipping invalid upstream target URL");
+                continue;
+            }
+        };
+        if let Err(e) = ensure_upstream_allowed(&parsed_url).await {
+            tracing::warn!(provider_id = target.provider_id, error = %e, "skipping disallowed upstream target address");
+            state.mark_target_cooldown(target.provider_model_id).await;
+            continue;
+        }
         let mut req = state
             .http
-            .post(&url)
+            .post(parsed_url)
             .timeout(Duration::from_millis(target.timeout_ms))
             .header(header::CONTENT_TYPE, "application/json")
             .header(
@@ -849,6 +972,20 @@ async fn proxy_chat(
             req = req.bearer_auth(&target.api_key);
         }
         for (hk, hv) in &target.extra_headers {
+            let key_lower = hk.trim().to_ascii_lowercase();
+            if key_lower.is_empty()
+                || key_lower
+                    .chars()
+                    .any(|c| c == ':' || c == '\r' || c == '\n' || c == ' ')
+                || hv.contains('\r')
+                || hv.contains('\n')
+                || matches!(
+                    key_lower.as_str(),
+                    "host" | "content-length" | "transfer-encoding" | "connection"
+                )
+            {
+                continue;
+            }
             req = req.header(hk, hv);
         }
 
@@ -857,11 +994,11 @@ async fn proxy_chat(
             Ok(r) => r,
             Err(transport_err) => {
                 tracing::warn!(
-                    provider = %target.provider_slug,
+                    provider_id = target.provider_id,
                     attempt = attempt_idx + 1,
-                    error = %transport_err,
                     "upstream transport failure before first byte; trying failover"
                 );
+                let _ = &transport_err;
                 state.mark_target_cooldown(target.provider_model_id).await;
                 continue;
             }
@@ -869,40 +1006,24 @@ async fn proxy_chat(
 
         let up_status = resp.status().as_u16();
         if !(200..300).contains(&up_status) {
-            let err_bytes = resp.bytes().await.unwrap_or_default();
             if is_retryable_upstream_status(up_status) {
                 if should_cooldown_on_status(up_status) {
                     state.mark_target_cooldown(target.provider_model_id).await;
                 }
-                last_upstream_err = Some((up_status, err_bytes));
                 continue;
             }
-            // Non-retryable client error (e.g. 400 / 422): relay without charging and without exposing provider
+            // Non-retryable client error (e.g. 400 / 422): return a generic gateway error. Never
+            // relay raw upstream bodies or messages (they can reveal provider identity/URLs).
             let status_code = StatusCode::from_u16(up_status).unwrap_or(StatusCode::BAD_REQUEST);
-            if format == ApiFormat::Anthropic {
-                let msg = extract_upstream_error_message(&err_bytes);
-                return api_error_response(
-                    format,
-                    status_code,
-                    "invalid_request_error",
-                    "upstream_error",
-                    &msg,
-                    Some(&request_id),
-                );
-            }
-            let mut client_resp = (
+            let _ = state.store.release_hold(&request_id, "released").await;
+            return api_error_response(
+                format,
                 status_code,
-                [(header::CONTENT_TYPE, "application/json")],
-                err_bytes,
-            )
-                .into_response();
-            attach_ostium_headers(
-                client_resp.headers_mut(),
-                &request_id,
-                &model.slug,
-                started_instant.elapsed().as_millis() as i64,
+                "invalid_request_error",
+                "upstream_error",
+                "Upstream rejected the request",
+                Some(&request_id),
             );
-            return client_resp;
         }
 
         // Upstream succeeded (2xx)! Determine final affinity status & commit sticky binding (§7.6).
@@ -932,10 +1053,11 @@ async fn proxy_chat(
 
         if !is_stream {
             // ── Non-streaming JSON completion ──
-            let resp_bytes = match resp.bytes().await {
+            let resp_bytes = match read_limited_body(resp, MAX_UPSTREAM_JSON_BYTES).await {
                 Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!("error reading upstream response body: {e}");
+                Err(_) => {
+                    tracing::warn!("upstream response too large or connection closed");
+                    let _ = state.store.release_hold(&request_id, "released").await;
                     return api_error_response(
                         format,
                         StatusCode::BAD_GATEWAY,
@@ -949,7 +1071,7 @@ async fn proxy_chat(
 
             let latency_ms = started_instant.elapsed().as_millis() as i64;
             let (usage, finish_reason) = extract_openai_response_usage(raw_body.len(), &resp_bytes);
-            let quote = compute_settlement(&usage, &sell_rates, &cost_rates).unwrap_or_default();
+            let quote = settlement_or_hold(&usage, &sell_rates, &cost_rates, reserved_hold_nano);
 
             let ev = UsageEventInput {
                 request_id: request_id.clone(),
@@ -1015,6 +1137,7 @@ async fn proxy_chat(
             let req_len = raw_body.len();
             let aff_str = final_affinity_status.as_str().to_string();
             let guard_for_task = concurrency_guard.take();
+            let fallback_charge = reserved_hold_nano;
 
             tokio::spawn(async move {
                 let _concurrency_guard = guard_for_task;
@@ -1092,8 +1215,7 @@ async fn proxy_chat(
                 }
                 let latency_ms = started_instant.elapsed().as_millis() as i64;
                 let (usage, finish_reason) = acc.finalize(req_len);
-                let quote =
-                    compute_settlement(&usage, &sell_rates, &cost_rates).unwrap_or_default();
+                let quote = settlement_or_hold(&usage, &sell_rates, &cost_rates, fallback_charge);
 
                 let ev = UsageEventInput {
                     request_id: req_id_clone,
@@ -1149,7 +1271,7 @@ async fn proxy_chat(
     }
 
     // All targets failed before sending any bytes to the client -> 503 / 502 without leaking provider identity
-    let _ = last_upstream_err;
+    let _ = state.store.release_hold(&request_id, "released").await;
     api_error_response(
         format,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1158,29 +1280,6 @@ async fn proxy_chat(
         "All upstream targets for this model are currently unavailable",
         Some(&request_id),
     )
-}
-
-/// Extracts a sanitized upstream error message from an OpenAI-style error body.
-fn extract_upstream_error_message(bytes: &Bytes) -> String {
-    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-        return "Upstream rejected the request".to_string();
-    };
-    if let Some(m) = v
-        .get("error")
-        .and_then(|e| e.get("message").or(Some(e)))
-        .and_then(|m| m.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return m.to_string();
-    }
-    if let Some(m) = v
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return m.to_string();
-    }
-    "Upstream rejected the request".to_string()
 }
 
 /// Attaches public Ostium response headers (§3).

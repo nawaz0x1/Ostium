@@ -213,3 +213,14 @@ document.addEventListener('focusin', function (ev) {
   const tip = ev.target && ev.target.closest ? ev.target.closest('.help-tip') : null;
   if (tip) positionHelpTip(tip);
 });
+
+
+/* ── Generic data-copy-text buttons (avoids dynamic inline onclick JS) ─── */
+document.addEventListener('click', function (ev) {
+  const target = ev.target && ev.target.closest ? ev.target.closest('[data-copy-text]') : null;
+  if (!target) return;
+  ev.preventDefault();
+  copyText(target.dataset.copyText || '').then(function (ok) {
+    if (ok) alert(target.dataset.copyAlert || 'Copied.');
+  });
+});

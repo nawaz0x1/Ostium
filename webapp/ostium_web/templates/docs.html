@@ -28,7 +28,7 @@
     <div class="api-host-pill">
       <span>API host</span>
       <code>{{ gateway_base }}</code>
-      <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy host</button>
+      <button class="btn btn-sm" type="button" data-copy-text="{{ gateway_base }}" data-copy-alert="API host copied.">Copy host</button>
     </div>
   </div>
 

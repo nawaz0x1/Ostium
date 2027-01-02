@@ -52,7 +52,7 @@
   Defaults to **50% (`5000 bps`)** plus configurable per-1M-token fixed add-ons for **Input**, **Output**, and **Cached Input** (`max` target cost basis by default so no load-balanced or failover target ever sells below upstream cost, with a missing-upstream-cost `$0` safety guard).
 - **RedPill-style priced public `/v1/models` & `/v1/models/<slug>`** — unauthenticated by default (toggleable), includes `pricing` (USD/token strings) and `pricing_per_million` (USD/1M strings), strong `ETag` / `If-None-Match` (`304 Not Modified`), and **zero leakage** of upstream provider names, costs, or margins.
 - **Conversation-scoped cache-affinity sticky routing** — keeps multi-turn coding/agent sessions pinned to the same upstream provider (`X-Ostium-Session` → `prompt_cache_key` / `user` / `metadata.user_id` → canonical SHA-256 of `(system, first user message, tool names)`) via **Weighted Rendezvous Hashing** so upstream prompt caches stay warm (up to 50× input token savings), and automatically re-binds to the surviving fallback provider on failover.
-- **Exact integer nano-USD accounting** — `1 USD = 1_000_000_000 nano-USD` (`i64` in SQLite, `i128` intermediates, zero floating-point drift), separate billing buckets for uncached input, cached input, cache writes, and output/reasoning tokens, append-only `ledger_entries` + `model_prices` history, and shadow-to-live billing cutover (`shadow_billing_enabled`).
+- **Exact integer nano-USD accounting** — `1 USD = 1_000_000_000 nano-USD` (`i64` in SQLite, `i128` intermediates, zero floating-point drift), separate billing buckets for uncached input, cached input, cache writes, and output/reasoning tokens, append-only `ledger_entries` + `model_prices` history, and live billing by default (`shadow_billing_enabled=false`; shadow mode is an explicit admin opt-in), atomic pre-request wallet holds and spend caps.
 - **Role-based staff security** — `user`, `maintainer` (day-to-day ops: providers, price sync, catalog, auto-markup, credit adjustments), and `admin` (staff promotions/demotions with **last-active-admin guard** + global system settings), `HttpOnly` cookie sessions + `X-CSRF-Token` verification, Argon2id password hashing, SHA-256 hashed API keys, and append-only `admin_audit_log`.
 
 ---
@@ -290,7 +290,9 @@ docs/
 | Variable | Binary | Default | Description |
 |---|---|---|---|
 | `OSTIUM_DATABASE_URL` | both | `sqlite://data/ostium.db` | Shared SQLite database file |
-| `OSTIUM_ENCRYPTION_KEY` | both | *(dev fallback with warning)* | 32-byte hex/base64 master key for AES-256-GCM provider key encryption |
+| `OSTIUM_ENCRYPTION_KEY` | both | **Required** (fail-closed) | 32-byte hex/base64 master key for AES-256-GCM provider key encryption (`OSTIUM_ALLOW_INSECURE_DEV_KEY=1` only for local dev) |
+| `OSTIUM_ALLOW_INSECURE_DEV_KEY` | both | `false` | Set `1` only for local dev to permit the insecure fallback encryption key when `OSTIUM_ENCRYPTION_KEY` is omitted |
+| `OSTIUM_ALLOW_PRIVATE_UPSTREAMS` | both | `false` | Set `1` to allow provider sync/proxy to loopback/LAN upstreams (metadata/link-local addresses remain blocked) |
 | `OSTIUM_GATEWAY_BIND` | `ostium-gateway` | `127.0.0.1:3000` | Data-plane listen address |
 | `OSTIUM_WEB_BIND` | `ostium-web` | `127.0.0.1:3001` | Control-plane listen address |
 | `OSTIUM_ADMIN_EMAIL` | `ostium-web` | — | Seeds initial `admin` account on startup if not present |

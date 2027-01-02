@@ -89,18 +89,27 @@ GW_PORT="${GW_BIND##*:}"
 WEB_HEALTH="http://127.0.0.1:${WEB_PORT}/health"
 GW_HEALTH="http://127.0.0.1:${GW_PORT}/health"
 
-# ── Detect systemd service ───────────────────────────────────────────────────
-USE_SYSTEMD=0
+# ── Detect systemd services (single unit or split web/gateway units) ─────────
+SYSTEMD_UNITS=()
+unit_exists() {
+  local n="$1"
+  [[ -f "/etc/systemd/system/${n}.service" || -f "/lib/systemd/system/${n}.service" || -f "/usr/lib/systemd/system/${n}.service" ]]
+}
 if command -v systemctl >/dev/null 2>&1; then
-  if [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" || -f "/lib/systemd/system/${SERVICE_NAME}.service" || -f "/usr/lib/systemd/system/${SERVICE_NAME}.service" ]]; then
-    USE_SYSTEMD=1
+  if unit_exists "$SERVICE_NAME"; then
+    SYSTEMD_UNITS=("$SERVICE_NAME")
+  elif unit_exists "ostium-web" || unit_exists "ostium-gateway"; then
+    unit_exists "ostium-gateway" && SYSTEMD_UNITS+=("ostium-gateway")
+    unit_exists "ostium-web" && SYSTEMD_UNITS+=("ostium-web")
   fi
 fi
 
 stop_services() {
-  if [[ "$USE_SYSTEMD" -eq 1 ]]; then
-    log "Stopping systemd service ${SERVICE_NAME}..."
-    $SUDO systemctl stop "$SERVICE_NAME" || true
+  if [[ "${#SYSTEMD_UNITS[@]}" -gt 0 ]]; then
+    for unit in "${SYSTEMD_UNITS[@]}"; do
+      log "Stopping systemd service ${unit}..."
+      $SUDO systemctl stop "$unit" || true
+    done
   elif [[ -x "$ROOT/run.sh" ]]; then
     log "Stopping services via ./run.sh stop..."
     "$ROOT/run.sh" stop || true
@@ -110,9 +119,11 @@ stop_services() {
 }
 
 start_services() {
-  if [[ "$USE_SYSTEMD" -eq 1 ]]; then
-    log "Starting systemd service ${SERVICE_NAME}..."
-    $SUDO systemctl start "$SERVICE_NAME"
+  if [[ "${#SYSTEMD_UNITS[@]}" -gt 0 ]]; then
+    for unit in "${SYSTEMD_UNITS[@]}"; do
+      log "Starting systemd service ${unit}..."
+      $SUDO systemctl start "$unit"
+    done
   elif [[ -x "$ROOT/run.sh" ]]; then
     log "Starting services via ./run.sh start..."
     "$ROOT/run.sh" start
@@ -184,15 +195,33 @@ if [[ "$SKIP_BACKUP" -eq 0 ]]; then
   if [[ -d "$DATA_DIR" ]]; then
     mkdir -p "$BACKUP_DIR"
     copied=0
-    for f in ostium.db ostium.db-wal ostium.db-shm .enc_key; do
-      if [[ -e "$DATA_DIR/$f" ]]; then
-        cp -a "$DATA_DIR/$f" "$BACKUP_DIR/"
-        copied=1
+    if [[ -f "$DATA_DIR/ostium.db" ]]; then
+      BACKUP_PY=""
+      if [[ -x "$ROOT/.venv/bin/python" ]]; then BACKUP_PY="$ROOT/.venv/bin/python"; elif command -v python3 >/dev/null 2>&1; then BACKUP_PY="python3"; fi
+      if [[ -n "$BACKUP_PY" ]]; then
+        # Consistent online snapshot even when --no-restart leaves services running.
+        "$BACKUP_PY" - "$DATA_DIR/ostium.db" "$BACKUP_DIR/ostium.db" <<'PY' || cp -a "$DATA_DIR/ostium.db" "$BACKUP_DIR/"
+import sqlite3, sys
+src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.close(); src.close()
+PY
+      else
+        cp -a "$DATA_DIR/ostium.db" "$BACKUP_DIR/"
       fi
-    done
+      copied=1
+    fi
+    if [[ -e "$DATA_DIR/.enc_key" ]]; then
+      cp -a "$DATA_DIR/.enc_key" "$BACKUP_DIR/.enc_key"
+      copied=1
+    fi
     if [[ "$copied" -eq 1 ]]; then
       chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+      chmod 600 "$BACKUP_DIR"/* 2>/dev/null || true
       log "Backup saved: $BACKUP_DIR"
+      # Retention: prune old backup directories after OSTIUM_BACKUP_RETENTION_DAYS (default 14).
+      find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +"${OSTIUM_BACKUP_RETENTION_DAYS:-14}" -exec rm -rf {} + 2>/dev/null || true
     else
       rmdir "$BACKUP_DIR" 2>/dev/null || true
       log "No DB/.enc_key files found in $DATA_DIR yet; skipping backup."

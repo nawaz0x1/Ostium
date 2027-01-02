@@ -96,6 +96,10 @@ async fn spawn_server(app: Router) -> String {
 
 #[tokio::test]
 async fn e2e_auto_price_check_percentage_markup_affinity_and_failover() {
+    // Mock upstreams bind to loopback; explicitly permit private upstreams for this test.
+    unsafe {
+        std::env::set_var("OSTIUM_ALLOW_PRIVATE_UPSTREAMS", "1");
+    }
     // 1. Spin up two mock upstream providers reporting per-token prices on GET /v1/models
     let up_a = MockUpstreamState {
         name: "prov-a",
@@ -152,6 +156,11 @@ async fn e2e_auto_price_check_percentage_markup_affinity_and_failover() {
     let store = OstiumStore::connect("sqlite::memory:", enc).await.unwrap();
     let admin = store
         .seed_admin_if_needed("admin@ostium.test", "supersecret123")
+        .await
+        .unwrap();
+    // Keep this end-to-end test in explicit shadow mode (default is live billing).
+    store
+        .update_settings(admin.id, &[("shadow_billing_enabled", "true")], None)
         .await
         .unwrap();
 

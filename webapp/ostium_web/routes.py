@@ -40,6 +40,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.concurrency import run_in_threadpool
 
 from .auth import (
     AuthRateLimiter,
@@ -67,6 +68,11 @@ from .money import (
     parse_usd_to_nano,
 )
 from .store import Store, StoreError, rates_dict, validation
+from .url_policy import (
+    validate_data_or_image_url,
+    validate_http_url,
+    validate_public_url,
+)
 from . import payments as crypto_payments
 from .payments import PaymentError
 from .sync import (
@@ -82,6 +88,67 @@ from . import __version__
 
 APP_VERSION = __version__
 MAX_WEB_BODY_BYTES = 2 * 1024 * 1024
+
+
+class BodyLimitMiddleware:
+    """ASGI-level request body cap that also catches chunked bodies without Content-Length."""
+
+    def __init__(self, app, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in ("POST", "PUT", "PATCH", "DELETE"):
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        raw_len = headers.get(b"content-length")
+        if raw_len:
+            try:
+                if int(raw_len) > self.max_bytes:
+                    await _send_413(send)
+                    return
+            except ValueError:
+                await _send_413(send)
+                return
+        events = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+            chunk = message.get("body", b"") or b""
+            total += len(chunk)
+            if total > self.max_bytes:
+                await _send_413(send)
+                return
+            events.append(message)
+            if not message.get("more_body", False):
+                break
+        index = 0
+
+        async def replay():
+            nonlocal index
+            if index < len(events):
+                msg = events[index]
+                index += 1
+                return msg
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+async def _send_413(send) -> None:
+    body = b'{"error":"request body too large"}'
+    await send({
+        "type": "http.response.start",
+        "status": 413,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
 
 
 def _store_error_status(kind: str) -> int:
@@ -221,8 +288,7 @@ def _parse_rates_per_million(
 
 def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     """Adds human-friendly derived settings (percent, fixed $/1M, trial USD) to raw settings map."""
-    hidden = {"crypto_api_key_enc", "crypto_webhook_secret_enc"}
-    out: dict[str, Any] = {k: v for k, v in raw.items() if k not in hidden}
+    out: dict[str, Any] = {k: v for k, v in raw.items() if not k.endswith("_enc")}
     out.setdefault("auto_price_sync_mode", "interval")
     out.setdefault("auto_price_sync_time", "03:00")
     out.setdefault("percentage_markup_enabled", "true")
@@ -281,6 +347,17 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     return out
 
 
+_SAFE_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(\:[0-9]{1,5})?$")
+
+
+def _safe_request_host(request: Request) -> str:
+    host = request.headers.get("host", "").strip().lower()
+    if host.startswith("["):
+        end_b = host.find("]")
+        return host[: end_b + 1] if end_b != -1 else ""
+    return host if _SAFE_HOST_RE.fullmatch(host) else ""
+
+
 def _public_gateway_base(request: Request, store: Any = None) -> str:
     """Public gateway base URL shown in docs and key setup (admin setting → env → derived)."""
     if store is not None:
@@ -289,11 +366,17 @@ def _public_gateway_base(request: Request, store: Any = None) -> str:
         except Exception:
             configured = ""
         if configured:
-            return configured.rstrip("/")
+            try:
+                return validate_public_url(configured, "public_gateway_url").rstrip("/")
+            except ValueError:
+                pass
     override = os.environ.get("OSTIUM_PUBLIC_GATEWAY_URL", "").strip()
     if override:
-        return override.rstrip("/")
-    host = request.headers.get("host", "").split(":")[0].strip().lower()
+        try:
+            return validate_public_url(override, "OSTIUM_PUBLIC_GATEWAY_URL").rstrip("/")
+        except ValueError:
+            pass
+    host = _safe_request_host(request).split(":")[0]
     if host in ("", "localhost", "127.0.0.1", "::1", "testserver"):
         domain = ""
         if store is not None:
@@ -302,7 +385,7 @@ def _public_gateway_base(request: Request, store: Any = None) -> str:
             except Exception:
                 domain = ""
         domain = domain.replace("https://", "").replace("http://", "").strip("/")
-        if domain:
+        if domain and re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?", domain):
             return f"https://{domain}" if domain.startswith("api.") else f"https://api.{domain}"
         return "http://127.0.0.1:3000"
     root = host
@@ -364,18 +447,10 @@ def _landing_model_view(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _validate_image_url(raw: Any, label: str = "logo_url") -> str:
-    val = str(raw or "").strip()
-    if not val:
-        return ""
-    if len(val) > 500_000:
-        raise WebError(400, f"{label} is too large")
-    if val.startswith("data:image/"):
-        if not re.match(r"^data:image/(png|jpeg|jpg|gif|webp|svg\+xml);base64,", val):
-            raise WebError(400, f"{label} data URL must be a base64 png/jpeg/gif/webp/svg image")
-    elif not (val.startswith("https://") or val.startswith("http://") or val.startswith("/")):
-        raise WebError(400, f"{label} must be https://, http://, /path, or a data:image URL")
-    return val
-
+    try:
+        return validate_data_or_image_url(str(raw or ""), label)
+    except ValueError as exc:
+        raise WebError(400, str(exc)) from exc
 
 def _parse_model_branding(body: dict[str, Any]) -> tuple[str | None, str | None]:
     logo_url = _validate_image_url(body.get("logo_url"), "logo_url") if "logo_url" in body else None
@@ -434,9 +509,12 @@ def _parse_model_access_payload(body: dict[str, Any]) -> tuple[str, list[int]]:
 def _public_web_base(request: Request, configured: str = "") -> str:
     base = (configured or "").strip().rstrip("/")
     if base:
-        return base
-    return str(request.base_url).rstrip("/")
-
+        try:
+            return validate_public_url(base, "public_web_url").rstrip("/")
+        except ValueError:
+            pass
+    host = _safe_request_host(request) or "127.0.0.1"
+    return f"{request.url.scheme}://{host}".rstrip("/")
 
 def create_app(config: Config | None = None) -> FastAPI:
     """Builds the FastAPI app: migrates DB, seeds admin, mounts templates/static, middleware, routes."""
@@ -454,7 +532,14 @@ def create_app(config: Config | None = None) -> FastAPI:
         seeded = store.seed_admin_if_needed(cfg.admin_email, cfg.admin_password)
         log.info("ensured initial admin user email=%s id=%s", seeded["email"], seeded["id"])
 
-    app = FastAPI(title="Ostium Web", version=APP_VERSION, docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title="Ostium Web",
+        version=APP_VERSION,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_WEB_BODY_BYTES)
     app.state.config = cfg
     app.state.store = store
     app.state.rate_limiter = AuthRateLimiter(cfg.auth_rate_limit_per_min)
@@ -572,14 +657,16 @@ def create_app(config: Config | None = None) -> FastAPI:
         headers.setdefault("X-Content-Type-Options", "nosniff")
         headers.setdefault("X-Frame-Options", "DENY")
         headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=(), usb=()")
         headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "img-src 'self' data: https:; connect-src 'self'; object-src 'none'; frame-src 'none'; "
+            "worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         )
-        if cfg.secure_cookies:
+        if cfg.secure_cookies or request.url.scheme == "https":
             headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-        if request.url.path in ("/", "/app", "/admin") or request.url.path.startswith("/api/") or request.url.path.startswith("/admin/api/"):
+        if not request.url.path.startswith("/static/"):
             headers.setdefault("Cache-Control", "no-store")
         return response
 
@@ -786,12 +873,6 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise WebError(403, "new signups are currently closed")
         user = store.create_user(email, password, "user", False)
         try:
-            trial_nano = int(store.get_setting("trial_credit_nano") or "0")
-        except ValueError:
-            trial_nano = 0
-        if trial_nano > 0:
-            store.apply_signup_trial_credit(user["id"], trial_nano)
-        try:
             verify_tok = store.create_email_token(user["id"], "verify", 86_400)
             log.info(
                 "created email verification token (dev log) email=%s user_id=%s; "
@@ -807,7 +888,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         response = JSONResponse(
             status_code=201, content={"user": user, "csrf_token": csrf_tok}
         )
-        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies)
+        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies or request.url.scheme == "https")
         return response
 
     @app.post("/auth/login")
@@ -821,7 +902,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             user["id"], 7 * 24 * 3600, client_ip(request), request.headers.get("user-agent")
         )
         response = JSONResponse(content={"user": user, "csrf_token": csrf_tok})
-        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies)
+        attach_session_cookies(response, sess_tok, csrf_tok, cfg.secure_cookies or request.url.scheme == "https")
         return response
 
     @app.post("/auth/logout")
@@ -845,14 +926,21 @@ def create_app(config: Config | None = None) -> FastAPI:
             except StoreError:
                 pass
         response = JSONResponse(content={"ok": True})
-        clear_session_cookies(response, cfg.secure_cookies)
+        clear_session_cookies(response, cfg.secure_cookies or request.url.scheme == "https")
         return response
 
     @app.get("/auth/verify")
     def verify_email(request: Request, token: str | None = None) -> Response:
         if not token:
             raise WebError(400, "missing token parameter")
-        store.consume_verify_email_token(token)
+        verified_user_id = store.consume_verify_email_token(token)
+        # Trial credit is granted only after mailbox verification (prevents signup-credit farming).
+        try:
+            trial_nano = int(store.get_setting("trial_credit_nano") or "0")
+        except ValueError:
+            trial_nano = 0
+        if trial_nano > 0:
+            store.apply_signup_trial_credit(verified_user_id, trial_nano)
         return RedirectResponse(url="/app", status_code=303)
 
     # ── User dashboard & self-service API ─────────────────────────────────
@@ -1218,7 +1306,6 @@ def create_app(config: Config | None = None) -> FastAPI:
             "notes_by_user": notes_by_user,
             "api_keys": api_keys,
             "settings": settings_view,
-            "raw_settings": raw_settings,
             "audit_logs": audit_logs,
             "crypto_settings": crypto_settings,
             "crypto_invoices": crypto_invoices,
@@ -1242,7 +1329,6 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "notes_by_user": notes_by_user,
                 "api_keys": api_keys,
                 "settings": settings_view,
-                "raw_settings": raw_settings,
                 "audit_logs": audit_logs,
                 "crypto_settings": crypto_settings,
                 "crypto_invoices": crypto_invoices,
@@ -1666,6 +1752,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         target_user_id: int, request: Request, payload: Any = Body(...)
     ) -> dict[str, Any]:
         staff = require_staff(request, store, True)
+        target_user = store.get_user_by_id(target_user_id)
+        if target_user is None:
+            raise WebError(404, "target user not found")
+        if target_user["role"] == "admin" and staff["user"]["role"] != "admin":
+            raise WebError(403, "only admins can adjust credits for an admin account")
         body = _mapping(payload)
         reason = _require_str(body, "reason")
         ip = client_ip(request)
@@ -1718,8 +1809,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         target = store.get_user_by_id(target_user_id)
         if target is None:
             raise WebError(404, "target user not found")
-        if target["role"] == "admin" and staff["user"]["role"] != "admin":
-            raise WebError(403, f"only admins can {action} an admin account")
+        if target["role"] in ("admin", "maintainer") and staff["user"]["role"] != "admin":
+            raise WebError(403, f"only admins can {action} a staff account")
 
     @app.post("/admin/api/users/{target_user_id}/status")
     def admin_change_user_status(
@@ -2009,15 +2100,10 @@ def create_app(config: Config | None = None) -> FastAPI:
                 raise WebError(400, "site_name must be 1-60 characters")
             pairs.append(("site_name", site_name))
         if "site_logo_url" in body and body["site_logo_url"] is not None:
-            logo = str(body["site_logo_url"]).strip()
-            if logo:
-                if len(logo) > 500_000:
-                    raise WebError(400, "site_logo_url is too large")
-                if logo.startswith("data:image/"):
-                    if not re.match(r"^data:image/(png|jpeg|jpg|gif|webp|svg\+xml);base64,", logo):
-                        raise WebError(400, "site_logo_url data URL must be a base64 png/jpeg/gif/webp/svg image")
-                elif not (logo.startswith("https://") or logo.startswith("http://") or logo.startswith("/")):
-                    raise WebError(400, "site_logo_url must be https://, http://, /path, or a data:image URL")
+            try:
+                logo = validate_data_or_image_url(body["site_logo_url"], "site_logo_url")
+            except ValueError as exc:
+                raise WebError(400, str(exc)) from exc
             pairs.append(("site_logo_url", logo))
         if "site_logo_text" in body and body["site_logo_text"] is not None:
             logo_text = str(body["site_logo_text"]).strip()
@@ -2079,9 +2165,10 @@ def create_app(config: Config | None = None) -> FastAPI:
             "contact_github_url",
         ):
             if url_key in body and body[url_key] is not None:
-                raw_url = str(body[url_key]).strip()
-                if raw_url and not (raw_url.startswith("https://") or raw_url.startswith("http://")):
-                    raise WebError(400, f"{url_key} must start with https:// or http://")
+                try:
+                    raw_url = validate_http_url(body[url_key], url_key)
+                except ValueError as exc:
+                    raise WebError(400, str(exc)) from exc
                 pairs.append((url_key, raw_url))
         if "site_domain" in body and body["site_domain"] is not None:
             raw_domain = str(body["site_domain"]).strip().lower()
@@ -2091,9 +2178,10 @@ def create_app(config: Config | None = None) -> FastAPI:
             pairs.append(("site_domain", raw_domain))
         for url_key, label in (("public_web_url", "public_web_url"), ("public_gateway_url", "public_gateway_url")):
             if url_key in body and body[url_key] is not None:
-                raw_url = str(body[url_key]).strip().rstrip("/")
-                if raw_url and not (raw_url.startswith("https://") or raw_url.startswith("http://")):
-                    raise WebError(400, f"{label} must start with https:// or http://")
+                try:
+                    raw_url = validate_public_url(body[url_key], label).rstrip("/")
+                except ValueError as exc:
+                    raise WebError(400, str(exc)) from exc
                 pairs.append((url_key, raw_url))
 
         if pairs:
@@ -2104,7 +2192,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             reprice = store.recompute_auto_markup_prices(admin["user"]["id"])
         return {
             "ok": True,
-            "settings": store.get_all_settings(),
+            "settings": _settings_display(store.get_all_settings()),
             "reprice": reprice,
         }
 
@@ -2185,7 +2273,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise WebError(404, "unsupported crypto webhook provider")
         sig = request.headers.get("x-nowpayments-sig") or request.headers.get("x-nowpayments-signature") or ""
         try:
-            return crypto_payments.handle_nowpayments_webhook(
+            return await run_in_threadpool(
+                crypto_payments.handle_nowpayments_webhook,
                 store,
                 raw_body,
                 sig,

@@ -240,7 +240,7 @@
               <td>
                 <div class="badge-stack">
                   {% if m.auto_markup_enabled %}
-                    <span class="badge badge-auto">AUTO +{{ (m.markup_bps if m.markup_bps is not none else raw_settings.default_markup_bps|int)|bps_pct }}% ({{ m.auto_price_basis }})</span>
+                    <span class="badge badge-auto">AUTO +{{ (m.markup_bps if m.markup_bps is not none else settings.default_markup_bps|int)|bps_pct }}% ({{ m.auto_price_basis }})</span>
                     {% if m.fixed_markup.input_nano is not none or m.fixed_markup.output_nano is not none or m.fixed_markup.cached_input_nano is not none %}
                       <span class="badge-fixed">fixed in/out/cached ${{ (m.fixed_markup.input_nano|rate) if m.fixed_markup.input_nano is not none else settings.default_fixed_input_per_million }} / ${{ (m.fixed_markup.output_nano|rate) if m.fixed_markup.output_nano is not none else settings.default_fixed_output_per_million }} / ${{ (m.fixed_markup.cached_input_nano|rate) if m.fixed_markup.cached_input_nano is not none else settings.default_fixed_cached_input_per_million }}</span>
                     {% elif settings.default_fixed_input_nano|int or settings.default_fixed_output_nano|int or settings.default_fixed_cached_input_nano|int %}

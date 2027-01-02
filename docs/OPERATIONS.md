@@ -30,7 +30,7 @@ source .venv/bin/activate
 export OSTIUM_DATABASE_URL="sqlite://data/ostium.db"
 export OSTIUM_ENCRYPTION_KEY="$(cat data/.enc_key)"
 export OSTIUM_ADMIN_EMAIL="admin@ostium.local"
-export OSTIUM_ADMIN_PASSWORD="ChangeMeStrongPassword123!"
+export OSTIUM_ADMIN_PASSWORD="replace-with-your-admin-password"
 PYTHONPATH=webapp python3 -m ostium_web
 ```
 

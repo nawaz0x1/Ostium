@@ -155,7 +155,7 @@
     <div class="api-host-banner">
       <span>API host</span>
       <code>{{ gateway_base }}</code>
-      <button class="btn btn-sm" type="button" onclick="copyText('{{ gateway_base }}').then(function(ok){ if(ok) alert('API host copied.'); })">Copy Host</button>
+      <button class="btn btn-sm" type="button" data-copy-text="{{ gateway_base }}" data-copy-alert="API host copied.">Copy Host</button>
     </div>
     <div class="harness-tabs" role="tablist" aria-label="Choose harness setup">
       <button class="harness-btn active" type="button" data-key-harness="curl" onclick="selectKeyHarness('curl')">curl</button>

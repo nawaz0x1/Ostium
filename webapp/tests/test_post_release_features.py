@@ -507,10 +507,13 @@ class PostReleaseFeaturesTest(unittest.TestCase):
 
     def test_shadow_billing_notice_and_live_billing_toggle(self) -> None:
         user, _, _ = self.signup("shadow@test.local", "ShadowPass123!")
+        # Live billing is now the secure default; admins may explicitly opt into shadow mode.
+        self.assertEqual(self.client.get("/admin/api/settings").json()["shadow_billing_enabled"], "false")
+        self.admin_post("/admin/api/settings", {"shadow_billing_enabled": True})
         dash = user.get("/app").text
         self.assertIn("Shadow billing is ON", dash)
         self.assertIn("not deducted yet", dash)
-        # Admin switches to live billing -> notice disappears from re-rendered dashboard.
+        # Admin switches back to live billing -> notice disappears from re-rendered dashboard.
         self.admin_post("/admin/api/settings", {"shadow_billing_enabled": False})
         dash_live = user.get("/app").text
         self.assertNotIn("Shadow billing is ON", dash_live)
@@ -852,8 +855,12 @@ class PostReleaseFeaturesTest(unittest.TestCase):
             "order_id": ref,
             "payment_status": "finished",
             "payment_id": 98765,
-            "payin_hash": "0x" + "b" * 64,
+            "price_amount": 2.5,
+            "price_currency": "usd",
+            "pay_amount": 2.5,
             "actually_paid": 2.5,
+            "pay_currency": "usdt",
+            "payin_hash": "0x" + "b" * 64,
             "confirmations": 3,
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()

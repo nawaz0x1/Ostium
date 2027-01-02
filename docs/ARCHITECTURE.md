@@ -41,7 +41,7 @@ Ostium is **two independent deployable processes sharing one SQLite WAL database
 | **Integer nano-USD everywhere** | `1 USD = 1_000_000_000 nano-USD`; zero floating-point drift in charges, balances, margins and markups. Python uses arbitrary-precision `int`; Rust uses `i64` in SQLite and `i128` intermediates. |
 | **No prompt/content logging by default** | Only token counts, rate snapshots, latency, status, and keyed affinity hashes are persisted. Public responses never expose upstream provider slugs, base URLs, costs, or margins. |
 | **Sticky cache-affinity routing** | Provider prompt caches are prefix-based per provider/account. Conversation-scoped bindings keep multi-turn sessions on one target via weighted rendezvous hashing, saving up to 50× input cost when upstream caches hit. |
-| **Shadow billing default** | M1 records computed charges/costs/margins in `usage_events` (`shadow_billed=1`) without deducting wallets until an admin flips `shadow_billing_enabled=false`. Live mode performs balance pre-check/hold planning and enforces the wallet/ledger invariant. |
+| **Billing default** | Fresh DBs default to live billing (`shadow_billing_enabled=false`). Shadow mode is an explicit admin opt-in recording `usage_events` (`shadow_billed=1`) without wallet debits. Live mode reserves an atomic hold pre-request, enforces spend caps, settles in a `BEGIN IMMEDIATE` transaction, and preserves the wallet/ledger invariant. |
 
 ---
 
@@ -146,7 +146,7 @@ Shared model between Rust (`crates/core/src/pricing.rs`, `crates/store/src/lib.r
 
 ## 5. Python Control Plane Architecture
 
-- **App factory** (`routes.create_app`): opens/migrates shared SQLite (`db.Database`), constructs `Store`, seeds initial admin if env vars set, mounts templates/static, registers security middleware (CSP, `X-Frame-Options`, `nosniff`, referrer policy, HSTS when secure cookies, `Cache-Control: no-store`, 2 MB JSON body cap) and exception handlers mapping `WebError`/`StoreError` to `{"error": "..."}`.
+- **App factory** (`routes.create_app`): opens/migrates shared SQLite (`db.Database`), constructs `Store`, seeds initial admin if env vars set, mounts templates/static, registers security middleware (CSP, `X-Frame-Options`, `nosniff`, referrer policy, Permissions-Policy, HSTS on HTTPS/secure cookies, `Cache-Control: no-store` for non-static responses, ASGI 2 MB body cap including chunked) and exception handlers mapping `WebError`/`StoreError` to `{"error": "..."}`.
 - **Auth** (`auth.py`): `ostium_session` cookie is `HttpOnly; SameSite=Lax; Secure` when configured; DB stores only SHA-256 token hash. `ostium_csrf` cookie is JS-readable; every session-authenticated mutation requires `X-CSRF-Token` matching `sessions.csrf_token_hash` (including logout). RBAC helpers: `require_user`, `require_staff` (`maintainer`/`admin`), `require_admin`. Last-active-admin guard is enforced inside store transactions on demotion/status change.
 - **RBAC boundaries**:
   - `maintainer`: providers, price sync/tests, provider models, public models/pricing/targets, user credits, notes, non-admin user status/email, API keys. Cannot change roles, admin accounts, global settings, or import config.
@@ -180,4 +180,4 @@ Shared model between Rust (`crates/core/src/pricing.rs`, `crates/store/src/lib.r
 
 - Data plane implements OpenAI `/v1/chat/completions` plus Anthropic `/v1/messages` and `/v1/messages/count_tokens` (JSON + SSE text/tool translation) plus priced `/v1/models`. Billed Playground, full live hold settlement sweep, TOTP 2FA, SMTP delivery/password reset, blog/content CMS, vouchers/stablecoin, bulk email, full user backup restore remain M2–M5 (`docs/PLAN.md`).
 - Limits/cooldowns/affinity hot maps are per gateway process (in-memory); SQLite is single-host. Horizontal scaling path: Postgres + Redis/Valkey + multiple gateways (M5).
-- `shadow_billing_enabled` defaults to true so new DBs can test without balance deductions; flip to false for production billing.
+- `shadow_billing_enabled` defaults to false (live billing) on fresh DBs; admins may explicitly opt into shadow mode for reconciliation testing. Live billing uses atomic `holds` (`available → reserved`), spend-cap checks on existing active holds, `BEGIN IMMEDIATE` settlement transactions, capped charges (no negative wallets), and a periodic expired-hold sweep.

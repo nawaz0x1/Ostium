@@ -157,6 +157,13 @@ class GatewayLimitsTest(unittest.TestCase):
             json={"email": "admin@test.local", "password": "AdminPass123!"},
         )
         self.csrf = r.json()["csrf_token"]
+        # Gateway tests exercise routing/limits without funding wallets; opt into shadow billing.
+        shadow_on = self.client.post(
+            "/admin/api/settings",
+            json={"shadow_billing_enabled": True},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(shadow_on.status_code, 200, shadow_on.text)
 
         # Set up provider -> synced model -> public model -> target.
         prov = self.client.post(

@@ -20,7 +20,7 @@
 #   OSTIUM_GATEWAY_BIND    default: 127.0.0.1:3000
 #   OSTIUM_WEB_BIND        default: 127.0.0.1:3001
 #   OSTIUM_ADMIN_EMAIL     default: admin@ostium.local (first-boot admin seed)
-#   OSTIUM_ADMIN_PASSWORD  default: ChangeMeStrongPassword123! (change in production!)
+#   OSTIUM_ADMIN_PASSWORD  REQUIRED (no default; supply a strong value via .env)
 #   OSTIUM_GATEWAY_BIN     default: ./target/release/ostium-gateway (or ./ostium-gateway in archive)
 #   OSTIUM_WEB_PYTHON      default: ./.venv/bin/python if present, else python3
 #
@@ -71,7 +71,7 @@ export OSTIUM_DATABASE_URL="${OSTIUM_DATABASE_URL:-sqlite://$DATA_DIR/ostium.db}
 export OSTIUM_GATEWAY_BIND="${OSTIUM_GATEWAY_BIND:-127.0.0.1:3000}"
 export OSTIUM_WEB_BIND="${OSTIUM_WEB_BIND:-127.0.0.1:3001}"
 export OSTIUM_ADMIN_EMAIL="${OSTIUM_ADMIN_EMAIL:-admin@ostium.local}"
-export OSTIUM_ADMIN_PASSWORD="${OSTIUM_ADMIN_PASSWORD:-ChangeMeStrongPassword123!}"
+export OSTIUM_ADMIN_PASSWORD="${OSTIUM_ADMIN_PASSWORD:-}"
 export RUST_LOG="${RUST_LOG:-info}"
 
 WEB_PORT="${OSTIUM_WEB_BIND##*:}"
@@ -156,6 +156,13 @@ wait_health() {
 
 start_services() {
   local gw_bin py web_py_path
+  if [[ -z "${OSTIUM_ADMIN_PASSWORD:-}" ]]; then
+    echo "ERROR: OSTIUM_ADMIN_PASSWORD must be set (e.g. in .env); refusing to start with a default admin password." >&2
+    exit 1
+  fi
+  if [[ "${OSTIUM_ADMIN_PASSWORD}" == "ChangeMeStrongPassword123!" ]]; then
+    echo "WARNING: OSTIUM_ADMIN_PASSWORD is the publicly documented default; change it before exposing this instance." >&2
+  fi
   gw_bin="$(find_gateway_binary)"
   py="$(find_web_python)"
   check_web_deps "$py"
@@ -187,7 +194,7 @@ start_services() {
   echo "  Web control plane / dashboard    : http://${OSTIUM_WEB_BIND}"
   echo "  Docs & setup guide               : http://${OSTIUM_WEB_BIND}/docs"
   echo "  Admin console                    : http://${OSTIUM_WEB_BIND}/admin"
-  echo "  Admin login                      : ${OSTIUM_ADMIN_EMAIL} / ${OSTIUM_ADMIN_PASSWORD}"
+  echo "  Admin login                      : ${OSTIUM_ADMIN_EMAIL} (password from OSTIUM_ADMIN_PASSWORD)"
   echo "  Database                         : ${OSTIUM_DATABASE_URL}"
   echo "  Logs                             : $GW_LOG · $WEB_LOG"
   echo

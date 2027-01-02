@@ -78,7 +78,15 @@ class EncryptionKey:
         raw = os.environ.get("OSTIUM_ENCRYPTION_KEY")
         if raw is not None and raw.strip():
             return cls.from_secret_str(raw)
-        return cls.from_secret_str(DEV_DEFAULT_KEY)
+        allow_dev = os.environ.get("OSTIUM_ALLOW_INSECURE_DEV_KEY", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        if allow_dev:
+            return cls.from_secret_str(DEV_DEFAULT_KEY)
+        raise CryptoError(
+            "OSTIUM_ENCRYPTION_KEY is required (generate a 32-byte key with `openssl rand -hex 32`). "
+            "For local development only, set OSTIUM_ALLOW_INSECURE_DEV_KEY=1 to use the insecure fallback."
+        )
 
     def encrypt(self, plaintext: str) -> bytes:
         """Encrypts plaintext into ``[0x01, 12-byte nonce, ciphertext+tag]``."""

@@ -6,6 +6,7 @@
 pub mod routes;
 pub mod state;
 pub mod sync;
+pub mod url_policy;
 
 pub use routes::build_gateway_router;
 pub use state::GatewayState;
