@@ -154,19 +154,40 @@ wait_health() {
   return 1
 }
 
+db_has_active_admin() {
+  local py="$1" web_py_path="$2"
+  PYTHONPATH="$web_py_path" "$py" - <<'PY' >/dev/null 2>&1
+import os, sqlite3, sys
+from ostium_web.config import resolve_sqlite_path
+path = resolve_sqlite_path(os.environ.get("OSTIUM_DATABASE_URL", ""))
+if not path or path == ":memory:" or not os.path.exists(path):
+    sys.exit(1)
+try:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    row = conn.execute("SELECT 1 FROM users WHERE role = 'admin' AND status = 'active' LIMIT 1").fetchone()
+    conn.close()
+except Exception:
+    sys.exit(1)
+sys.exit(0 if row else 1)
+PY
+}
+
 start_services() {
   local gw_bin py web_py_path
-  if [[ -z "${OSTIUM_ADMIN_PASSWORD:-}" ]]; then
-    echo "ERROR: OSTIUM_ADMIN_PASSWORD must be set (e.g. in .env); refusing to start with a default admin password." >&2
-    exit 1
-  fi
-  if [[ "${OSTIUM_ADMIN_PASSWORD}" == "ChangeMeStrongPassword123!" ]]; then
-    echo "WARNING: OSTIUM_ADMIN_PASSWORD is the publicly documented default; change it before exposing this instance." >&2
-  fi
   gw_bin="$(find_gateway_binary)"
   py="$(find_web_python)"
   check_web_deps "$py"
   web_py_path="$ROOT/webapp${PYTHONPATH:+:$PYTHONPATH}"
+  if [[ -z "${OSTIUM_ADMIN_PASSWORD:-}" ]]; then
+    if db_has_active_admin "$py" "$web_py_path"; then
+      echo "Note: OSTIUM_ADMIN_PASSWORD not set; existing active admin found in database, skipping initial admin seed."
+    else
+      echo "ERROR: OSTIUM_ADMIN_PASSWORD must be set (e.g. in .env); refusing to seed a new admin with a default password." >&2
+      exit 1
+    fi
+  elif [[ "${OSTIUM_ADMIN_PASSWORD}" == "ChangeMeStrongPassword123!" ]]; then
+    echo "WARNING: OSTIUM_ADMIN_PASSWORD is the publicly documented default; change it before exposing this instance." >&2
+  fi
 
   if pid_alive "$GW_PID_FILE"; then
     echo "ostium-gateway already running (pid $(cat "$GW_PID_FILE"))"
