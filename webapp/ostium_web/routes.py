@@ -234,7 +234,7 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     out.setdefault("site_domain", "")
     out.setdefault("public_web_url", "")
     out.setdefault("public_gateway_url", "")
-    out.setdefault("site_name", "Ostium")
+    out.setdefault("site_name", "Quantflow")
     out.setdefault("site_browser_title", "")
     out.setdefault("landing_headline", "One API.")
     out.setdefault("landing_headline_highlight", "Every model.")
@@ -613,8 +613,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             "site_domain": raw.get("site_domain", ""),
             "public_web_url": raw.get("public_web_url", ""),
             "public_gateway_url": raw.get("public_gateway_url", ""),
-            "site_name": raw.get("site_name") or "Ostium",
-            "site_title": (raw.get("site_browser_title") or raw.get("site_name") or "Ostium").strip(),
+            "site_name": raw.get("site_name") or "Quantflow",
+            "site_title": (raw.get("site_browser_title") or raw.get("site_name") or "Quantflow").strip(),
             "landing_headline": (raw.get("landing_headline") or "One API.").strip(),
             "landing_headline_highlight": (
                 raw.get("landing_headline_highlight") or "Every model."
@@ -649,7 +649,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             request,
             "landing.html",
             {
-                "page_title": "Ostium — LLM API Gateway",
+                "page_title": "Quantflow — LLM API Gateway",
                 "current_user": current_user,
                 "models": model_view,
                 "default_model": model_view[0]["slug"] if model_view else "your-model-slug",
@@ -701,7 +701,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             request,
             "contact.html",
             {
-                "page_title": f"{contact['title']} — {raw.get('site_name') or 'Ostium'}",
+                "page_title": f"{contact['title']} — {raw.get('site_name') or 'Quantflow'}",
                 "current_user": current_user,
                 "contact": contact,
                 "gateway_base": _public_gateway_base(request, store),

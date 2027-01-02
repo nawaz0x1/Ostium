@@ -548,7 +548,7 @@ class E2ESystemTest(unittest.TestCase):
         self.assertIn("wallet.credit_edit", actions)
 
         # 10. Pages render (Jinja2) and require auth.
-        self.assertIn("Ostium", self.client.get("/").text)
+        self.assertIn("Quantflow", self.client.get("/").text)
         self.assertIn("API Keys", self.client.get("/app").text)
         admin_html = self.client.get("/admin").text
         self.assertIn("Admin Console", admin_html)

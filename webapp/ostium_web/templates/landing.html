@@ -1,6 +1,6 @@
 <!-- Landing: concise hero, short model preview and three one-line highlights. -->
 {% extends "base.html" %}
-{% block title %}{{ site_title or site_name or 'Ostium' }}{% endblock %}
+{% block title %}{{ site_title or site_name or 'Quantflow' }}{% endblock %}
 
 {% block content %}
 <section class="hero hero-compact">
@@ -21,7 +21,7 @@
   <div class="hero-terminal mac-terminal" aria-label="Quickstart curl example">
     <div class="terminal-bar mac-bar">
       <span class="traffic-lights" aria-hidden="true"><span class="tl red"></span><span class="tl yellow"></span><span class="tl green"></span></span>
-      <span class="terminal-title">curl — {{ site_title or site_name or 'Ostium' }}</span>
+      <span class="terminal-title">curl — {{ site_title or site_name or 'Quantflow' }}</span>
     </div>
     <pre><code><span class="shell-prompt">$</span> curl {{ gateway_base }}/v1/chat/completions \
   -H "Authorization: Bearer sk-ost-..." \

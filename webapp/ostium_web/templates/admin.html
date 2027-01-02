@@ -1,6 +1,6 @@
 <!-- Admin control room: tabbed panels (Overview/Providers/Upstream Models/Public Models/Users/API Keys/Settings/Import-Export/Audit) + shared form/secret modal dialogs. -->
 {% extends "layout_app.html" %}
-{% block title %}Admin Console — {{ site_title or site_name or 'Ostium' }}{% endblock %}
+{% block title %}Admin Console — {{ site_title or site_name or 'Quantflow' }}{% endblock %}
 
 {% block sidebar_nav %}
   <div class="sidebar-section">Admin overview</div>
@@ -552,12 +552,12 @@
         <div class="settings-grid">
           <div class="field">
             <label for="setSiteName">Site name <span class="help-tip" tabindex="0" data-tip="Brand name shown in the top navigation, footer and page titles. Defaults to Ostium. Max 60 characters.">?</span></label>
-            <input id="setSiteName" type="text" value="{{ settings.site_name or 'Ostium' }}" placeholder="Ostium" maxlength="60" {% if not is_admin %}disabled{% endif %}>
+            <input id="setSiteName" type="text" value="{{ settings.site_name or 'Quantflow' }}" placeholder="Quantflow" maxlength="60" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Shown in the top bar, footer and page titles.</div>
           </div>
           <div class="field">
             <label for="setBrowserTitle">Browser tab / site title</label>
-            <input id="setBrowserTitle" type="text" value="{{ settings.site_browser_title or '' }}" placeholder="Blank = use site name ({{ settings.site_name or 'Ostium' }})" maxlength="120" {% if not is_admin %}disabled{% endif %}>
+            <input id="setBrowserTitle" type="text" value="{{ settings.site_browser_title or '' }}" placeholder="Blank = use site name ({{ settings.site_name or 'Quantflow' }})" maxlength="120" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Shown in browser tabs. Leave blank to automatically use the site name; set it to override all page tab titles.</div>
           </div>
           <div class="field">
@@ -588,7 +588,7 @@
           <span class="brand-preview-label">Preview</span>
           <span class="brand-preview-chip">
             {% if settings.site_logo_url %}<img class="brand-logo" src="{{ settings.site_logo_url }}" alt="Logo preview">{% else %}<span class="brand-mark" aria-hidden="true">{{ settings.site_logo_text or 'O' }}</span>{% endif %}
-            <strong>{{ settings.site_name or 'Ostium' }}</strong>
+            <strong>{{ settings.site_name or 'Quantflow' }}</strong>
           </span>
           <span class="accent-swatch" style="background: {{ settings.accent_color or '#f5a623' }}"></span>
           <code>{{ settings.accent_color or '#f5a623' }}</code>

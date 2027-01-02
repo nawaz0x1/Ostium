@@ -127,6 +127,7 @@ service. Never overwrite `.env`, `data/`, `.venv`. Full commands: `docs/DEPLOYME
   accent color), domain/API host/public URLs, contact page info, rate limits, restricted model
   access, per-model icon/vendor/slug/delete, crypto payment gateway.
 - Wants docs kept up to date with every feature, deployment rule, and AWS/Cloudflare gotcha.
+- **Brand/site name is always `Quantflow`** (migration `0012` updates old default `Ostium`/empty to Quantflow; codebase/project is still named Ostium). Browser tab uses `site_browser_title` if set else `Quantflow`; `/v1/models` `owned_by` uses settings `site_name`.
 - UI should be **intuitive, modern, high-contrast**:
   - Dark default + working persisted **light/white mode** toggle; buttons stay dark; footer
     links dark/high contrast in light mode; fonts larger/readable.
