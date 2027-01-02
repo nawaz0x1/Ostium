@@ -11,7 +11,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{{ 'light dark' if configured_theme == 'system' else configured_theme }}">
   <title>{% block title %}{{ page_title or ((site_title or brand_name) ~ ' — LLM API Gateway') }}{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css?v=23">
+  <link rel="stylesheet" href="/static/app.css?v=24">
   <style>
     :root, html[data-theme="light"] {
       --accent: {{ accent }};
@@ -148,7 +148,7 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/app.js?v=24"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>
