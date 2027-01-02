@@ -1,6 +1,6 @@
 <!-- Admin control room: tabbed panels (Overview/Providers/Upstream Models/Public Models/Users/API Keys/Settings/Import-Export/Audit) + shared form/secret modal dialogs. -->
 {% extends "layout_app.html" %}
-{% block title %}Admin Console — {{ site_name or 'Ostium' }}{% endblock %}
+{% block title %}Admin Console — {{ site_title or site_name or 'Ostium' }}{% endblock %}
 
 {% block sidebar_nav %}
   <div class="sidebar-section">Admin overview</div>
@@ -556,6 +556,11 @@
             <div class="stat-sub">Shown in the top bar, footer and page titles.</div>
           </div>
           <div class="field">
+            <label for="setBrowserTitle">Browser tab / site title</label>
+            <input id="setBrowserTitle" type="text" value="{{ settings.site_browser_title or '' }}" placeholder="Blank = use site name ({{ settings.site_name or 'Ostium' }})" maxlength="120" {% if not is_admin %}disabled{% endif %}>
+            <div class="stat-sub">Shown in browser tabs. Leave blank to automatically use the site name; set it to override all page tab titles.</div>
+          </div>
+          <div class="field">
             <label for="setLogoText">Logo mark (1–4 chars)</label>
             <input id="setLogoText" type="text" value="{{ settings.site_logo_text or 'O' }}" placeholder="O" maxlength="4" {% if not is_admin %}disabled{% endif %}>
             <div class="stat-sub">Fallback mark in the square when no logo image is set.</div>
@@ -588,6 +593,31 @@
           <span class="accent-swatch" style="background: {{ settings.accent_color or '#f5a623' }}"></span>
           <code>{{ settings.accent_color or '#f5a623' }}</code>
           <span class="badge badge-manual">{{ settings.site_default_theme or 'dark' }} default</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Landing Page Hero (Homepage)</h2><p class="card-sub">Edit the two big headline lines and the short description shown on the public homepage.</p></div>
+        </div>
+        <div class="settings-grid">
+          <div class="field">
+            <label for="setLandingHeadline">Hero headline line 1</label>
+            <input id="setLandingHeadline" type="text" value="{{ settings.landing_headline or 'One API.' }}" maxlength="120" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field">
+            <label for="setLandingHighlight">Hero headline line 2 (highlighted)</label>
+            <input id="setLandingHighlight" type="text" value="{{ settings.landing_headline_highlight or 'Every model.' }}" maxlength="120" {% if not is_admin %}disabled{% endif %}>
+          </div>
+          <div class="field wide">
+            <label for="setLandingLead">Hero lead / description</label>
+            <textarea id="setLandingLead" rows="3" maxlength="600" {% if not is_admin %}disabled{% endif %}>{{ settings.landing_lead or "Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing." }}</textarea>
+            <div class="stat-sub">Shown under the headline on the homepage.</div>
+          </div>
+        </div>
+        <div class="brand-preview">
+          <span class="brand-preview-label">Homepage preview</span>
+          <span><strong style="font-size:1.1rem">{{ settings.landing_headline or 'One API.' }}</strong><br><span class="badge badge-role" style="font-size:0.9rem">{{ settings.landing_headline_highlight or 'Every model.' }}</span></span>
         </div>
       </div>
 
@@ -1628,10 +1658,14 @@ async function saveAllSettings() {
     public_web_url: (document.getElementById('setPublicWebUrl').value || '').trim(),
     public_gateway_url: (document.getElementById('setPublicGatewayUrl').value || '').trim(),
     site_name: (document.getElementById('setSiteName').value || '').trim(),
+    site_browser_title: (document.getElementById('setBrowserTitle').value || '').trim(),
     site_logo_url: (document.getElementById('setLogoUrl').value || '').trim(),
     site_logo_text: (document.getElementById('setLogoText').value || '').trim(),
     site_default_theme: document.getElementById('setDefaultTheme').value,
     accent_color: (document.getElementById('setAccentColor').value || '').trim(),
+    landing_headline: (document.getElementById('setLandingHeadline').value || '').trim(),
+    landing_headline_highlight: (document.getElementById('setLandingHighlight').value || '').trim(),
+    landing_lead: (document.getElementById('setLandingLead').value || '').trim(),
     contact_enabled: document.getElementById('setContactEnabled').checked,
     contact_title: (document.getElementById('setContactTitle').value || '').trim(),
     contact_description: (document.getElementById('setContactDescription').value || '').trim(),

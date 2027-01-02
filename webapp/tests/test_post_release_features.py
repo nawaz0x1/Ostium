@@ -421,6 +421,47 @@ class PostReleaseFeaturesTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 400)
 
+    def test_admin_can_edit_browser_title_and_homepage_hero(self) -> None:
+        anon = TestClient(self.app)
+        landing = anon.get("/").text
+        self.assertNotIn("OpenAI + Anthropic compatible", landing)
+        self.assertIn("One API.", landing)
+        self.assertIn("Every model.", landing)
+
+        # Changing site_name updates browser tab title automatically when no override is set.
+        self.admin_post("/admin/api/settings", {"site_name": "Nebula AI"})
+        self.assertIn("<title>Nebula AI</title>", anon.get("/").text)
+        self.assertIn("<title>Sign In — Nebula AI</title>", anon.get("/login").text)
+
+        # Explicit browser title override + custom homepage copy.
+        self.admin_post(
+            "/admin/api/settings",
+            {
+                "site_browser_title": "Nebula Console",
+                "landing_headline": "Build Faster.",
+                "landing_headline_highlight": "Ship Smarter.",
+                "landing_lead": "Short custom homepage description.",
+            },
+        )
+        landing = anon.get("/").text
+        self.assertIn("<title>Nebula Console</title>", landing)
+        self.assertIn("Build Faster.", landing)
+        self.assertIn("Ship Smarter.", landing)
+        self.assertIn("Short custom homepage description.", landing)
+        self.assertNotIn("Call published LLM models with one key.", landing)
+        self.assertIn("<title>Dashboard — Nebula Console</title>", self.client.get("/app").text)
+        admin_html = self.client.get("/admin").text
+        self.assertIn("Landing Page Hero (Homepage)", admin_html)
+        self.assertIn("setBrowserTitle", admin_html)
+        self.assertIn('value="Build Faster."', admin_html)
+        # Invalid empty required headline rejected.
+        r = self.client.post(
+            "/admin/api/settings",
+            json={"landing_headline": "   "},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(r.status_code, 400)
+
     def test_branding_name_logo_theme_and_accent_configured_from_admin(self) -> None:
         self.admin_post(
             "/admin/api/settings",

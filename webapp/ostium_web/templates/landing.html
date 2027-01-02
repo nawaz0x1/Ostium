@@ -1,13 +1,12 @@
 <!-- Landing: concise hero, short model preview and three one-line highlights. -->
 {% extends "base.html" %}
-{% block title %}Ostium — OpenAI &amp; Anthropic Compatible LLM Gateway{% endblock %}
+{% block title %}{{ site_title or site_name or 'Ostium' }}{% endblock %}
 
 {% block content %}
 <section class="hero hero-compact">
   <div class="hero-copy">
-    <span class="eyebrow">OpenAI + Anthropic compatible</span>
-    <h1>One API.<br><span class="hl">Every model.</span></h1>
-    <p class="lead">Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing.</p>
+    <h1>{{ landing_headline or 'One API.' }}<br><span class="hl">{{ landing_headline_highlight or 'Every model.' }}</span></h1>
+    <p class="lead">{{ landing_lead or 'Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing.' }}</p>
     <div class="hero-cta">
       <a class="btn" href="/models">Browse Models</a>
       {% if current_user %}
@@ -22,7 +21,7 @@
   <div class="hero-terminal mac-terminal" aria-label="Quickstart curl example">
     <div class="terminal-bar mac-bar">
       <span class="traffic-lights" aria-hidden="true"><span class="tl red"></span><span class="tl yellow"></span><span class="tl green"></span></span>
-      <span class="terminal-title">curl — {{ site_name or 'Ostium' }}</span>
+      <span class="terminal-title">curl — {{ site_title or site_name or 'Ostium' }}</span>
     </div>
     <pre><code><span class="shell-prompt">$</span> curl {{ gateway_base }}/v1/chat/completions \
   -H "Authorization: Bearer sk-ost-..." \

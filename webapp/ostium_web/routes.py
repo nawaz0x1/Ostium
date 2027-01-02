@@ -235,6 +235,13 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     out.setdefault("public_web_url", "")
     out.setdefault("public_gateway_url", "")
     out.setdefault("site_name", "Ostium")
+    out.setdefault("site_browser_title", "")
+    out.setdefault("landing_headline", "One API.")
+    out.setdefault("landing_headline_highlight", "Every model.")
+    out.setdefault(
+        "landing_lead",
+        "Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing.",
+    )
     out.setdefault("site_logo_url", "")
     out.setdefault("site_logo_text", "O")
     out.setdefault("site_default_theme", "dark")
@@ -607,6 +614,15 @@ def create_app(config: Config | None = None) -> FastAPI:
             "public_web_url": raw.get("public_web_url", ""),
             "public_gateway_url": raw.get("public_gateway_url", ""),
             "site_name": raw.get("site_name") or "Ostium",
+            "site_title": (raw.get("site_browser_title") or raw.get("site_name") or "Ostium").strip(),
+            "landing_headline": (raw.get("landing_headline") or "One API.").strip(),
+            "landing_headline_highlight": (
+                raw.get("landing_headline_highlight") or "Every model."
+            ).strip(),
+            "landing_lead": (
+                raw.get("landing_lead")
+                or "Call published LLM models with one key. Live pricing, streaming, exact usage billing and automatic prompt-cache routing."
+            ).strip(),
             "site_logo_url": raw.get("site_logo_url") or "",
             "site_logo_text": raw.get("site_logo_text") or "O",
             "site_default_theme": raw.get("site_default_theme")
@@ -2020,6 +2036,23 @@ def create_app(config: Config | None = None) -> FastAPI:
             if len(accent) == 4:
                 accent = "#" + "".join(ch * 2 for ch in accent[1:])
             pairs.append(("accent_color", accent))
+        if "site_browser_title" in body and body["site_browser_title"] is not None:
+            browser_title = str(body["site_browser_title"]).strip()
+            if len(browser_title) > 120:
+                raise WebError(400, "site_browser_title must be 120 characters or fewer")
+            pairs.append(("site_browser_title", browser_title))
+        for landing_key, label, max_len, required in (
+            ("landing_headline", "landing_headline", 120, True),
+            ("landing_headline_highlight", "landing_headline_highlight", 120, True),
+            ("landing_lead", "landing_lead", 600, True),
+        ):
+            if landing_key in body and body[landing_key] is not None:
+                val = str(body[landing_key]).strip()
+                if len(val) > max_len:
+                    raise WebError(400, f"{label} is too long (max {max_len} chars)")
+                if required and not val:
+                    raise WebError(400, f"{label} cannot be empty")
+                pairs.append((landing_key, val))
         if "contact_enabled" in body and body["contact_enabled"] is not None:
             pairs.append(("contact_enabled", "true" if _opt_bool(body, "contact_enabled", True) else "false"))
         for text_key, label, max_len in (

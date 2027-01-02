@@ -10,8 +10,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{{ configured_theme }}">
-  <title>{% block title %}{{ page_title or (brand_name ~ ' — LLM API Gateway') }}{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css?v=18">
+  <title>{% block title %}{{ page_title or ((site_title or brand_name) ~ ' — LLM API Gateway') }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css?v=19">
   <style>
     :root, html[data-theme="light"] {
       --accent: {{ accent }};
@@ -119,7 +119,7 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

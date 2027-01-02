@@ -1,6 +1,6 @@
 <!-- Contact page: admin-configurable support channels, intro text and response-time note. -->
 {% extends "base.html" %}
-{% block title %}{{ contact.title }} — {{ site_name or 'Ostium' }}{% endblock %}
+{% block title %}{{ contact.title }} — {{ site_title or site_name or 'Ostium' }}{% endblock %}
 
 {% block content %}
 <div class="page-head">
