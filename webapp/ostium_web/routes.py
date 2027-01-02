@@ -244,7 +244,7 @@ def _settings_display(raw: dict[str, str]) -> dict[str, Any]:
     )
     out.setdefault("site_logo_url", "")
     out.setdefault("site_logo_text", "O")
-    out.setdefault("site_default_theme", "dark")
+    out.setdefault("site_default_theme", "system")
     out.setdefault("accent_color", "#f5a623")
     out.setdefault("contact_enabled", "true")
     out.setdefault("contact_title", "Contact Us")
@@ -626,8 +626,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             "site_logo_url": raw.get("site_logo_url") or "",
             "site_logo_text": raw.get("site_logo_text") or "O",
             "site_default_theme": raw.get("site_default_theme")
-            if raw.get("site_default_theme") in ("dark", "light")
-            else "dark",
+            if raw.get("site_default_theme") in ("system", "dark", "light")
+            else "system",
             "accent_color": raw.get("accent_color") or "#f5a623",
             "shadow_billing_enabled": (raw.get("shadow_billing_enabled") or "true")
             .strip()
@@ -2026,8 +2026,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             pairs.append(("site_logo_text", logo_text))
         if "site_default_theme" in body and body["site_default_theme"] is not None:
             default_theme = str(body["site_default_theme"]).strip().lower()
-            if default_theme not in ("dark", "light"):
-                raise WebError(400, "site_default_theme must be 'dark' or 'light'")
+            if default_theme not in ("system", "dark", "light"):
+                raise WebError(400, "site_default_theme must be 'system', 'dark' or 'light'")
             pairs.append(("site_default_theme", default_theme))
         if "accent_color" in body and body["accent_color"] is not None:
             accent = str(body["accent_color"]).strip().lower()
