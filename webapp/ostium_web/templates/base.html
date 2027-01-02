@@ -11,6 +11,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{{ 'light dark' if configured_theme == 'system' else configured_theme }}">
   <title>{% block title %}{{ page_title or ((site_title or brand_name) ~ ' — LLM API Gateway') }}{% endblock %}</title>
+  {% if logo_url %}
+  <link rel="icon" href="{{ logo_url }}">
+  <link rel="apple-touch-icon" href="{{ logo_url }}">
+  {% else %}
+  {% set favicon_svg %}<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="{{ accent }}"/><rect x="4" y="4" width="56" height="56" rx="9" fill="none" stroke="#0d0c09" stroke-width="4"/><text x="32" y="45" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="900" font-size="38" text-anchor="middle" fill="#1a1305">{{ logo_text }}</text></svg>{% endset %}
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{{ favicon_svg|urlencode }}">
+  {% endif %}
   <link rel="stylesheet" href="/static/app.css?v=28">
   <style>
     :root, html[data-theme="light"] {

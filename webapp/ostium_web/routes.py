@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import re
+from xml.sax.saxutils import escape as xml_escape
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -693,6 +694,37 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {"status": "ok", "service": "ostium-web", "version": APP_VERSION}
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        raw = store.get_all_settings()
+        configured_logo = (raw.get("site_logo_url") or "").strip()
+        if configured_logo:
+            try:
+                logo = validate_data_or_image_url(configured_logo, "site_logo_url")
+                if logo:
+                    return RedirectResponse(url=logo, status_code=307)
+            except ValueError:
+                pass
+        accent = (raw.get("accent_color") or "#f5a623").strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{3}([0-9a-f]{3})?", accent):
+            accent = "#f5a623"
+        if len(accent) == 4:
+            accent = "#" + "".join(ch * 2 for ch in accent[1:])
+        logo_text = (raw.get("site_logo_text") or (raw.get("site_name") or "Q")[:1] or "Q")[:4].upper()
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            f'<rect width="64" height="64" rx="12" fill="{accent}"/>'
+            '<rect x="4" y="4" width="56" height="56" rx="9" fill="none" stroke="#0d0c09" stroke-width="4"/>'
+            '<text x="32" y="45" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" '
+            'font-weight="900" font-size="38" text-anchor="middle" fill="#1a1305">'
+            f'{xml_escape(logo_text)}</text></svg>'
+        )
+        return Response(
+            content=svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     def _site_context() -> dict[str, Any]:
         raw = store.get_all_settings()
