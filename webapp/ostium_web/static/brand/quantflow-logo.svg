@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">QuantFlow Q emblem</title>
+  <desc id="desc">Bold geometric letter Q emblem: black ring with vivid orange arcs, diagonal engraving hatch, halftone dots and a lightning slash with striped tail.</desc>
+  <defs>
+    <style>
+      .qf-ink{fill:#0E0F10} .qf-orange{fill:#F4511E} .qf-cream{fill:#F2EEE3}
+      .qf-line{fill:none;stroke:#0E0F10;stroke-width:15;stroke-linecap:butt;stroke-linejoin:round}
+    </style>
+    <pattern id="dotInkCream" width="9.5" height="9.5" patternUnits="userSpaceOnUse" patternTransform="rotate(18)"><rect width="9.5" height="9.5" fill="#F2EEE3"/><circle cx="2.38" cy="2.38" r="1.8" fill="#0E0F10"/><circle cx="7.12" cy="7.12" r="1.8" fill="#0E0F10"/></pattern>
+    <pattern id="dotInkOrange" width="9.5" height="9.5" patternUnits="userSpaceOnUse" patternTransform="rotate(18)"><rect width="9.5" height="9.5" fill="#F4511E"/><circle cx="2.38" cy="2.38" r="1.8" fill="#0E0F10"/><circle cx="7.12" cy="7.12" r="1.8" fill="#0E0F10"/></pattern>
+    <pattern id="dotCreamOrange" width="9.5" height="9.5" patternUnits="userSpaceOnUse" patternTransform="rotate(18)"><rect width="9.5" height="9.5" fill="#F4511E"/><circle cx="2.38" cy="2.38" r="1.8" fill="#F2EEE3"/><circle cx="7.12" cy="7.12" r="1.8" fill="#F2EEE3"/></pattern>
+    <pattern id="hatchInkOrangeDown" width="12.5" height="12.5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12.5" height="12.5" fill="#F4511E"/><rect width="12.5" height="3.8" fill="#0E0F10"/></pattern>
+    <pattern id="hatchInkOrangeUp" width="12.5" height="12.5" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)"><rect width="12.5" height="12.5" fill="#F4511E"/><rect width="12.5" height="3.8" fill="#0E0F10"/></pattern>
+    <pattern id="hatchOrangeInkUp" width="12.5" height="12.5" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)"><rect width="12.5" height="12.5" fill="#0E0F10"/><rect width="12.5" height="3.8" fill="#F4511E"/></pattern>
+    <pattern id="hatchOrangeInkDown" width="12.5" height="12.5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12.5" height="12.5" fill="#0E0F10"/><rect width="12.5" height="3.8" fill="#F4511E"/></pattern>
+  </defs>
+  <g transform="translate(512 512) scale(1.07) translate(-512 -512)">
+  <circle class="qf-cream" cx="512" cy="512" r="347"/>
+  <path class="qf-ink" d="M690.7 809.4A347 347 0 1 1 792.7 716.0L780.2 706.9A331.5 331.5 0 1 0 682.7 796.2Z"/>
+  <circle class="qf-ink" cx="512" cy="512" r="270"/>
+  <circle class="qf-cream" cx="512" cy="512" r="192"/>
+  <path class="qf-cream" d="M736.4 667.4A273 273 0 0 1 576.7 777.2L556.5 694.7A188 188 0 0 0 666.6 619.0Z"/>
+  <path class="qf-orange" d="M224.7 384.1A314.5 314.5 0 0 1 404.4 216.5L436.8 305.3A220 220 0 0 0 311.0 422.5Z"/>
+  <path fill="url(#dotCreamOrange)" d="M224.7 384.1A314.5 314.5 0 0 1 260.8 322.7L336.3 379.6A220 220 0 0 0 311.0 422.5Z"/>
+  <path fill="url(#hatchInkOrangeDown)" d="M336.1 251.3A314.5 314.5 0 0 1 404.4 216.5L436.8 305.3A220 220 0 0 0 389.0 329.6Z"/>
+  <path fill="url(#hatchInkOrangeDown)" d="M419.7 258.3A270 270 0 0 1 586.4 252.5L572.6 300.5A220 220 0 0 0 436.8 305.3Z"/>
+  <path class="qf-cream" d="M323.3 348.0A250 250 0 0 1 338.3 332.2L359.2 353.7A220 220 0 0 0 346.0 367.7Z"/>
+  <path class="qf-orange" d="M649.9 229.3A314.5 314.5 0 0 1 815.8 430.6L724.5 455.1A220 220 0 0 0 608.4 314.3Z"/>
+  <path fill="url(#dotCreamOrange)" d="M649.9 229.3A314.5 314.5 0 0 1 705.6 264.2L647.4 338.6A220 220 0 0 0 608.4 314.3Z"/>
+  <path fill="url(#hatchInkOrangeUp)" d="M775.8 340.7A314.5 314.5 0 0 1 815.8 430.6L724.5 455.1A220 220 0 0 0 696.5 392.2Z"/>
+  <path fill="url(#hatchOrangeInkUp)" d="M772.8 442.1A270 270 0 0 1 733.2 666.9L669.3 622.1A192 192 0 0 0 697.5 462.3Z"/>
+  <path class="qf-cream" d="M694.8 341.5A250 250 0 0 1 711.7 361.5L687.7 379.6A220 220 0 0 0 672.9 362.0Z"/>
+  <path class="qf-orange" d="M394.2 803.6A314.5 314.5 0 0 1 224.7 639.9L311.0 601.5A220 220 0 0 0 429.6 716.0Z"/>
+  <path fill="url(#dotCreamOrange)" d="M394.2 803.6A314.5 314.5 0 0 1 327.1 766.4L382.7 690.0A220 220 0 0 0 429.6 716.0Z"/>
+  <path fill="url(#hatchInkOrangeUp)" d="M264.2 705.6A314.5 314.5 0 0 1 224.7 639.9L311.0 601.5A220 220 0 0 0 338.6 647.4Z"/>
+  <path fill="url(#hatchOrangeInkUp)" d="M265.3 621.8A270 270 0 0 1 253.8 433.1L328.4 455.9A192 192 0 0 0 336.6 590.1Z"/>
+  <path class="qf-cream" d="M354.7 706.3A250 250 0 0 1 335.2 688.8L356.4 667.6A220 220 0 0 0 373.5 683.0Z"/>
+  <path fill="url(#hatchOrangeInkDown)" d="M577.3 774.0A270 270 0 0 1 410.9 762.3L440.1 690.0A192 192 0 0 0 558.4 698.3Z"/>
+  <path fill="url(#dotInkCream)" d="M306.2 257.9A327 327 0 0 1 500.6 185.2L502.3 216.2C466 238 414 279 334.0 270.0Z"/>
+  <path class="qf-orange" d="M726.2 265.6A326.5 326.5 0 0 1 776.1 703.9L741.0 678.3A283 283 0 0 0 795.0 512.0C796 382 772 321 744.0 288.0Z"/>
+  <path fill="url(#dotInkOrange)" d="M827.4 596.5A326.5 326.5 0 0 1 776.1 703.9L741.0 678.3A283 283 0 0 0 785.4 585.2Z"/>
+  <path fill="url(#dotInkOrange)" d="M210.2 633.9A325.5 325.5 0 0 1 186.7 523.4L226.2 522.0A286 286 0 0 0 246.8 619.1Z"/>
+  <path fill="url(#dotInkOrange)" d="M574.1 831.5A325.5 325.5 0 0 1 411.4 821.6L423.3 785.0A287 287 0 0 0 566.8 793.7Z"/>
+  <g transform="translate(432 556) rotate(42)">
+    <path class="qf-cream" d="M10 -8L160 -130L372 -128L372 -2L105 -2Z"/>
+    <path class="qf-orange" d="M136 -72L166 -115H372V-72Z"/>
+    <path class="qf-orange" d="M42 -12L176 -54H372V-8H116Z"/>
+    <rect class="qf-cream" x="194" y="-107" width="72" height="13" rx="1.5"/>
+    <path class="qf-cream" d="M176 -38H202L272 -23H246Z"/>
+    <path fill="url(#dotCreamOrange)" d="M286 -48H318V-38H286Z"/>
+    <rect class="qf-ink" x="126" y="-72" width="82" height="18"/>
+    <rect class="qf-ink" x="244" y="-72" width="148" height="18"/>
+    <rect class="qf-ink" x="272" y="-36" width="220" height="15"/>
+    <rect class="qf-ink" x="14" y="-11" width="304" height="16"/>
+    <rect class="qf-ink" x="160" y="-142" width="160" height="15"/>
+    <rect class="qf-ink" x="346" y="-128" width="88" height="15"/>
+    <rect fill="url(#dotCreamOrange)" x="446" y="-128" width="36" height="15"/>
+    <rect fill="url(#dotInkOrange)" x="442" y="-98" width="68" height="15"/>
+    <rect class="qf-ink" x="482" y="-72" width="30" height="18"/>
+    <rect fill="url(#dotCreamOrange)" x="512" y="-72" width="60" height="18"/>
+    <rect class="qf-ink" x="348" y="-6" width="78" height="15"/>
+    <rect class="qf-ink" x="440" y="-6" width="34" height="15"/>
+  </g>
+  <path class="qf-line" d="M433 564H624Q642 564 653 576"/>
+  </g>
+</svg>

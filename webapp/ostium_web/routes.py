@@ -698,7 +698,7 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.get("/favicon.ico")
     def favicon() -> Response:
         raw = store.get_all_settings()
-        configured_logo = (raw.get("site_logo_url") or "").strip()
+        configured_logo = (raw.get("site_logo_url") or "").strip() or "/static/brand/quantflow-logo.svg"
         if configured_logo:
             try:
                 logo = validate_data_or_image_url(configured_logo, "site_logo_url")
