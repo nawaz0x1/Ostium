@@ -43,8 +43,8 @@
     </div>
     <div class="model-view-controls">
       <div class="segmented" role="group" aria-label="Model view">
-        <button type="button" class="seg-btn active" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
-        <button type="button" class="seg-btn" data-model-view="table" onclick="setModelView('table')">Table</button>
+        <button type="button" class="seg-btn active" aria-pressed="true" data-model-view="grid" onclick="setModelView('grid')">Grid</button>
+        <button type="button" class="seg-btn" aria-pressed="false" data-model-view="table" onclick="setModelView('table')">Table</button>
       </div>
       <a class="btn btn-sm btn-ghost" href="/models">View all models →</a>
     </div>
@@ -154,7 +154,9 @@ function setModelView(view) {
   if (grid) grid.hidden = mode === 'table';
   if (table) table.hidden = mode === 'grid';
   document.querySelectorAll('.seg-btn[data-model-view]').forEach(function (btn) {
-    btn.classList.toggle('active', btn.dataset.modelView === mode);
+    const on = btn.dataset.modelView === mode;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
   try { localStorage.setItem('ostium-model-view', mode); } catch (e) { /* ignore */ }
 }

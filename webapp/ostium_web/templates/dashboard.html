@@ -56,8 +56,8 @@
   </div>
   <div class="chart-toolbar">
     <div class="segmented" role="group" aria-label="Chart metric">
-      <button class="seg-btn active" type="button" data-metric="spend" onclick="setChartMetric('spend')">Spend</button>
-      <button class="seg-btn" type="button" data-metric="tokens" onclick="setChartMetric('tokens')">Tokens</button>
+      <button class="seg-btn active" type="button" aria-pressed="true" data-metric="spend" onclick="setChartMetric('spend')">Spend</button>
+      <button class="seg-btn" type="button" aria-pressed="false" data-metric="tokens" onclick="setChartMetric('tokens')">Tokens</button>
     </div>
     <select id="usageRange" class="range-select" aria-label="Usage date range" onchange="loadUsageChart()">
       <option value="today">Today</option>
@@ -401,7 +401,9 @@ const RANGE_LABELS = {
 function setChartMetric(metric) {
   usageChartMetric = metric === 'tokens' ? 'tokens' : 'spend';
   document.querySelectorAll('.seg-btn[data-metric]').forEach(function (btn) {
-    btn.classList.toggle('active', btn.dataset.metric === usageChartMetric);
+    const on = btn.dataset.metric === usageChartMetric;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
   if (usageChartData) renderUsageChart();
 }
