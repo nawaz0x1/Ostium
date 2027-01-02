@@ -2,16 +2,16 @@
 {% set brand_name = site_name or 'Quantflow' %}
 {% set logo_url = site_logo_url or '' %}
 {% set logo_text = site_logo_text or brand_name[:1]|upper %}
-{% set configured_theme = 'light' if site_default_theme == 'light' else 'dark' %}
+{% set configured_theme = site_default_theme if site_default_theme in ['system', 'dark', 'light'] else 'system' %}
 {% set accent = accent_color or '#f5a623' %}
 <!DOCTYPE html>
-<html lang="en" data-theme="{{ configured_theme }}">
+<html lang="en" data-theme="{{ 'dark' if configured_theme == 'system' else configured_theme }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="{{ configured_theme }}">
+  <meta name="color-scheme" content="{{ 'light dark' if configured_theme == 'system' else configured_theme }}">
   <title>{% block title %}{{ page_title or ((site_title or brand_name) ~ ' — LLM API Gateway') }}{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css?v=19">
+  <link rel="stylesheet" href="/static/app.css?v=23">
   <style>
     :root, html[data-theme="light"] {
       --accent: {{ accent }};
@@ -20,17 +20,46 @@
       --accent-soft: color-mix(in srgb, {{ accent }} 18%, transparent);
       --btn-ink: color-mix(in srgb, {{ accent }}, #fff 38%);
       --btn-border: color-mix(in srgb, {{ accent }}, #000 28%);
+      --accent-text: var(--accent);
+    }
+    html[data-theme="light"] {
+      --accent-text: color-mix(in srgb, {{ accent }}, #000 45%);
     }
   </style>
   <script>
-    /* Apply saved user preference, otherwise the admin-configured default theme. */
+    /* Theme resolution: saved per-browser choice → admin default → system preference.
+       Admin default "system" follows prefers-color-scheme and updates live if OS changes. */
     (function () {
-      try {
-        var saved = localStorage.getItem('ostium-theme');
-        var fallback = {{ configured_theme|tojson }};
-        document.documentElement.dataset.theme = (saved === 'light' || saved === 'dark') ? saved : fallback;
-      } catch (e) {
-        document.documentElement.dataset.theme = {{ configured_theme|tojson }};
+      var configured = {{ configured_theme|tojson }};
+      function savedChoice() {
+        try {
+          var s = localStorage.getItem('ostium-theme');
+          return (s === 'light' || s === 'dark') ? s : null;
+        } catch (e) { return null; }
+      }
+      function systemChoice() {
+        try {
+          return (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+        } catch (e) { return 'dark'; }
+      }
+      function resolve() {
+        var saved = savedChoice();
+        if (saved) return saved;
+        if (configured === 'light' || configured === 'dark') return configured;
+        return systemChoice();
+      }
+      window.__ostiumConfiguredTheme = configured;
+      window.__ostiumResolveTheme = resolve;
+      document.documentElement.dataset.theme = resolve();
+      if (configured === 'system' && window.matchMedia) {
+        try {
+          window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+            if (!savedChoice()) {
+              document.documentElement.dataset.theme = systemChoice();
+              window.dispatchEvent(new CustomEvent('ostium-theme-changed'));
+            }
+          });
+        } catch (e) { /* older browser */ }
       }
     })();
   </script>
@@ -119,7 +148,7 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=23"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

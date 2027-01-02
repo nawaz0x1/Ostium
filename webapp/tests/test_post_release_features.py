@@ -483,6 +483,11 @@ class PostReleaseFeaturesTest(unittest.TestCase):
         self.assertIn("data:image/png;base64,iVBORw0KGgo=", landing)
         self.assertIn('data-theme="light"', landing)
         self.assertIn("--accent: #00b3ff", landing)
+        # System default theme option is accepted and rendered as follows-OS behavior.
+        self.admin_post("/admin/api/settings", {"site_default_theme": "system"})
+        sys_page = self.client.get("/login").text
+        self.assertIn("var configured = \"system\"", sys_page)
+        self.assertIn("prefers-color-scheme", sys_page)
         # Default theme applies to other pages too; admin panel exposes branding controls.
         self.assertIn('data-theme="light"', self.client.get("/login").text)
         admin_html = self.client.get("/admin").text

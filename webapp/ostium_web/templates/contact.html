@@ -75,7 +75,7 @@
   </div>
 
   {% if not (contact.email or contact.support_url or contact.discord_url or contact.x_url or contact.github_url) %}
-    <div class="card"><div class="notice">No contact channels are configured yet. An administrator can add them in <strong>Admin → Settings → Contact Page</strong>.</div></div>
+    <div class="card"><div class="notice">Contact channels are being configured — please check back soon.</div></div>
   {% endif %}
 
   {% if contact.response_time %}

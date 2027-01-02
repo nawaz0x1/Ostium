@@ -101,7 +101,6 @@
           <tr>
             <th scope="col">Model</th>
             <th scope="col">Context</th>
-            <th scope="col">Max Output</th>
             <th scope="col">Input / 1M</th>
             <th scope="col">Output / 1M</th>
             <th scope="col">Cached / 1M</th>
@@ -126,7 +125,6 @@
                 </div>
               </td>
               <td class="num">{{ model.get('context_length')|short_tokens if model.get('context_length') is not none else '—' }}</td>
-              <td class="num">{{ model.get('max_output_tokens')|short_tokens if model.get('max_output_tokens') is not none else '—' }}</td>
               <td class="num">${{ pm.get('prompt', '0') }}</td>
               <td class="num">${{ pm.get('completion', '0') }}</td>
               <td class="num">${{ pm.get('input_cache_read', '0') }}</td>
@@ -138,7 +136,7 @@
               </td>
             </tr>
           {% else %}
-            <tr><td colspan="7" class="empty">No public models are published yet.</td></tr>
+            <tr><td colspan="6" class="empty">No public models are published yet.</td></tr>
           {% endfor %}
         </tbody>
       </table>

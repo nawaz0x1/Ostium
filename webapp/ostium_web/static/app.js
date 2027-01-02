@@ -112,7 +112,9 @@ function updateThemeToggle() {
   if (label) label.textContent = theme === 'light' ? '☀ Light' : '☾ Dark';
   if (btn) {
     btn.setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
-    btn.title = theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode';
+    const configured = window.__ostiumConfiguredTheme || 'system';
+    btn.title = (theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode') +
+      (configured === 'system' ? ' (currently following system preference)' : '');
   }
 }
 function applyTheme(theme) {
@@ -168,4 +170,46 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 document.addEventListener('visibilitychange', function () {
   if (!document.hidden) refreshWalletBalances();
+});
+
+
+/* ── Keep theme toggle label synced when OS changes theme (system mode) ── */
+window.addEventListener('ostium-theme-changed', updateThemeToggle);
+
+/* ── Ensure active sidebar item is visible on mobile horizontal sidebar ── */
+function ensureActiveSidebarVisible() {
+  const sb = document.querySelector('.app-sidebar');
+  if (!sb) return;
+  const active = sb.querySelector('.sidebar-link.active');
+  if (!active || sb.scrollWidth <= sb.clientWidth) return;
+  const sr = sb.getBoundingClientRect();
+  const ar = active.getBoundingClientRect();
+  if (ar.left < sr.left || ar.right > sr.right) {
+    sb.scrollLeft = active.offsetLeft - (sb.clientWidth - active.offsetWidth) / 2;
+  }
+}
+window.ensureActiveSidebarVisible = ensureActiveSidebarVisible;
+document.addEventListener('DOMContentLoaded', function () {
+  ensureActiveSidebarVisible();
+  window.setTimeout(ensureActiveSidebarVisible, 120);
+});
+
+/* ── Clamp settings help tooltips within viewport (fixed coordinates) ───── */
+function positionHelpTip(el) {
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const tipWidth = Math.min(360, window.innerWidth - 24);
+  const center = rect.left + rect.width / 2;
+  const x = Math.min(Math.max(center, tipWidth / 2 + 12), window.innerWidth - tipWidth / 2 - 12);
+  const y = Math.max(rect.top - 10, 76);
+  el.style.setProperty('--tip-left', x + 'px');
+  el.style.setProperty('--tip-top', y + 'px');
+}
+document.addEventListener('mouseover', function (ev) {
+  const tip = ev.target && ev.target.closest ? ev.target.closest('.help-tip') : null;
+  if (tip) positionHelpTip(tip);
+});
+document.addEventListener('focusin', function (ev) {
+  const tip = ev.target && ev.target.closest ? ev.target.closest('.help-tip') : null;
+  if (tip) positionHelpTip(tip);
 });

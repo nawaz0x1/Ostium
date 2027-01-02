@@ -21,7 +21,7 @@
       <p id="authError" class="alert alert-error" hidden></p>
       <button class="btn btn-dark btn-block" type="submit">Sign In</button>
     </form>
-    <p class="auth-switch">New to Ostium? <a href="/signup">Create an account</a></p>
+    <p class="auth-switch">New to {{ site_name or 'Quantflow' }}? <a href="/signup">Create an account</a></p>
     {% if site_domain %}<p class="auth-meta">API host: <code>{{ gateway_base }}</code></p>{% endif %}
   </div>
 </div>

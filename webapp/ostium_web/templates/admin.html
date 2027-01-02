@@ -568,10 +568,11 @@
           <div class="field">
             <label for="setDefaultTheme">Default color theme</label>
             <select id="setDefaultTheme" {% if not is_admin %}disabled{% endif %}>
-              <option value="dark" {% if settings.site_default_theme != 'light' %}selected{% endif %}>Dark (charcoal + accent)</option>
+              <option value="system" {% if settings.site_default_theme not in ['dark', 'light'] %}selected{% endif %}>System default (follow OS / browser light-dark setting)</option>
+              <option value="dark" {% if settings.site_default_theme == 'dark' %}selected{% endif %}>Dark (charcoal + accent)</option>
               <option value="light" {% if settings.site_default_theme == 'light' %}selected{% endif %}>Light / white mode (cream paper)</option>
             </select>
-            <div class="stat-sub">Visitors can still override per browser with the header toggle.</div>
+            <div class="stat-sub">Recommended: System default. Visitors can still override per browser with the header ☾/☀ toggle.</div>
           </div>
           <div class="field">
             <label for="setAccentColor">Accent color (hex) <span class="help-tip" tabindex="0" data-tip="Primary highlight color used for links, active states, focus rings, chart bars, button border/text tint and badges. Enter a 3- or 6-digit hex color such as #f5a623. It is applied through CSS variables for both dark and light themes.">?</span></label>
@@ -902,6 +903,9 @@ function activateAdminTab(tab, updateHash) {
   if (panel) panel.classList.add('active');
   if (updateHash) {
     try { history.replaceState(null, '', '#' + target); } catch (e) { location.hash = target; }
+  }
+  if (typeof window.ensureActiveSidebarVisible === 'function') {
+    window.setTimeout(window.ensureActiveSidebarVisible, 30);
   }
   document.querySelector('.app-main')?.scrollTo?.({ top: 0 });
 }

@@ -546,8 +546,10 @@ html[data-theme="light"] body { background-color: var(--bg); }
 .quick-action:hover span { color: #f0e3c2; }
 
 @media (max-width: 980px) {
-  .app-shell { grid-template-columns: 1fr; gap: 14px; }
-  .app-sidebar { position: static; flex-direction: row; align-items: center; overflow-x: auto; max-height: none; padding: 8px; gap: 5px; }
+  .app-shell { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .app-shell > * { min-width: 0; }
+  .app-sidebar { position: static; flex-direction: row; align-items: center; overflow-x: auto; max-width: 100%; width: 100%; max-height: none; padding: 8px; gap: 5px; scrollbar-width: none; }
+  .app-sidebar::-webkit-scrollbar { display: none; }
   .sidebar-user, .sidebar-section, .sidebar-divider { display: none; }
   .sidebar-link, .admin-tab.sidebar-link { width: auto; flex: 0 0 auto; white-space: nowrap; padding: 7px 10px; }
   .sidebar-signout { margin-left: auto; }
@@ -782,3 +784,189 @@ html[data-theme="light"] .footer-links a:hover { color: var(--accent-deep); }
 .shadow-billing-inner a { color: #fff4c2; font-weight: 900; text-decoration: underline; text-underline-offset: 3px; }
 .shadow-billing-inner a:hover { color: #ffffff; }
 html[data-theme="light"] .shadow-billing-bar { background: #b91c1c; color: #ffffff; }
+
+/* ── Responsive polish: mobile hero, header, terminal, models table ────── */
+.model-grid { grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr)); }
+.model-table-view .table-wrap { border-radius: 12px; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); box-shadow: var(--shadow-sm); }
+.model-table-view table.table { min-width: 720px; }
+.model-table-view table.table thead th { background: var(--surface-3); color: var(--ink-soft); padding: 12px 14px; }
+.model-table-view table.table tbody td { padding: 14px; vertical-align: middle; }
+.model-table-view table.table tbody tr:nth-child(even) td { background: var(--surface-2); }
+.model-table-view table.table tbody tr:hover td { background: var(--accent-soft); }
+.model-table-view .model-table-cell strong { font-size: 1rem; }
+.model-table-view .model-table-cell code { font-size: 0.78rem; color: var(--muted); background: var(--surface-2); border-color: var(--line); white-space: normal; overflow-wrap: anywhere; }
+.model-table-view .num { font-weight: 700; font-size: 0.92rem; }
+.model-table-view .row-actions .btn { min-width: 62px; }
+
+@media (max-width: 860px) {
+  .hero, .hero-compact { grid-template-columns: 1fr !important; gap: 18px; }
+  .hero { padding: 20px 18px; box-shadow: 4px 4px 0 var(--shadow-color); }
+  .hero-copy { min-width: 0; }
+  .hero-terminal, .mac-terminal { width: 100%; min-width: 0; max-width: 100%; }
+  .hero-compact .hero-terminal pre,
+  .mac-terminal pre { font-size: 0.74rem; line-height: 1.5; padding: 13px 12px 10px; white-space: pre-wrap; overflow-x: hidden; overflow-wrap: break-word; word-break: normal; }
+  .hero-compact .hero-terminal code,
+  .mac-terminal code { white-space: pre-wrap; }
+  .mac-terminal .terminal-title { font-size: 0.66rem; white-space: nowrap; }
+  .hero-cta { gap: 8px; }
+  .hero-cta .btn { flex: 1 1 auto; }
+  .model-grid { grid-template-columns: 1fr; }
+  .page-head { align-items: flex-start; }
+}
+@media (max-width: 760px) {
+  .topbar-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 9px 0; }
+  .brand { order: 1; font-size: 1.05rem; }
+  .brand-mark { width: 30px; height: 30px; }
+  .brand-logo { width: 30px; height: 30px; }
+  .nav-auth { order: 2; margin-left: auto; width: auto; justify-content: flex-end; gap: 5px; }
+  .nav-links { order: 3; width: 100%; flex-wrap: wrap; overflow-x: visible; gap: 2px 4px; padding-bottom: 0; }
+  .nav-link { white-space: nowrap; }
+  .nav-link { white-space: nowrap; flex: 0 0 auto; padding: 6px 9px; font-size: 0.78rem; }
+  .nav-email { display: none; }
+  .nav-auth .btn-sm { padding: 5px 8px; font-size: 0.72rem; }
+  .hero h1 { font-size: clamp(2rem, 12vw, 3rem); }
+  .hero-compact .lead { font-size: 0.95rem; }
+  .model-grid { grid-template-columns: 1fr; }
+  .model-view-controls { width: 100%; justify-content: space-between; }
+  .models-toolbar { align-items: stretch; }
+  .models-toolbar .field { max-width: none; }
+  .section-head { align-items: flex-start; }
+  .chart-toolbar .range-select { flex: 1 1 140px; }
+  .key-create-row { grid-template-columns: 1fr; }
+  .app-sidebar { padding: 7px 8px; gap: 4px; }
+  .sidebar-link, .admin-tab.sidebar-link { padding: 7px 9px; font-size: 0.78rem; }
+  .modal { padding: 16px; }
+  .setup-fields { grid-template-columns: 1fr; }
+  .auth-panel { padding: 20px 16px; }
+  .shadow-billing-inner { justify-content: flex-start; text-align: left; padding: 10px 0; font-size: 0.78rem; }
+}
+@media (max-width: 420px) {
+  .brand-text { letter-spacing: 0.05em; }
+  .nav-auth .badge-role { display: none; }
+  .hero { padding: 16px 14px; }
+  .mac-terminal pre { font-size: 0.66rem; }
+}
+
+@media (max-width: 760px) {
+  .app-main { max-width: 100%; overflow-x: clip; }
+  .admin-panels { max-width: 100%; min-width: 0; }
+  .admin-panel { max-width: 100%; min-width: 0; }
+  .card { max-width: 100%; min-width: 0; }
+  .panel-toolbar .row-actions { width: 100%; }
+  .panel-toolbar .row-actions .btn { flex: 1 1 auto; }
+  .form-grid, .settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .form-grid .field.wide { grid-column: auto; }
+  .settings-grid .field.wide { grid-column: auto; }
+  .mac-terminal pre { border-radius: 0; }
+}
+
+
+/* ── Visual audit fixes: responsive polish, contrast, admin tables, tooltips ── */
+:root { --accent-text: var(--accent); }
+.wrap { width: min(1400px, 100% - 36px); }
+
+/* H3: hidden tooltips must not participate in layout; fixed coords avoid overflow */
+.help-tip::after {
+  display: none; position: fixed; left: var(--tip-left, 50%); top: var(--tip-top, 0);
+  bottom: auto; transform: translate(-50%, -100%); width: min(360px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.help-tip::before { display: none !important; }
+.help-tip:hover::after, .help-tip:focus::after { display: block; }
+
+/* H5: accessible accent/links on light surfaces */
+html[data-theme="light"] a,
+html[data-theme="light"] .model-vendor,
+html[data-theme="light"] .sidebar-link:hover,
+html[data-theme="light"] .sidebar-link.active,
+html[data-theme="light"] .admin-tab:hover,
+html[data-theme="light"] .admin-tab.active,
+html[data-theme="light"] .admin-tab.sidebar-link:hover,
+html[data-theme="light"] .admin-tab.sidebar-link.active,
+html[data-theme="light"] .app-nav-card strong,
+html[data-theme="light"] .model-card-link,
+html[data-theme="light"] .feature h3,
+html[data-theme="light"] .settings-divider h3,
+html[data-theme="light"] .advanced-options summary,
+html[data-theme="light"] .harness-docs-link,
+html[data-theme="light"] .nav-link:hover { color: var(--accent-text); }
+
+/* M2: no mid-number wrapping in stat cards */
+.grid.stats { grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); }
+.stat-value { font-size: clamp(1.18rem, 2.1vw, 1.62rem); overflow-wrap: normal; word-break: keep-all; min-width: 0; }
+
+/* M3: sticky footer / full-height pages */
+body { min-height: 100vh; display: flex; flex-direction: column; }
+.page { flex: 1 0 auto; }
+.footer { margin-top: auto; }
+
+/* H4: admin tables readable, actions visible without horizontal page overflow */
+.admin-panels table.table { font-size: 0.86rem; }
+.admin-panels table.table th, .admin-panels table.table td { padding: 8px 9px; }
+.admin-panels table.table td code { white-space: normal; overflow-wrap: anywhere; }
+.admin-panels table.table td .row-actions { flex-wrap: wrap; gap: 4px; }
+.admin-panels .table-wrap { max-width: 100%; }
+
+/* M1: single-column hero through tablet width, fluid terminal */
+@media (max-width: 1100px) {
+  .hero, .hero-compact { grid-template-columns: 1fr !important; gap: 18px; }
+  .hero-compact .hero-terminal pre, .hero-compact .hero-terminal code { font-size: 0.82rem; }
+}
+
+/* H2 mobile terminal specificity + wrapping */
+@media (max-width: 860px) {
+  .hero-compact .hero-terminal pre, .mac-terminal pre { font-size: 0.74rem; line-height: 1.55; padding: 13px 12px 10px !important; white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; overflow-x: hidden; }
+  .hero-compact .hero-terminal code, .mac-terminal code { font-size: inherit; white-space: pre-wrap; }
+}
+@media (max-width: 420px) {
+  .hero-compact .hero-terminal pre, .mac-terminal pre { font-size: 0.66rem; }
+}
+
+/* H6/M6/M7 mobile usability & touch targets */
+@media (max-width: 760px) {
+  .navbar-links:not(.app-topnav), .nav-links { flex-wrap: wrap; }
+  .footer-links { flex-wrap: wrap; justify-content: center; gap: 8px 14px; }
+  .footer-links a { display: inline-flex; align-items: center; min-height: 32px; }
+  .model-table-view .table-wrap { border-radius: 8px; }
+  .model-table-view table.table { min-width: 620px; }
+  .model-table-cell { min-width: 170px; }
+  .modal-head { position: sticky; top: -16px; z-index: 2; background: var(--surface); padding: 4px 0 10px; margin: 0 0 8px; }
+  .modal-head .btn-sm { min-width: 36px; min-height: 36px; padding: 0 10px; }
+  .modal .row-actions:last-child { position: sticky; bottom: -16px; z-index: 2; background: var(--surface); padding: 12px 0 4px; margin-top: 10px; }
+  .setup-shell .code-block pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .setup-shell { padding: 14px; }
+  .setup-shell .harness-btn { min-height: 36px; }
+  .empty { white-space: normal; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .btn-sm, .seg-btn, .nav-link { min-height: 36px; padding-top: 8px; padding-bottom: 8px; }
+  .btn-sm { display: inline-flex; align-items: center; }
+  .help-tip { width: 22px; height: 22px; }
+  .target-chip .btn { min-height: 28px; padding-top: 3px; padding-bottom: 3px; }
+  .admin-tab.sidebar-link { min-height: 38px; }
+  .modal-head .btn-sm { min-height: 36px; min-width: 36px; }
+}
+
+/* H4 mobile admin actions sticky right so buttons stay reachable while scrolling */
+@media (max-width: 900px) {
+  .admin-panels table.table th:last-child,
+  .admin-panels table.table td:last-child { position: sticky; right: 0; z-index: 2; background: var(--surface); box-shadow: -5px 0 8px -6px rgba(0,0,0,.25); min-width: 148px; max-width: 210px; }
+  .admin-panels table.table tbody tr:nth-child(even) td:last-child { background: var(--surface-2); }
+  .admin-panels table.table tbody tr:hover td:last-child { background: var(--accent-soft); }
+  .admin-panels table.table td .row-actions { flex-wrap: wrap; }
+  .admin-panels table.table td .row-actions .btn { flex: 0 1 auto; }
+  .app-main { max-width: 100%; overflow-x: clip; }
+}
+
+/* M1 1024 CTA wrapping + terminal readability */
+.hero-cta .btn { white-space: nowrap; }
+
+/* H7: usage chart is rendered at container width by JS; keep wrap fluid */
+@media (max-width: 760px) {
+  .chart-svg-wrap { overflow-x: hidden; min-height: 290px; }
+  .bar-chart { min-width: 0; width: 100%; }
+  .chart-total { font-size: 1.55rem; }
+}
+
+/* L1 smaller tweaks */
+.model-search-card input::placeholder { font-size: 0.86rem; }

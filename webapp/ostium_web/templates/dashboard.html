@@ -197,7 +197,7 @@ claude</pre>
 model_provider = "ostium"
 
 [model_providers.ostium]
-name = "Ostium"
+name = "Quantflow"
 base_url = "{{ gateway_base }}/v1"
 env_key = "OSTIUM_API_KEY"
 wire_api = "chat"</pre>
@@ -217,7 +217,7 @@ codex</pre>
   "provider": {
     "ostium": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Ostium",
+      "name": "Quantflow",
       "options": {
         "baseURL": "{{ gateway_base }}/v1",
         "apiKey": "<span class="setup-key-slot"></span>"
@@ -464,7 +464,9 @@ function renderUsageChart() {
   if (!wrap) return;
   if (!series.length) { wrap.innerHTML = '<div class="empty">No usage in this range.</div>'; return; }
 
-  const W = 900, H = 290, padL = 88, padR = 16, padT = 16, padB = 42;
+  // Match the SVG viewBox to the actual container width so axis text never scales to unreadable sizes.
+  const W = Math.max(300, Math.round(wrap.clientWidth || 900));
+  const H = 290, padL = W < 420 ? 82 : 88, padR = W < 420 ? 10 : 16, padT = 16, padB = 42;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const values = series.map(function (p) {
     if (metric === 'spend') return Number(p.spend_nano || 0);
@@ -475,7 +477,7 @@ function renderUsageChart() {
   const niceMax = maxVal;
   const n = series.length;
   const slot = plotW / n;
-  const barW = Math.max(2, Math.min(26, slot * 0.62));
+  const barW = Math.max(2, Math.min(30, slot * 0.62));
   let svg = '<svg class="bar-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Usage bar chart">';
   for (let i = 0; i <= 4; i++) {
     const y = padT + (plotH * i) / 4;
@@ -493,7 +495,8 @@ function renderUsageChart() {
     }
     svg += '<text class="axis-label" x="' + (padL - 10) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end">' + escapeSvgText(lbl) + '</text>';
   }
-  const labelStep = Math.max(1, Math.ceil(n / 7));
+  const maxLabels = Math.max(3, Math.min(10, Math.floor(plotW / 95)));
+  const labelStep = Math.max(1, Math.ceil(n / maxLabels));
   for (let i = 0; i < n; i++) {
     const p = series[i];
     const x = padL + slot * i + (slot - barW) / 2;
@@ -529,6 +532,12 @@ function renderUsageChart() {
   wrap.innerHTML = svg;
 }
 document.addEventListener('DOMContentLoaded', function () { loadUsageChart(); });
+let usageChartResizeTimer = null;
+window.addEventListener('resize', function () {
+  if (!usageChartData) return;
+  window.clearTimeout(usageChartResizeTimer);
+  usageChartResizeTimer = window.setTimeout(function () { renderUsageChart(); }, 140);
+});
 
 let newKeySecret = '';
 let activeKeyHarness = 'curl';

@@ -20,7 +20,7 @@
       <div class="card-head">
         <div>
           <h2 id="profile-heading">Profile Details</h2>
-          <p class="card-sub">Your account identity and role on Ostium.</p>
+          <p class="card-sub">Your account identity and role on {{ site_name or 'Quantflow' }}.</p>
         </div>
         <span class="badge badge-role">{{ user.role }}</span>
       </div>
@@ -93,7 +93,7 @@
         </div>
       </form>
       <div id="passwordResult" class="notice" hidden></div>
-      <p class="hint">Ostium stores only Argon2id password hashes. No administrator can see your current password.</p>
+      <p class="hint">{{ site_name or 'Quantflow' }} stores only Argon2id password hashes. No administrator can see your current password.</p>
     </section>
 
   </div>
