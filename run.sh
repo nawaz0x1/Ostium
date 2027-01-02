@@ -10,6 +10,8 @@
 #   ./run.sh [start]   Start both services (background, waits for /health), default
 #   ./run.sh stop      Stop services tracked in data/*.pid
 #   ./run.sh restart   Restart both services
+#   ./run.sh restart-web    Restart only ostium-web (gateway stays up)
+#   ./run.sh stop-web / start-web   Control only ostium-web
 #   ./run.sh status    Show PID + health status for both services
 #   ./run.sh logs      Tail recent logs for both services
 #
@@ -172,12 +174,8 @@ sys.exit(0 if row else 1)
 PY
 }
 
-start_services() {
-  local gw_bin py web_py_path
-  gw_bin="$(find_gateway_binary)"
-  py="$(find_web_python)"
-  check_web_deps "$py"
-  web_py_path="$ROOT/webapp${PYTHONPATH:+:$PYTHONPATH}"
+check_admin_seed() {
+  local py="$1" web_py_path="$2"
   if [[ -z "${OSTIUM_ADMIN_PASSWORD:-}" ]]; then
     if db_has_active_admin "$py" "$web_py_path"; then
       echo "Note: OSTIUM_ADMIN_PASSWORD not set; existing active admin found in database, skipping initial admin seed."
@@ -188,6 +186,15 @@ start_services() {
   elif [[ "${OSTIUM_ADMIN_PASSWORD}" == "ChangeMeStrongPassword123!" ]]; then
     echo "WARNING: OSTIUM_ADMIN_PASSWORD is the publicly documented default; change it before exposing this instance." >&2
   fi
+}
+
+start_services() {
+  local gw_bin py web_py_path
+  gw_bin="$(find_gateway_binary)"
+  py="$(find_web_python)"
+  check_web_deps "$py"
+  web_py_path="$ROOT/webapp${PYTHONPATH:+:$PYTHONPATH}"
+  check_admin_seed "$py" "$web_py_path"
 
   if pid_alive "$GW_PID_FILE"; then
     echo "ostium-gateway already running (pid $(cat "$GW_PID_FILE"))"
@@ -250,6 +257,42 @@ stop_services() {
   fi
 }
 
+stop_web_service() {
+  if pid_alive "$WEB_PID_FILE"; then
+    local pid; pid="$(cat "$WEB_PID_FILE")"
+    echo "Stopping ostium-web (pid $pid) ..."
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+    rm -f "$WEB_PID_FILE"
+    echo "Stopped ostium-web."
+  else
+    rm -f "$WEB_PID_FILE"
+    echo "ostium-web is not running."
+  fi
+}
+
+start_web_service() {
+  local py web_py_path
+  py="$(find_web_python)"
+  check_web_deps "$py"
+  web_py_path="$ROOT/webapp${PYTHONPATH:+:$PYTHONPATH}"
+  check_admin_seed "$py" "$web_py_path"
+  if pid_alive "$WEB_PID_FILE"; then
+    echo "ostium-web already running (pid $(cat "$WEB_PID_FILE"))"
+  else
+    rm -f "$WEB_PID_FILE"
+    echo "Starting ostium-web on $OSTIUM_WEB_BIND ..."
+    nohup env PYTHONPATH="$web_py_path" PYTHONUNBUFFERED=1 "$py" -m ostium_web >>"$WEB_LOG" 2>&1 &
+    echo $! > "$WEB_PID_FILE"
+  fi
+  wait_health "ostium-web" "$WEB_HEALTH" "$WEB_PID_FILE" "$WEB_LOG"
+  echo "ostium-web is running at http://${OSTIUM_WEB_BIND} (gateway untouched)"
+}
+
 status_services() {
   for pair in "ostium-web:$WEB_PID_FILE:$WEB_HEALTH" "ostium-gateway:$GW_PID_FILE:$GW_HEALTH"; do
     local name rest file url
@@ -280,8 +323,11 @@ case "$cmd" in
   start) start_services ;;
   stop) stop_services ;;
   restart) stop_services; start_services ;;
+  restart-web) stop_web_service; start_web_service ;;
+  stop-web) stop_web_service ;;
+  start-web) start_web_service ;;
   status) status_services ;;
   logs) tail_logs ;;
-  -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) echo "Usage: $0 [start|stop|restart|status|logs]" >&2; exit 2 ;;
+  -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "Usage: $0 [start|stop|restart|restart-web|stop-web|start-web|status|logs]" >&2; exit 2 ;;
 esac

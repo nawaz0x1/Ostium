@@ -28,6 +28,7 @@
 #   --clean-target    Remove target/ after copying the built gateway binary
 #   --skip-backup     Skip DB/.enc_key backup (not recommended)
 #   --service NAME    Systemd service name (default: ostium)
+#   --web-only        Deploy webapp-only changes: leave the Rust gateway running untouched
 #   --no-restart      Do migration/update only; don't stop/start services
 #   -h, --help        Show this help
 #
@@ -49,6 +50,7 @@ FORCE_REBUILD=0
 CLEAN_TARGET=0
 SKIP_BACKUP=0
 NO_RESTART=0
+WEB_ONLY=0
 SERVICE_NAME="${OSTIUM_SYSTEMD_SERVICE:-ostium}"
 SUDO=""
 if [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
@@ -63,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --clean-target)  CLEAN_TARGET=1; shift ;;
     --skip-backup)   SKIP_BACKUP=1; shift ;;
     --service)       SERVICE_NAME="${2:?--service requires a value}"; shift 2 ;;
+    --web-only)      WEB_ONLY=1; shift ;;
     --no-restart)    NO_RESTART=1; shift ;;
     -h|--help)       sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (use --help)" >&2; exit 2 ;;
@@ -132,6 +135,38 @@ start_services() {
   fi
 }
 
+WEB_UNIT=""
+stop_web_only() {
+  if [[ "${#SYSTEMD_UNITS[@]}" -gt 0 ]]; then
+    for unit in "${SYSTEMD_UNITS[@]}"; do
+      if [[ "$unit" == "ostium-web" || "$unit" == "${SERVICE_NAME}-web" ]]; then
+        log "Stopping webapp systemd service ${unit} (gateway untouched)..."
+        $SUDO systemctl stop "$unit" || true
+        WEB_UNIT="$unit"
+        return 0
+      fi
+    done
+    fail "--web-only requires a separate ostium-web unit; found: ${SYSTEMD_UNITS[*]} (run full update or use ./run.sh restart-web)"
+  elif [[ -x "$ROOT/run.sh" ]]; then
+    log "Stopping ostium-web only via ./run.sh stop-web (gateway untouched)..."
+    "$ROOT/run.sh" stop-web || true
+  else
+    fail "No run.sh/systemd webapp service available for --web-only"
+  fi
+}
+
+start_web_only() {
+  if [[ -n "$WEB_UNIT" ]]; then
+    log "Starting webapp systemd service ${WEB_UNIT} (gateway remains untouched)..."
+    $SUDO systemctl start "$WEB_UNIT"
+  elif [[ -x "$ROOT/run.sh" ]]; then
+    log "Starting ostium-web only via ./run.sh start-web (gateway untouched)..."
+    "$ROOT/run.sh" start-web
+  else
+    fail "No run.sh/systemd webapp service available for --web-only"
+  fi
+}
+
 wait_health() {
   local name="$1" url="$2" i
   for i in $(seq 1 60); do
@@ -147,6 +182,7 @@ wait_health() {
 # ── Pre-flight git checks BEFORE stopping production ────────────────────────
 PREV_COMMIT=""
 NEW_COMMIT=""
+TARGET_COMMIT=""
 if [[ "$DO_PULL" -eq 1 ]]; then
   command -v git >/dev/null 2>&1 || fail "git is not installed"
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "$ROOT is not a git repository (use release archive update instead)"
@@ -169,20 +205,30 @@ else
   fi
 fi
 
+if [[ "$WEB_ONLY" -eq 1 && "$DO_PULL" -eq 1 && -n "$PREV_COMMIT" && -n "$TARGET_COMMIT" && "$PREV_COMMIT" != "$TARGET_COMMIT" ]]; then
+  if git diff --name-only "$PREV_COMMIT" "$TARGET_COMMIT" | grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|migrations/)'; then
+    fail "--web-only requested but this update changes gateway/Rust/migrations files; run the full update instead."
+  fi
+fi
+
 stopped=0
 # On failure after stopping, try to bring the previous version back up.
 on_exit() {
   local code=$?
   if [[ "$code" -ne 0 && "$stopped" -eq 1 ]]; then
     printf '\n\033[1;31m[ostium-update] Update failed; attempting to restart current services...\033[0m\n' >&2
-    start_services >/dev/null 2>&1 || true
+    if [[ "$WEB_ONLY" -eq 1 ]]; then start_web_only >/dev/null 2>&1 || true; else start_services >/dev/null 2>&1 || true; fi
   fi
   exit "$code"
 }
 trap on_exit EXIT
 
 if [[ "$NO_RESTART" -eq 0 ]]; then
-  stop_services
+  if [[ "$WEB_ONLY" -eq 1 ]]; then
+    stop_web_only
+  else
+    stop_services
+  fi
   stopped=1
 else
   log "--no-restart: skipping service stop/start."
@@ -271,6 +317,10 @@ elif [[ -n "$PREV_COMMIT" && -n "$NEW_COMMIT" && "$PREV_COMMIT" != "$NEW_COMMIT"
   fi
 fi
 
+if [[ "$WEB_ONLY" -eq 1 && "$NEED_BUILD" -eq 1 ]]; then
+  fail "--web-only requested but the Rust gateway binary needs a rebuild (crates/Cargo/migrations changed or binary missing). Run the full update."
+fi
+
 if [[ "$NEED_BUILD" -eq 1 ]]; then
   command -v cargo >/dev/null 2>&1 || {
     if [[ -f "$HOME/.cargo/env" ]]; then
@@ -300,18 +350,32 @@ fi
 
 # ── Restart + verify ─────────────────────────────────────────────────────────
 if [[ "$NO_RESTART" -eq 0 ]]; then
-  start_services
+  if [[ "$WEB_ONLY" -eq 1 ]]; then
+    start_web_only
+  else
+    start_services
+  fi
   if ! wait_health "ostium-web" "$WEB_HEALTH"; then
     echo "--- last webapp log lines ---" >&2
     tail -n 30 "$DATA_DIR/logs/ostium-web.log" 2>/dev/null >&2 || true
-    if [[ "$USE_SYSTEMD" -eq 1 ]]; then $SUDO journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true; fi
+    if [[ "${#SYSTEMD_UNITS[@]}" -gt 0 ]]; then
+      for u in "${SYSTEMD_UNITS[@]}"; do $SUDO journalctl -u "$u" -n 40 --no-pager >&2 || true; done
+    fi
     fail "ostium-web did not become healthy at $WEB_HEALTH"
   fi
-  if ! wait_health "ostium-gateway" "$GW_HEALTH"; then
-    echo "--- last gateway log lines ---" >&2
-    tail -n 30 "$DATA_DIR/logs/ostium-gateway.log" 2>/dev/null >&2 || true
-    if [[ "$USE_SYSTEMD" -eq 1 ]]; then $SUDO journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true; fi
-    fail "ostium-gateway did not become healthy at $GW_HEALTH"
+  if [[ "$WEB_ONLY" -eq 1 ]]; then
+    if wait_health "ostium-gateway (still running)" "$GW_HEALTH"; then :; else
+      log "WARNING: gateway health check failed; gateway was not modified by --web-only."
+    fi
+  else
+    if ! wait_health "ostium-gateway" "$GW_HEALTH"; then
+      echo "--- last gateway log lines ---" >&2
+      tail -n 30 "$DATA_DIR/logs/ostium-gateway.log" 2>/dev/null >&2 || true
+      if [[ "${#SYSTEMD_UNITS[@]}" -gt 0 ]]; then
+        for u in "${SYSTEMD_UNITS[@]}"; do $SUDO journalctl -u "$u" -n 40 --no-pager >&2 || true; done
+      fi
+      fail "ostium-gateway did not become healthy at $GW_HEALTH"
+    fi
   fi
 fi
 
