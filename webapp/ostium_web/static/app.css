@@ -1018,3 +1018,23 @@ html[data-theme="light"] .seg-btn { color: var(--muted); }
 html[data-theme="light"] .seg-btn:hover { color: var(--ink); }
 html[data-theme="light"] .seg-btn.active,
 html[data-theme="light"] .seg-btn.active:hover { background: var(--accent); color: #1a1305; }
+
+
+/* Keep link-styled controls readable in light mode (accent text applies to prose links, not buttons) */
+html[data-theme="light"] a.btn,
+html[data-theme="light"] a.btn.btn-ghost,
+html[data-theme="light"] a.btn.btn-dark { color: var(--btn-ink); }
+html[data-theme="light"] a.btn:hover,
+html[data-theme="light"] a.btn.btn-ghost:hover,
+html[data-theme="light"] a.btn.btn-dark:hover { color: #fff3d6; }
+html[data-theme="light"] a.btn.btn-danger { color: var(--btn-danger-ink); }
+html[data-theme="light"] a.btn.btn-danger:hover { color: #fff; }
+html[data-theme="light"] .section-links a { color: var(--btn-ink); }
+html[data-theme="light"] .section-links a:hover { color: #fff3d6; }
+html[data-theme="light"] .brand,
+html[data-theme="light"] .brand:hover { color: var(--ink); }
+html[data-theme="light"] .nav-link { color: var(--ink-soft); }
+html[data-theme="light"] .sidebar-link { color: var(--ink-soft); }
+html[data-theme="light"] .app-nav-card,
+html[data-theme="light"] .app-nav-card:hover { color: var(--ink); }
+html[data-theme="light"] .quick-action { color: var(--btn-ink); }
